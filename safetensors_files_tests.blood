@@ -1,0 +1,138 @@
+namespace glyphraft
+
+// A filesystem that behaves as the real one except at one point, chosen by
+// `stop`, where the save is interrupted: 1 after half of the staged bytes
+// are written, 2 just before the staged file would be renamed over the target.
+// Every other operation goes to the real disk below it.
+layer Interrupt(stop: u64): std.sys.Fs needs { std.sys.Fs } {
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        if stop != 1 { return std.sys.Fs.write_all(fd,bytes)? }
+        std.sys.Fs.write_all(fd,bytes[0..bytes.len()/2])?
+        let staged = std.sys.Fs.size(fd)?
+        fail std.sys.io(std.sys.IoKind.Other { code: staged.to_i32() }, "staged")
+    }
+    fn rename_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
+        if stop != 2 { return std.sys.Fs.rename_os(from,to)? }
+        fail std.sys.io(std.sys.IoKind.Other { code: -1 }, "rename")
+    }
+    fn read(path: str) -> std.Vec<u8> fails { std.sys.IoError } { std.sys.Fs.read(path)? }
+    fn read_into(path: str, mut into: std.bytes.Bytes) fails { std.sys.IoError } { std.sys.Fs.read_into(path,mut into)? }
+    fn read_text(path: str) -> str fails { std.sys.IoError, std.Malformed } { std.sys.Fs.read_text(path)? }
+    fn write(path: str, bytes: std.Vec<u8>) fails { std.sys.IoError } { std.sys.Fs.write(path,bytes)? }
+    fn list(dir: str) -> std.Vec<std.sys.DirEntry> fails { std.sys.IoError } { std.sys.Fs.list(dir)? }
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } { std.sys.Fs.stat(path)? }
+    fn stat_fd(fd: std.os.Fd) -> std.sys.Stat fails { std.sys.IoError } { std.sys.Fs.stat_fd(fd)? }
+    fn remove(path: str) fails { std.sys.IoError } { std.sys.Fs.remove(path)? }
+    fn rename(from: str, to: str) fails { std.sys.IoError } { std.sys.Fs.rename(from,to)? }
+    fn create_dir_mode(path: str, mode: u32) fails { std.sys.IoError } { std.sys.Fs.create_dir_mode(path,mode)? }
+    fn read_link(path: str) -> str fails { std.sys.IoError } { std.sys.Fs.read_link(path)? }
+    fn resolve(path: str) -> str fails { std.sys.IoError } { std.sys.Fs.resolve(path)? }
+    fn exists(path: str) -> bool fails { std.sys.IoError } { std.sys.Fs.exists(path)? }
+    fn make_dir_all(path: str) fails { std.sys.IoError } { std.sys.Fs.make_dir_all(path)? }
+    fn remove_tree(path: str) fails { std.sys.IoError } { std.sys.Fs.remove_tree(path)? }
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } { std.sys.Fs.open(path,how)? }
+    fn read_some(fd: std.os.Fd, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { std.sys.Fs.read_some(fd,mut into)? }
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } { std.sys.Fs.sync(fd,how)? }
+    fn lock(fd: std.os.Fd, how: std.os.FlockMode) fails { std.sys.IoError } { std.sys.Fs.lock(fd,how)? }
+    fn size(fd: std.os.Fd) -> u64 fails { std.sys.IoError } { std.sys.Fs.size(fd)? }
+    fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { std.sys.Fs.read_at(fd,at,len,mut into)? }
+    fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } { std.sys.Fs.write_at(fd,at,bytes)? }
+    fn truncate(fd: std.os.Fd, len: u64) fails { std.sys.IoError } { std.sys.Fs.truncate(fd,len)? }
+    fn temp_seed(leaf: str) -> (i32, u64) { std.sys.Fs.temp_seed(leaf) }
+    fn copy_file_with(from: str, to: str, opts: std.sys.CopyOptions) -> u64 fails { std.sys.IoError } { std.sys.Fs.copy_file_with(from,to,opts)? }
+    fn native_fd(fd: std.os.Fd) -> std.Option<std.sys.NativeFileFd> { std.sys.Fs.native_fd(fd) }
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } { std.sys.Fs.close(move fd)? }
+    fn open_mode_os(path: std.path.OsPath, how: std.sys.OpenHow, mode: u32) -> std.os.Fd fails { std.sys.IoError } { std.sys.Fs.open_mode_os(path,how,mode)? }
+    fn read_into_os(path: std.path.OsPath, mut into: std.bytes.Bytes) fails { std.sys.IoError } { std.sys.Fs.read_into_os(path,mut into)? }
+    fn write_os(path: std.path.OsPath, bytes: std.Vec<u8>) fails { std.sys.IoError } { std.sys.Fs.write_os(path,bytes)? }
+    fn stat_os(path: std.path.OsPath) -> std.sys.Stat fails { std.sys.IoError } { std.sys.Fs.stat_os(path)? }
+    fn stat_follow_os(path: std.path.OsPath) -> std.sys.Stat fails { std.sys.IoError } { std.sys.Fs.stat_follow_os(path)? }
+    fn exists_os(path: std.path.OsPath) -> bool fails { std.sys.IoError } { std.sys.Fs.exists_os(path)? }
+    fn remove_os(path: std.path.OsPath) fails { std.sys.IoError } { std.sys.Fs.remove_os(path)? }
+    fn link_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } { std.sys.Fs.link_os(from,to)? }
+    fn create_dir_mode_os(path: std.path.OsPath, mode: u32) fails { std.sys.IoError } { std.sys.Fs.create_dir_mode_os(path,mode)? }
+    fn sync_dir_os(dir: std.path.OsPath) fails { std.sys.IoError } { std.sys.Fs.sync_dir_os(dir)? }
+    fn mmap_ro_os(path: std.path.OsPath) -> std.ReadMap fails { std.sys.IoError } { std.sys.Fs.mmap_ro_os(path)? }
+    fn mmap_ro_fd(fd: std.os.Fd) -> std.ReadMap fails { std.sys.IoError } { std.sys.Fs.mmap_ro_fd(fd)? }
+    fn mmap_shm_ro_fd(fd: std.os.Fd) -> std.SharedReadMap fails { std.sys.IoError } { std.sys.Fs.mmap_shm_ro_fd(fd)? }
+}
+
+priv fn old_model() -> Safetensors {
+    let list = Vec.new<Entry>()
+    list.push(entry(9,"old.weight",.F32,[2,2]))
+    Safetensors { entries: list, metadata: Vec.new<Pair>() }
+}
+
+priv fn folder(dir: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let names = Vec.new<str>()
+    for e in std.sys.Fs.list(dir)? { names.push(e.name.clone()) }
+    names
+}
+
+test "save and load round trip through a file" {
+    provide { std.sys.Host } {
+    let dir = std.r#test.TempDir.with_prefix("glyphraft")?.keep()
+    let path = std.path.join(dir,"model.safetensors")
+    save(path,fixture())?
+    same(load(path)?,fixture())
+    assert std.sys.Fs.read(path)? == hex_bytes(REFERENCE)
+    save(path,old_model())?
+    same(load(path)?,old_model())
+    assert folder(dir)? == ["model.safetensors"].to_vec()
+    std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+test "an interrupted save keeps the previous file" {
+    provide { std.sys.Host } {
+    let dir = std.r#test.TempDir.with_prefix("glyphraft")?.keep()
+    let path = std.path.join(dir,"model.safetensors")
+    save(path,old_model())?
+    let before = std.sys.Fs.read(path)?
+
+    let staged = provide { Interrupt(1) } {
+        try { save(path,fixture())?; "saved" } catch { std.sys.IoError { path: p, .. } => p, _ => "other" }
+    }
+    // Real bytes were on disk in the staged file when the write failed.
+    if folder(dir)? != ["model.safetensors"].to_vec() { std.test.fail_msg("left: ${std.text.join(folder(dir)?,",")}") }
+    assert std.sys.Fs.read(path)? == before
+    assert folder(dir)? == ["model.safetensors"].to_vec()
+
+    let published = provide { Interrupt(2) } {
+        try { save(path,fixture())?; 0 } catch { std.sys.IoError { kind: std.sys.IoKind.Other { code }, .. } => code, _ => -2 }
+    }
+    assert published == -1
+    assert std.sys.Fs.read(path)? == before
+    assert folder(dir)? == ["model.safetensors"].to_vec()
+    same(load(path)?,old_model())
+
+    save(path,fixture())?
+    same(load(path)?,fixture())
+    std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+test "an interrupted first save leaves no file" {
+    provide { std.sys.Host } {
+    let dir = std.r#test.TempDir.with_prefix("glyphraft")?.keep()
+    let path = std.path.join(dir,"model.safetensors")
+    let r = provide { Interrupt(1) } { try { save(path,fixture())?; "saved" } catch { _ => "failed" } }
+    assert r == "failed"
+    assert folder(dir)?.is_empty()
+    std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+test "load refuses a damaged file and a missing one" {
+    provide { std.sys.Host } {
+    let dir = std.r#test.TempDir.with_prefix("glyphraft")?.keep()
+    let path = std.path.join(dir,"cut.safetensors")
+    let whole = hex_bytes(REFERENCE)
+    std.sys.Fs.write(path,whole.slice(0,whole.len()-1))?
+    let r = try { let _ = load(path)?; "loaded" } catch { SafetensorsError.Truncated { .. } => "truncated", _ => "other" }
+    assert r == "truncated"
+    let gone = try { let _ = load(std.path.join(dir,"missing"))?; "loaded" } catch { std.sys.IoError { .. } => "io", _ => "other" }
+    assert gone == "io"
+    std.sys.Fs.remove_tree(dir)?
+    }
+}

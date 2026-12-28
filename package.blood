@@ -1,0 +1,13 @@
+Package {
+    name: "glyphraft"
+    version: "0.1.0"
+    caps: [.Fs, .Scheduler]
+    test_caps: [.Env, .Fs, .Scheduler]
+    deps: [
+        Dep {
+            name: "bloodtorch"
+            source: .Git { url: "https://github.com/tribaxat/blood-torch.git", rev: "3070ef6ff9e6039f37f8a77d00141c125fede829" }
+            caps: [.Scheduler]
+        }
+    ]
+}

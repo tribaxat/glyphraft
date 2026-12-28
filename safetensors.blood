@@ -1,0 +1,438 @@
+namespace glyphraft
+
+// Bounded safetensors reader and writer. Rules and limits: docs/safetensors.md.
+// A file is untrusted data. Nothing in it is executed or evaluated.
+const MAX_HEADER: u64 = 16777216
+const MAX_TENSORS: u64 = 65536
+const MAX_NAME: u64 = 1024
+const MAX_RANK: u64 = 8
+const MAX_DIM: u64 = 4294967296
+const MAX_DATA: u64 = 4294967296
+
+@derive(Copy, Eq, Show)
+enum DType { Bool, U8, I8, I16, U16, F16, BF16, I32, U32, F32, I64, U64, F64 }
+
+fn DType.bytes(d: DType) -> u64 {
+    match d {
+        .Bool | .U8 | .I8 => 1,
+        .I16 | .U16 | .F16 | .BF16 => 2,
+        .I32 | .U32 | .F32 => 4,
+        .I64 | .U64 | .F64 => 8,
+    }
+}
+
+fn DType.name(d: DType) -> str {
+    match d {
+        .Bool => "BOOL", .U8 => "U8", .I8 => "I8", .I16 => "I16", .U16 => "U16",
+        .F16 => "F16", .BF16 => "BF16", .I32 => "I32", .U32 => "U32", .F32 => "F32",
+        .I64 => "I64", .U64 => "U64", .F64 => "F64",
+    }
+}
+
+fn DType.parse(s: str) -> Option<DType> {
+    let all = [DType.Bool, .U8, .I8, .I16, .U16, .F16, .BF16, .I32, .U32, .F32, .I64, .U64, .F64]
+    for d in all {
+        if d.name() == s { return .Some(d) }
+    }
+    .None
+}
+
+@derive(Copy, Eq, Show)
+enum Bound { Header, Tensors, Name, Rank, Dimension, Data }
+
+// Offsets in `at` count bytes from the start of the header text.
+@derive(Eq, Show)
+enum SafetensorsError {
+    TooShort { len: u64 },
+    HeaderLength { length: u64 },
+    HeaderTruncated { length: u64, available: u64 },
+    NotUtf8 { at: u64 },
+    Syntax { at: u64 },
+    Number { at: u64 },
+    Limit { bound: Bound },
+    Duplicate { name: str },
+    Missing { name: str },
+    UnsupportedDType { name: str },
+    ByteLength { name: str, expected: u64, actual: u64 },
+    Offsets { name: str },
+    Overlap { name: str },
+    Gap { name: str },
+    Truncated { expected: u64, actual: u64 },
+    Trailing { extra: u64 },
+    ReservedName
+}
+
+struct Entry { name: str, dtype: DType, shape: Vec<u64>, data: Vec<u8> }
+struct Pair { key: str, value: str }
+// Entries are in data order. Metadata keeps its header order.
+struct Safetensors { entries: Vec<Entry>, metadata: Vec<Pair> }
+
+// Row-major payload size. Zero axes are skipped in the size check, so
+// [0, 2^32, 2^32] is refused rather than wrapped.
+fn byte_length(dtype: DType, shape: [u64]) -> u64 fails { SafetensorsError } {
+    if shape.len() > MAX_RANK { fail SafetensorsError.Limit { bound: .Rank } }
+    let limit = MAX_DATA/dtype.bytes()
+    let count: u64 = 1
+    let empty = false
+    for d in shape {
+        if d > MAX_DIM { fail SafetensorsError.Limit { bound: .Dimension } }
+        if d == 0 { empty = true } else {
+            if d > limit/count { fail SafetensorsError.Limit { bound: .Data } }
+            count = count*d
+        }
+    }
+    if empty { 0 } else { count*dtype.bytes() }
+}
+
+// A name is 1 to MAX_NAME bytes and not the metadata key. Sorting finds repeats.
+priv fn check_names(names: [str]) fails { SafetensorsError } {
+    if names.len() > MAX_TENSORS { fail SafetensorsError.Limit { bound: .Tensors } }
+    let sorted = Vec.new<str>()
+    for n in names {
+        if n.len() == 0 || n.len() > MAX_NAME { fail SafetensorsError.Limit { bound: .Name } }
+        if n == "__metadata__" { fail SafetensorsError.ReservedName }
+        sorted.push(n.clone())
+    }
+    sorted.sort()
+    for i in 1..sorted.len() {
+        if sorted[i] == sorted[i-1] { fail SafetensorsError.Duplicate { name: sorted[i].clone() } }
+    }
+}
+
+// ---- Reading ----
+
+priv fn ws(h: [u8], mut at: u64) {
+    while at < h.len() && (h[at] == 32 || h[at] == 9 || h[at] == 10 || h[at] == 13) { at = at+1 }
+}
+
+// Zero stands for the end of the text and is never a valid token.
+priv fn peek(h: [u8], at: u64) -> u8 { if at < h.len() { h[at] } else { 0 } }
+
+priv fn expect(h: [u8], mut at: u64, c: u8) fails { SafetensorsError } {
+    ws(h,mut at)
+    if peek(h,at) != c { fail SafetensorsError.Syntax { at } }
+    at = at+1
+}
+
+priv fn hex4(h: [u8], at: u64) -> u32 fails { SafetensorsError } {
+    let v: u32 = 0
+    for i in 0..4 {
+        let c = peek(h,at+i)
+        let d: u32 = 16
+        if c >= 48 && c <= 57 { d = (c-48).to_u32() }
+        if c >= 97 && c <= 102 { d = (c-87).to_u32() }
+        if c >= 65 && c <= 70 { d = (c-55).to_u32() }
+        if d == 16 { fail SafetensorsError.Syntax { at: at+i } }
+        v = v*16+d
+    }
+    v
+}
+
+priv fn push_scalar(mut b: std.bytes.Bytes, cp: u32) {
+    if cp < 0x80 { b.push_byte(cp.to_u8()) } else if cp < 0x800 {
+        b.push_byte((0xC0 | (cp >> 6)).to_u8())
+        b.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    } else if cp < 0x10000 {
+        b.push_byte((0xE0 | (cp >> 12)).to_u8())
+        b.push_byte((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+        b.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    } else {
+        b.push_byte((0xF0 | (cp >> 18)).to_u8())
+        b.push_byte((0x80 | ((cp >> 12) & 0x3F)).to_u8())
+        b.push_byte((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+        b.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    }
+}
+
+// One JSON string, decoded. The header is already valid UTF-8, so only escapes
+// can introduce a bad scalar, and a lone surrogate is refused.
+priv fn string(h: [u8], mut at: u64, max: u64, bound: Bound) -> str fails { SafetensorsError } {
+    ws(h,mut at)
+    if peek(h,at) != 34 { fail SafetensorsError.Syntax { at } }
+    at = at+1
+    let out = std.bytes.Bytes.new()
+    while true {
+        if at >= h.len() { fail SafetensorsError.Syntax { at } }
+        let c = h[at]
+        at = at+1
+        if c == 34 { break }
+        if c < 32 { fail SafetensorsError.Syntax { at: at-1 } }
+        if c != 92 { out.push_byte(c) } else {
+            let e = peek(h,at)
+            at = at+1
+            if e == 34 || e == 92 || e == 47 { out.push_byte(e) }
+            else if e == 98 { out.push_byte(8) }
+            else if e == 102 { out.push_byte(12) }
+            else if e == 110 { out.push_byte(10) }
+            else if e == 114 { out.push_byte(13) }
+            else if e == 116 { out.push_byte(9) }
+            else if e == 117 {
+                let cp = hex4(h,at)?
+                at = at+4
+                if cp >= 0xDC00 && cp <= 0xDFFF { fail SafetensorsError.Syntax { at: at-6 } }
+                if cp >= 0xD800 && cp <= 0xDBFF {
+                    if peek(h,at) != 92 || peek(h,at+1) != 117 { fail SafetensorsError.Syntax { at } }
+                    let low = hex4(h,at+2)?
+                    if low < 0xDC00 || low > 0xDFFF { fail SafetensorsError.Syntax { at: at+2 } }
+                    at = at+6
+                    push_scalar(mut out,0x10000+((cp-0xD800) << 10)+(low-0xDC00))
+                } else { push_scalar(mut out,cp) }
+            } else { fail SafetensorsError.Syntax { at: at-1 } }
+        }
+        if out.len() > max { fail SafetensorsError.Limit { bound } }
+    }
+    try { std.bytes.Bytes.into_str(move out)? } catch { std.Malformed { at: p } => fail SafetensorsError.NotUtf8 { at: p } }
+}
+
+// A non-negative integer: no sign, fraction, exponent or leading zero.
+priv fn number(h: [u8], mut at: u64) -> u64 fails { SafetensorsError } {
+    ws(h,mut at)
+    let start = at
+    let v: u64 = 0
+    while at < h.len() && h[at] >= 48 && h[at] <= 57 {
+        let d = (h[at]-48).to_u64()
+        if v > (std.u64.MAX-d)/10 { fail SafetensorsError.Number { at: start } }
+        v = v*10+d
+        at = at+1
+    }
+    if at == start || (h[start] == 48 && at-start > 1) { fail SafetensorsError.Syntax { at: start } }
+    v
+}
+
+struct Raw { name: str, dtype: DType, shape: Vec<u64>, begin: u64, end: u64 }
+
+// {"dtype": "F32", "shape": [..], "data_offsets": [b, e]}, keys in any order,
+// each exactly once. The grammar has no other nesting, so depth cannot grow.
+priv fn tensor_info(h: [u8], mut at: u64, name: str) -> Raw fails { SafetensorsError } {
+    expect(h,mut at,123)?
+    let r = Raw { name: name.clone(), dtype: .U8, shape: Vec.new<u64>(), begin: 0, end: 0 }
+    let seen: u64 = 0
+    while true {
+        let key_at = at
+        let key = string(h,mut at,16,.Name)?
+        expect(h,mut at,58)?
+        let bit: u64 = 0
+        if key == "dtype" {
+            bit = 1
+            let d = string(h,mut at,16,.Name)?
+            r.dtype = DType.parse(d) ?? { fail SafetensorsError.UnsupportedDType { name: d } }
+        } else if key == "shape" {
+            bit = 2
+            expect(h,mut at,91)?
+            ws(h,mut at)
+            if peek(h,at) == 93 { at = at+1 } else {
+                while true {
+                    if r.shape.len() == MAX_RANK { fail SafetensorsError.Limit { bound: .Rank } }
+                    let dim = number(h,mut at)?
+                    if dim > MAX_DIM { fail SafetensorsError.Limit { bound: .Dimension } }
+                    r.shape.push(dim)
+                    ws(h,mut at)
+                    let c = peek(h,at)
+                    at = at+1
+                    if c == 93 { break }
+                    if c != 44 { fail SafetensorsError.Syntax { at: at-1 } }
+                }
+            }
+        } else if key == "data_offsets" {
+            bit = 4
+            expect(h,mut at,91)?
+            r.begin = number(h,mut at)?
+            expect(h,mut at,44)?
+            r.end = number(h,mut at)?
+            expect(h,mut at,93)?
+        } else { fail SafetensorsError.Syntax { at: key_at } }
+        if seen & bit != 0 { fail SafetensorsError.Duplicate { name: key } }
+        seen = seen | bit
+        ws(h,mut at)
+        let c = peek(h,at)
+        at = at+1
+        if c == 125 { break }
+        if c != 44 { fail SafetensorsError.Syntax { at: at-1 } }
+    }
+    if seen & 1 == 0 { fail SafetensorsError.Missing { name: "dtype" } }
+    if seen & 2 == 0 { fail SafetensorsError.Missing { name: "shape" } }
+    if seen & 4 == 0 { fail SafetensorsError.Missing { name: "data_offsets" } }
+    r
+}
+
+// {"key": "value", ..}. Anything but a string value is refused.
+priv fn metadata(h: [u8], mut at: u64) -> Vec<Pair> fails { SafetensorsError } {
+    let out = Vec.new<Pair>()
+    expect(h,mut at,123)?
+    ws(h,mut at)
+    if peek(h,at) == 125 { at = at+1; return out }
+    while true {
+        let key = string(h,mut at,MAX_NAME,.Name)?
+        for p in out {
+            if p.key == key { fail SafetensorsError.Duplicate { name: key } }
+        }
+        expect(h,mut at,58)?
+        let value = string(h,mut at,MAX_HEADER,.Header)?
+        if out.len() == MAX_TENSORS { fail SafetensorsError.Limit { bound: .Tensors } }
+        out.push(Pair { key, value })
+        ws(h,mut at)
+        let c = peek(h,at)
+        at = at+1
+        if c == 125 { break }
+        if c != 44 { fail SafetensorsError.Syntax { at: at-1 } }
+    }
+    out
+}
+
+// The whole file in memory. The header length, tensor count, every size and
+// every offset are checked before the first payload byte is copied.
+fn decode(bytes: [u8]) -> Safetensors fails { SafetensorsError } {
+    if bytes.len() < 8 { fail SafetensorsError.TooShort { len: bytes.len() } }
+    let reader = std.bytes.Reader.new(bytes)
+    let length = reader.u64_le() ?? 0
+    if length > MAX_HEADER { fail SafetensorsError.HeaderLength { length } }
+    if length > bytes.len()-8 { fail SafetensorsError.HeaderTruncated { length, available: bytes.len()-8 } }
+    let h = bytes[8..(8+length)]
+    let data = bytes[(8+length)..bytes.len()]
+    try { std.bytes.validate_utf8(h)? } catch { std.Malformed { at } => fail SafetensorsError.NotUtf8 { at } }
+    if peek(h,0) != 123 { fail SafetensorsError.Syntax { at: 0 } }
+    let at: u64 = 1
+    let raws = Vec.new<Raw>()
+    let meta = Vec.new<Pair>()
+    let has_meta = false
+    ws(h,mut at)
+    if peek(h,at) == 125 { at = at+1 } else {
+        while true {
+            let name = string(h,mut at,MAX_NAME,.Name)?
+            expect(h,mut at,58)?
+            if name == "__metadata__" {
+                if has_meta { fail SafetensorsError.Duplicate { name } }
+                has_meta = true
+                meta = metadata(h,mut at)?
+            } else {
+                if raws.len() == MAX_TENSORS { fail SafetensorsError.Limit { bound: .Tensors } }
+                raws.push(tensor_info(h,mut at,name)?)
+            }
+            ws(h,mut at)
+            let c = peek(h,at)
+            at = at+1
+            if c == 125 { break }
+            if c != 44 { fail SafetensorsError.Syntax { at: at-1 } }
+        }
+    }
+    ws(h,mut at)
+    if at != h.len() { fail SafetensorsError.Syntax { at } }
+    let names = Vec.new<str>()
+    for r in raws { names.push(r.name.clone()) }
+    check_names(names)?
+    for r in raws {
+        let expected = byte_length(r.dtype,r.shape)?
+        if r.end < r.begin { fail SafetensorsError.Offsets { name: r.name.clone() } }
+        if r.end > MAX_DATA { fail SafetensorsError.Limit { bound: .Data } }
+        if r.end-r.begin != expected {
+            fail SafetensorsError.ByteLength { name: r.name.clone(), expected, actual: r.end-r.begin }
+        }
+    }
+    raws.sort_by { (a: Raw, b: Raw) -> std.Ordering => if a.begin != b.begin { a.begin.cmp(b.begin) } else { a.end.cmp(b.end) } }
+    let pos: u64 = 0
+    for r in raws {
+        if r.begin < pos { fail SafetensorsError.Overlap { name: r.name.clone() } }
+        if r.begin > pos { fail SafetensorsError.Gap { name: r.name.clone() } }
+        pos = r.end
+    }
+    if pos > data.len() { fail SafetensorsError.Truncated { expected: pos, actual: data.len() } }
+    if pos < data.len() { fail SafetensorsError.Trailing { extra: data.len()-pos } }
+    let entries = Vec.new<Entry>()
+    for r in move raws {
+        entries.push(Entry { name: r.name.clone(), dtype: r.dtype, shape: r.shape.clone(), data: data[r.begin..r.end].to_vec() })
+    }
+    Safetensors { entries, metadata: meta }
+}
+
+// ---- Writing ----
+
+// Entries are written in the given order with no gaps. The header is padded
+// with spaces so the payload starts on an 8-byte boundary.
+fn encode(f: Safetensors) -> Vec<u8> fails { SafetensorsError } {
+    let names = Vec.new<str>()
+    for e in f.entries { names.push(e.name.clone()) }
+    check_names(names)?
+    let header = std.bytes.Bytes.new()
+    let plain = std.json.PutStrOptions {}
+    header.push_str("{")
+    let first = true
+    if f.metadata.len() > 0 {
+        if f.metadata.len() > MAX_TENSORS { fail SafetensorsError.Limit { bound: .Tensors } }
+        header.push_str("\"__metadata__\":{")
+        for i in 0..f.metadata.len() {
+            let p = f.metadata[i]
+            if p.key.len() == 0 || p.key.len() > MAX_NAME { fail SafetensorsError.Limit { bound: .Name } }
+            for j in 0..i {
+                if f.metadata[j].key == p.key { fail SafetensorsError.Duplicate { name: p.key.clone() } }
+            }
+            if i > 0 { header.push_str(",") }
+            std.json.push_str_with(mut header,p.key,plain)
+            header.push_str(":")
+            std.json.push_str_with(mut header,p.value,plain)
+        }
+        header.push_str("}")
+        first = false
+    }
+    let pos: u64 = 0
+    for e in f.entries {
+        let size = byte_length(e.dtype,e.shape)?
+        if size != e.data.len() { fail SafetensorsError.ByteLength { name: e.name.clone(), expected: size, actual: e.data.len() } }
+        if !first { header.push_str(",") }
+        first = false
+        std.json.push_str_with(mut header,e.name,plain)
+        header.push_str(":{\"dtype\":\"")
+        header.push_str(e.dtype.name())
+        header.push_str("\",\"shape\":[")
+        for i in 0..e.shape.len() {
+            if i > 0 { header.push_str(",") }
+            header.push_u64(e.shape[i])
+        }
+        header.push_str("],\"data_offsets\":[")
+        header.push_u64(pos)
+        header.push_str(",")
+        header.push_u64(pos+size)
+        header.push_str("]}")
+        pos = pos+size
+    }
+    header.push_str("}")
+    while header.len()%8 != 0 { header.push_byte(32) }
+    if header.len() > MAX_HEADER { fail SafetensorsError.Limit { bound: .Header } }
+    let out = std.bytes.Bytes.with_capacity(8+header.len()+pos)
+    out.push_u64_le(header.len())
+    out.push_bytes(header.view_of())
+    for e in f.entries { out.push_bytes(e.data.view_of()) }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// ---- Files ----
+
+// Reads at most the largest legal file, so an oversized file is refused
+// before it is held in memory.
+fn load(path: str) -> Safetensors needs { std.sys.Fs } fails { SafetensorsError, std.sys.IoError } {
+    let bytes = std.sys.Fs.read_regular_bounded(path,8+MAX_HEADER+MAX_DATA)?
+    decode(bytes.view_of())?
+}
+
+// Stages a sibling file, flushes it, then renames it over `path`. Any failure
+// before the rename removes the staged file and leaves the old file as it was.
+fn save(path: str, f: Safetensors) needs { std.sys.Fs } fails { SafetensorsError, std.sys.IoError } {
+    let bytes = encode(f)?
+    std.sys.Fs.write_durable(path,bytes.view_of(),std.os.SyncMode.Stable)?
+}
+
+// ---- Tensors ----
+
+// F32 payload as a BloodTorch tensor, read little-endian.
+fn Entry.tensor(e: Entry) -> bloodtorch.Tensor fails { SafetensorsError, bloodtorch.TensorError } {
+    if e.dtype != .F32 { fail SafetensorsError.UnsupportedDType { name: e.dtype.name() } }
+    let r = std.bytes.Reader.new(e.data.view_of())
+    let values = Vec.new<f32>()
+    for _ in 0..(e.data.len()/4) { values.push(std.f32.from_bits(r.u32_le() ?? 0)) }
+    bloodtorch.Tensor.from_vec(move values,e.shape.view_of())?
+}
+
+fn Entry.from_tensor(move name: str, t: bloodtorch.Tensor) -> Entry {
+    let data = std.bytes.Bytes.new()
+    for x in t.values() { data.push_u32_le(x.to_bits()) }
+    Entry { name, dtype: .F32, shape: t.layout().shape().to_vec(), data: std.bytes.Bytes.into_vec(move data) }
+}

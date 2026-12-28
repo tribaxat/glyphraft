@@ -1,0 +1,353 @@
+namespace glyphraft
+
+// Bytes of verify/reference.py hex: written by an independent implementation.
+const REFERENCE: str = "e0010000000000007b225f5f6d657461646174615f5f223a7b22666f726d6174223a227074222c226e6f7465223a22c3a9227d2c227774652e776569676874223a7b226474797065223a22463332222c227368617065223a5b332c325d2c22646174615f6f666673657473223a5b302c32345d7d2c226c6e2e62696173223a7b226474797065223a22463136222c227368617065223a5b355d2c22646174615f6f666673657473223a5b32342c33345d7d2c226d61736b223a7b226474797065223a22424f4f4c222c227368617065223a5b322c325d2c22646174615f6f666673657473223a5b33342c33385d7d2c22696473223a7b226474797065223a22493634222c227368617065223a5b312c335d2c22646174615f6f666673657473223a5b33382c36325d7d2c227363616c6172223a7b226474797065223a22463634222c227368617065223a5b5d2c22646174615f6f666673657473223a5b36322c37305d7d2c22656d707479223a7b226474797065223a22463332222c227368617065223a5b302c345d2c22646174615f6f666673657473223a5b37302c37305d7d2c22715c225c5c20c3a9f09f9880223a7b226474797065223a2242463136222c227368617065223a5b325d2c22646174615f6f666673657473223a5b37302c37345d7d7d2020200724415e7b98b5d2ef0c294663809dbad7f4112e4b6885a23c597693b0cdea072441718eabc8a6c3e0fd1a3754718eabc8e5021f3c597693b0cdea072441dbf815324f6c89a645627f9c"
+
+priv fn nibble(c: u8) -> u8 { if c >= 97 { c-87 } else { c-48 } }
+
+priv fn hex_bytes(s: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    for i in 0..(s.len()/2) { out.push_byte(nibble(s.byte(2*i))*16+nibble(s.byte(2*i+1))) }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// Payload of tensor k, byte j. The same formula as the reference script.
+priv fn pattern(k: u64, n: u64) -> Vec<u8> {
+    let v = Vec.new<u8>()
+    for j in 0..n { v.push(((53*k+29*j+7)%256).to_u8()) }
+    v
+}
+
+priv fn entry(k: u64, name: str, dtype: DType, shape: [u64]) -> Entry {
+    let n: u64 = dtype.bytes()
+    for d in shape { n = n*d }
+    Entry { name: name.clone(), dtype, shape: shape.to_vec(), data: pattern(k,n) }
+}
+
+priv fn fixture() -> Safetensors {
+    let entries = Vec.new<Entry>()
+    entries.push(entry(0,"wte.weight",.F32,[3,2]))
+    entries.push(entry(1,"ln.bias",.F16,[5]))
+    entries.push(entry(2,"mask",.Bool,[2,2]))
+    entries.push(entry(3,"ids",.I64,[1,3]))
+    entries.push(entry(4,"scalar",.F64,[]))
+    entries.push(entry(5,"empty",.F32,[0,4]))
+    entries.push(entry(6,"q\"\\ \u{e9}\u{1F600}",.BF16,[2]))
+    let meta = Vec.new<Pair>()
+    meta.push(Pair { key: "format", value: "pt" })
+    meta.push(Pair { key: "note", value: "\u{e9}" })
+    Safetensors { entries, metadata: meta }
+}
+
+priv fn same(a: Safetensors, b: Safetensors) {
+    assert a.entries.len() == b.entries.len()
+    for i in 0..a.entries.len() {
+        assert a.entries[i].name == b.entries[i].name
+        assert a.entries[i].dtype == b.entries[i].dtype
+        assert a.entries[i].shape == b.entries[i].shape
+        assert a.entries[i].data == b.entries[i].data
+    }
+    assert a.metadata.len() == b.metadata.len()
+    for i in 0..a.metadata.len() {
+        assert a.metadata[i].key == b.metadata[i].key
+        assert a.metadata[i].value == b.metadata[i].value
+    }
+}
+
+test "reference file decodes to the generated fixture" {
+    let got = decode(hex_bytes(REFERENCE).view_of())?
+    same(got,fixture())
+}
+
+test "writer emits the reference bytes" {
+    assert encode(fixture())? == hex_bytes(REFERENCE)
+}
+
+test "reference payload bytes match the formula" {
+    let got = decode(hex_bytes(REFERENCE).view_of())?
+    let sizes: [u64] = [24,10,4,24,8,0,4]
+    for k in 0..7 {
+        assert got.entries[k].data == pattern(k,sizes[k])
+    }
+}
+
+// ---- Hostile and malformed input ----
+
+priv fn raw(header: [u8], data: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_u64_le(header.len())
+    b.push_bytes(header)
+    b.push_bytes(data)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn file(header: str, data_len: u64) -> Vec<u8> { raw(std.bytes.of_str(header).view_of(),pattern(0,data_len).view_of()) }
+
+priv fn info(dtype: str, shape: str, b: str, e: str) -> str {
+    "{\"dtype\":\"$dtype\",\"shape\":$shape,\"data_offsets\":[$b,$e]}"
+}
+
+priv fn kind(e: SafetensorsError) -> str {
+    match e {
+        .TooShort { .. } => "TooShort", .HeaderLength { .. } => "HeaderLength",
+        .HeaderTruncated { .. } => "HeaderTruncated", .NotUtf8 { .. } => "NotUtf8",
+        .Syntax { .. } => "Syntax", .Number { .. } => "Number", .Limit { bound } => "Limit ${bound}",
+        .Duplicate { .. } => "Duplicate", .Missing { .. } => "Missing",
+        .UnsupportedDType { .. } => "UnsupportedDType", .ByteLength { .. } => "ByteLength",
+        .Offsets { .. } => "Offsets", .Overlap { .. } => "Overlap", .Gap { .. } => "Gap",
+        .Truncated { .. } => "Truncated", .Trailing { .. } => "Trailing", .ReservedName => "ReservedName",
+    }
+}
+
+priv fn outcome(bytes: [u8]) -> str {
+    try { let _ = decode(bytes)?; "ok" } catch { e => kind(e) }
+}
+
+priv fn rejects(label: str, bytes: [u8], want: str) needs { std.test.Asserts } {
+    let got = outcome(bytes)
+    if got != want { std.test.fail_msg("$label: got $got, want $want") }
+}
+
+priv fn one(x: str) -> str { "{\"a\":$x}" }
+priv fn two(a: str, b: str) -> str { "{\"a\":$a,\"b\":$b}" }
+priv fn f32one(b: str, e: str) -> str { info("F32","[1]",b,e) }
+
+test "offset ranges" {
+    let ok = two(f32one("0","4"),f32one("4","8"))
+    rejects("valid",file(ok,8).view_of(),"ok")
+    rejects("overlap",file(two(f32one("0","4"),f32one("2","6")),8).view_of(),"Overlap")
+    rejects("same range",file(two(f32one("0","4"),f32one("0","4")),4).view_of(),"Overlap")
+    rejects("gap inside",file(two(f32one("0","4"),f32one("8","12")),12).view_of(),"Gap")
+    rejects("gap at start",file(one(f32one("4","8")),8).view_of(),"Gap")
+    rejects("end before begin",file(one(f32one("4","0")),4).view_of(),"Offsets")
+    rejects("truncated",file(ok,7).view_of(),"Truncated")
+    rejects("trailing",file(ok,9).view_of(),"Trailing")
+    rejects("no data",file(ok,0).view_of(),"Truncated")
+}
+
+test "empty tensors share an offset" {
+    let e = info("U8","[0]","0","0")
+    rejects("empties",file("{\"a\":$e,\"b\":$e}",0).view_of(),"ok")
+    rejects("empty then data",file(two(e,info("U8","[1]","0","1")),1).view_of(),"ok")
+    rejects("empty past end",file(one(info("U8","[0]","3","3")),3).view_of(),"Gap")
+}
+
+test "names, keys and dtypes" {
+    let a = f32one("0","4")
+    rejects("duplicate name",file("{\"a\":$a,\"a\":${f32one("4","8")}}",8).view_of(),"Duplicate")
+    rejects("duplicate name by escape",file("{\"a\":$a,\"\\u0061\":${f32one("4","8")}}",8).view_of(),"Duplicate")
+    rejects("duplicate field",file("{\"a\":{\"dtype\":\"F32\",\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[0,4]}}",4).view_of(),"Duplicate")
+    rejects("unsupported F8",file(one(info("F8_E4M3","[1]","0","1")),1).view_of(),"UnsupportedDType")
+    rejects("lowercase dtype",file(one(info("f32","[1]","0","4")),4).view_of(),"UnsupportedDType")
+    rejects("missing shape",file("{\"a\":{\"dtype\":\"F32\",\"data_offsets\":[0,4]}}",4).view_of(),"Missing")
+    rejects("unknown field",file("{\"a\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[0,4],\"x\":1}}",4).view_of(),"Syntax")
+    rejects("empty name",file("{\"\":$a}",4).view_of(),"Limit Bound.Name")
+    let long = std.bytes.Bytes.new()
+    for _ in 0..1024 { long.push_byte(97) }
+    let name = long.to_str()?
+    rejects("name at limit",file("{\"$name\":$a}",4).view_of(),"ok")
+    rejects("name over limit",file("{\"${name}a\":$a}",4).view_of(),"Limit Bound.Name")
+    rejects("reserved key holds a tensor",file("{\"__metadata__\":$a}",4).view_of(),"Syntax")
+}
+
+test "shape and byte length" {
+    rejects("too few bytes",file(one(info("F32","[2]","0","4")),4).view_of(),"ByteLength")
+    rejects("too many bytes",file(one(info("F32","[1]","0","8")),8).view_of(),"ByteLength")
+    rejects("scalar",file(one(info("F64","[]","0","8")),8).view_of(),"ok")
+    rejects("scalar wrong size",file(one(info("F64","[]","0","4")),4).view_of(),"ByteLength")
+    rejects("2x3 F16",file(one(info("F16","[2,3]","0","12")),12).view_of(),"ok")
+    rejects("rank 8",file(one(info("U8","[1,1,1,1,1,1,1,1]","0","1")),1).view_of(),"ok")
+    rejects("rank 9",file(one(info("U8","[1,1,1,1,1,1,1,1,1]","0","1")),1).view_of(),"Limit Bound.Rank")
+}
+
+test "size limits are checked before allocating" {
+    // The offsets claim sizes no file can hold. Each is refused from the header alone.
+    rejects("16 GiB",file(one(info("F32","[65536,65536]","0","4")),4).view_of(),"Limit Bound.Data")
+    rejects("zero axis hides nothing",file(one(info("F32","[0,4294967296,4294967296]","0","0")),0).view_of(),"Limit Bound.Data")
+    rejects("dimension over limit",file(one(info("U8","[4294967297]","0","1")),1).view_of(),"Limit Bound.Dimension")
+    rejects("exactly 4 GiB is claimed, not held",file(one(info("U8","[4294967296]","0","4294967296")),4).view_of(),"Truncated")
+    rejects("end past 4 GiB",file(one(info("U8","[4]","18446744073709551611","18446744073709551615")),4).view_of(),"Limit Bound.Data")
+}
+
+test "huge and odd numbers" {
+    rejects("offset over u64",file(one(info("U8","[1]","0","99999999999999999999")),1).view_of(),"Number")
+    rejects("dimension u64 max",file(one(info("U8","[18446744073709551615]","0","1")),1).view_of(),"Limit Bound.Dimension")
+    rejects("dimension 2^64",file(one(info("U8","[18446744073709551616]","0","1")),1).view_of(),"Number")
+    rejects("exponent",file(one(info("U8","[1e3]","0","1")),1).view_of(),"Syntax")
+    rejects("fraction",file(one(info("U8","[1.0]","0","1")),1).view_of(),"Syntax")
+    rejects("negative",file(one(info("U8","[-1]","0","1")),1).view_of(),"Syntax")
+    rejects("leading zero",file(one(info("U8","[01]","0","1")),1).view_of(),"Syntax")
+}
+
+test "header framing" {
+    rejects("seven bytes",pattern(0,7).view_of(),"TooShort")
+    let max = std.bytes.Bytes.new()
+    max.push_u64_le(std.u64.MAX)
+    rejects("length u64 max",max.view_of(),"HeaderLength")
+    let over = std.bytes.Bytes.new()
+    over.push_u64_le(16777217)
+    rejects("length over limit",over.view_of(),"HeaderLength")
+    let cut = std.bytes.Bytes.new()
+    cut.push_u64_le(100)
+    cut.push_str("{}")
+    rejects("length past end",cut.view_of(),"HeaderTruncated")
+    rejects("not an object",file("[]",0).view_of(),"Syntax")
+}
+
+test "header text" {
+    let a = info("F32","[1]","0","4")
+    rejects("empty header",file("",0).view_of(),"Syntax")
+    rejects("leading space",file(" {}",0).view_of(),"Syntax")
+    rejects("empty object",file("{}",0).view_of(),"ok")
+    rejects("trailing padding",file("{}      ",0).view_of(),"ok")
+    rejects("trailing tab and newline",file("{\"a\":$a}\t\n",4).view_of(),"ok")
+    rejects("trailing garbage",file("{\"a\":$a} x",4).view_of(),"Syntax")
+    rejects("second document",file("{}{}",0).view_of(),"Syntax")
+    rejects("trailing comma",file("{\"a\":$a,}",4).view_of(),"Syntax")
+    rejects("missing colon",file("{\"a\"$a}",4).view_of(),"Syntax")
+    rejects("unterminated string",file("{\"a",0).view_of(),"Syntax")
+    rejects("unterminated object",file("{\"a\":$a",4).view_of(),"Syntax")
+    rejects("bare word",file("{a:1}",0).view_of(),"Syntax")
+    rejects("null value",file("{\"a\":null}",0).view_of(),"Syntax")
+    rejects("raw newline in a string",file("{\"a\nb\":$a}",4).view_of(),"Syntax")
+    rejects("bad escape",file("{\"a\\x\":$a}",4).view_of(),"Syntax")
+    rejects("lone high surrogate",file("{\"\\ud800\":$a}",4).view_of(),"Syntax")
+    rejects("lone low surrogate",file("{\"\\udc00\":$a}",4).view_of(),"Syntax")
+    rejects("short unicode escape",file("{\"\\u12\":$a}",4).view_of(),"Syntax")
+    rejects("keys in another order",file("{\"a\":{\"data_offsets\":[0,4],\"shape\":[1],\"dtype\":\"F32\"}}",4).view_of(),"ok")
+    rejects("spaced tokens",file("{ \"a\" : { \"dtype\" : \"F32\" , \"shape\" : [ 1 ] , \"data_offsets\" : [ 0 , 4 ] } }",4).view_of(),"ok")
+}
+
+test "escapes decode to the same name" {
+    let a = info("U8","[1]","0","1")
+    let got = decode(file("{\"\\u00e9\\ud83d\\ude00\\n\\/\":$a}",1).view_of())?
+    assert got.entries[0].name == "\u{e9}\u{1F600}\n/"
+}
+
+test "invalid UTF-8 in the header" {
+    let h = std.bytes.Bytes.new()
+    h.push_str("{\"a")
+    h.push_byte(0xff)
+    h.push_str("\":{}}")
+    rejects("stray 0xff",raw(h.view_of(),pattern(0,0).view_of()).view_of(),"NotUtf8")
+    let overlong = std.bytes.Bytes.new()
+    overlong.push_str("{\"a")
+    overlong.push_byte(0xc0)
+    overlong.push_byte(0x80)
+    overlong.push_str("\":{}}")
+    rejects("overlong NUL",raw(overlong.view_of(),pattern(0,0).view_of()).view_of(),"NotUtf8")
+    let cut = std.bytes.Bytes.new()
+    cut.push_str("{}")
+    cut.push_byte(0xe2)
+    cut.push_byte(0x82)
+    rejects("cut sequence",raw(cut.view_of(),pattern(0,0).view_of()).view_of(),"NotUtf8")
+}
+
+test "deep nesting ends at the first misplaced bracket" {
+    let deep = std.bytes.Bytes.new()
+    for _ in 0..100000 { deep.push_byte(91) }
+    let arrays = deep.to_str()?
+    rejects("shape",file("{\"a\":{\"dtype\":\"F32\",\"shape\":$arrays",0).view_of(),"Syntax")
+    rejects("unknown field",file("{\"a\":{\"x\":$arrays",0).view_of(),"Syntax")
+    rejects("metadata",file("{\"__metadata__\":{\"k\":$arrays",0).view_of(),"Syntax")
+    let objects = std.bytes.Bytes.new()
+    for _ in 0..100000 { objects.push_str("{\"a\":") }
+    rejects("objects",file(objects.to_str()?,0).view_of(),"Syntax")
+}
+
+test "tensor count limit" {
+    let at = std.bytes.Bytes.new()
+    let over = std.bytes.Bytes.new()
+    at.push_str("{")
+    over.push_str("{")
+    let e = info("U8","[0]","0","0")
+    for i in 0..65536 {
+        if i > 0 { at.push_str(","); over.push_str(",") }
+        let one = "\"t$i\":$e"
+        at.push_str(one)
+        over.push_str(one)
+    }
+    over.push_str(",\"last\":$e}")
+    at.push_str("}")
+    rejects("65536 tensors",file(at.to_str()?,0).view_of(),"ok")
+    rejects("65537 tensors",file(over.to_str()?,0).view_of(),"Limit Bound.Tensors")
+}
+
+test "metadata section" {
+    let a = info("U8","[1]","0","1")
+    let ok = decode(file("{\"__metadata__\":{\"format\":\"pt\"},\"a\":$a}",1).view_of())?
+    assert ok.metadata.len() == 1 && ok.metadata[0].key == "format" && ok.metadata[0].value == "pt"
+    rejects("empty",file("{\"__metadata__\":{}}",0).view_of(),"ok")
+    rejects("number value",file("{\"__metadata__\":{\"k\":1}}",0).view_of(),"Syntax")
+    rejects("nested value",file("{\"__metadata__\":{\"k\":{\"j\":\"v\"}}}",0).view_of(),"Syntax")
+    rejects("not an object",file("{\"__metadata__\":[]}",0).view_of(),"Syntax")
+    rejects("duplicate key",file("{\"__metadata__\":{\"k\":\"1\",\"k\":\"2\"}}",0).view_of(),"Duplicate")
+    rejects("duplicate section",file("{\"__metadata__\":{},\"__metadata__\":{}}",0).view_of(),"Duplicate")
+}
+
+// ---- Writing and round trips ----
+
+test "a generated fixture survives encode and decode" {
+    let bytes = encode(fixture())?
+    same(decode(bytes.view_of())?,fixture())
+    assert encode(decode(hex_bytes(REFERENCE).view_of())?)? == hex_bytes(REFERENCE)
+}
+
+test "payload starts on an 8-byte boundary" {
+    let reader = std.bytes.Reader.new(encode(fixture())?.view_of())
+    assert (8+(reader.u64_le() ?? 1))%8 == 0
+}
+
+priv fn write_outcome(f: Safetensors) -> str {
+    try { let _ = encode(f)?; "ok" } catch { e => kind(e) }
+}
+
+test "writer refuses what the reader refuses" {
+    let one = entry(0,"a",.U8,[1])
+    let list = Vec.new<Entry>()
+    list.push(one.clone())
+    assert write_outcome(Safetensors { entries: list.clone(), metadata: Vec.new<Pair>() }) == "ok"
+    list.push(one.clone())
+    assert write_outcome(Safetensors { entries: list, metadata: Vec.new<Pair>() }) == "Duplicate"
+    let reserved = Vec.new<Entry>()
+    reserved.push(entry(0,"__metadata__",.U8,[1]))
+    assert write_outcome(Safetensors { entries: reserved, metadata: Vec.new<Pair>() }) == "ReservedName"
+    let empty = Vec.new<Entry>()
+    empty.push(entry(0,"",.U8,[1]))
+    assert write_outcome(Safetensors { entries: empty, metadata: Vec.new<Pair>() }) == "Limit Bound.Name"
+    let short = Vec.new<Entry>()
+    short.push(Entry { name: "a", dtype: .F32, shape: [2u64].to_vec(), data: pattern(0,4) })
+    assert write_outcome(Safetensors { entries: short, metadata: Vec.new<Pair>() }) == "ByteLength"
+    let deep = Vec.new<Entry>()
+    deep.push(Entry { name: "a", dtype: .U8, shape: [1u64,1,1,1,1,1,1,1,1].to_vec(), data: pattern(0,1) })
+    assert write_outcome(Safetensors { entries: deep, metadata: Vec.new<Pair>() }) == "Limit Bound.Rank"
+    let dup = Vec.new<Pair>()
+    dup.push(Pair { key: "k", value: "1" })
+    dup.push(Pair { key: "k", value: "2" })
+    assert write_outcome(Safetensors { entries: Vec.new<Entry>(), metadata: dup }) == "Duplicate"
+}
+
+test "names with quotes, controls and non-ASCII round trip" {
+    let list = Vec.new<Entry>()
+    list.push(entry(0,"a\"b\\c\n\t\u{1}\u{7f}\u{e9}\u{1F600}",.U8,[1]))
+    let f = Safetensors { entries: list, metadata: Vec.new<Pair>() }
+    same(decode(encode(f)?.view_of())?,f)
+}
+
+// ---- BloodTorch tensors ----
+
+test "an F32 tensor round trips through a file image" {
+    let t = bloodtorch.Tensor.from_vec([1.5f32,-2.0,0.0,3.25,1e-30,-0.0].to_vec(),[2,3])?
+    let list = Vec.new<Entry>()
+    list.push(Entry.from_tensor("w",t.clone()))
+    let back = decode(encode(Safetensors { entries: list, metadata: Vec.new<Pair>() })?.view_of())?
+    let u = back.entries[0].tensor()?
+    assert u.layout().shape() == t.layout().shape()
+    for i in 0..6 { assert u.values()[i].to_bits() == t.values()[i].to_bits() }
+}
+
+test "only F32 entries become tensors" {
+    let e = entry(0,"a",.F16,[2])
+    let r: Option<bloodtorch.Tensor> = try e.tensor()
+    assert r.is_none()
+}

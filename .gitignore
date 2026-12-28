@@ -1,0 +1,11 @@
+.tools/
+.tools
+runs/
+*.safetensors
+*.exe
+*.obj
+*.pdb
+*.tmp
+*.pyc
+__pycache__/
+.DS_Store

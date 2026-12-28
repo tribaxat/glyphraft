@@ -2,7 +2,7 @@
 
 Convert local model weights, configurations and tokenizers into validated BloodTorch artifacts.
 
-**Project status** — Planning. This repository tracks design and implementation work. No standalone package or executable is available yet. For working native GPT training and inference, see [BloodTorch v0.4.0](https://github.com/tribaxat/blood-torch/tree/v0.4.0).
+**Project status** — Early. The Blood package reads and writes bounded [safetensors files](docs/safetensors.md). Model mapping and import are planned. No executable is available yet. For working native GPT training and inference, see [BloodTorch v0.4.0](https://github.com/tribaxat/blood-torch/tree/v0.4.0).
 
 [Roadmap](ROADMAP.md) · [Open issues](https://github.com/tribaxat/glyphraft/issues) · [Ecosystem plan](https://github.com/tribaxat/blood-torch/issues/2)
 
