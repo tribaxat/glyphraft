@@ -67,9 +67,9 @@ The offset arithmetic uses comparisons and one subtraction that is guarded by th
 
 ## Writing
 
-`encode` writes entries in the given order with consecutive offsets and no padding between tensors, because gaps are forbidden. The header is padded with spaces so the data buffer starts at a multiple of 8 bytes. The writer applies the same name, shape, byte length and size rules as the reader and returns the same error type. `__metadata__` is written first when present.
+`encode` writes entries in the given order with consecutive offsets and no padding between tensors, because gaps are forbidden. Payloads are therefore not aligned to their element size (a tensor after an odd-sized one can start at any byte); the format does not require it, but a zero-copy reader such as mmap into numpy may copy or warn. It also refuses a summed payload above 4 GiB (`Limit` `Data`) before it allocates, so it never writes a file the reader refuses. Duplicate metadata and tensor names are found by sorting, so the cost stays n log n at the 65,536 entry cap. An empty metadata key is legal in both directions. The header is padded with spaces so the data buffer starts at a multiple of 8 bytes. The writer applies the same name, shape, byte length and size rules as the reader and returns the same error type. `__metadata__` is written first when present.
 
-`save` encodes the whole file in memory and calls `Fs.write_durable` with a stable flush. The standard library writes the bytes to an exclusive sibling file, flushes it, closes it, renames it over the target and flushes the directory. A failure before the rename removes the staged file and leaves the previous file unchanged. A process killed outright can leave its staged sibling behind, but never a partly written target.
+`save` encodes the whole file in memory and calls `Fs.write_durable` with a stable flush. The standard library writes the bytes to an exclusive sibling file, flushes it, closes it, renames it over the target and flushes the directory. A failure before the rename removes the staged file and leaves the previous file unchanged. A process killed outright can leave its staged sibling behind (named like `.m.safetensors.blood-tmp-<pid>-<seed>`, as large as the whole file), but never a partly written target. Nothing removes such files; delete them by hand, since repeated crashes fill the disk.
 
 ## API
 

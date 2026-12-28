@@ -351,3 +351,36 @@ test "only F32 entries become tensors" {
     let r: Option<bloodtorch.Tensor> = try e.tensor()
     assert r.is_none()
 }
+
+test "tensor ranges that tie on BEGIN sort by END" {
+    let e = info("U8","[0]","0","0")
+    rejects("data then empty",file(two(info("U8","[1]","0","1"),e),1).view_of(),"ok")
+}
+
+test "hex digits in escapes may be upper case" {
+    let a = info("U8","[1]","0","1")
+    let got = decode(file("{\"\\u00E9\\uD83D\\uDE00\":$a}",1).view_of())?
+    assert got.entries[0].name == "\u{e9}\u{1F600}"
+}
+
+test "an empty metadata key survives a round trip" {
+    let got = decode(file("{\"__metadata__\":{\"\":\"x\"}}",0).view_of())?
+    assert got.metadata.len() == 1 && got.metadata[0].key == ""
+    same(decode(encode(got.clone())?.view_of())?,got)
+}
+
+test "the writer refuses a total above 4 GiB before allocating" {
+    // Each entry is legal alone. The data is short on purpose: the total is checked first.
+    let list = Vec.new<Entry>()
+    list.push(Entry { name: "a", dtype: .U8, shape: [2147483649u64].to_vec(), data: Vec.new<u8>() })
+    list.push(Entry { name: "b", dtype: .U8, shape: [2147483649u64].to_vec(), data: Vec.new<u8>() })
+    assert write_outcome(Safetensors { entries: list, metadata: Vec.new<Pair>() }) == "Limit Bound.Data"
+}
+
+test "many metadata keys are checked in bounded time" {
+    // 65,536 distinct keys. A pairwise scan took seconds; sorting takes milliseconds.
+    let pairs = Vec.new<Pair>()
+    for i in 0..65536 { pairs.push(Pair { key: "k$i", value: "" }) }
+    let f = Safetensors { entries: Vec.new<Entry>(), metadata: pairs }
+    same(decode(encode(f.clone())?.view_of())?,f)
+}

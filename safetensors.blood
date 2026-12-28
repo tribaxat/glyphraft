@@ -87,12 +87,17 @@ fn byte_length(dtype: DType, shape: [u64]) -> u64 fails { SafetensorsError } {
 // A name is 1 to MAX_NAME bytes and not the metadata key. Sorting finds repeats.
 priv fn check_names(names: [str]) fails { SafetensorsError } {
     if names.len() > MAX_TENSORS { fail SafetensorsError.Limit { bound: .Tensors } }
-    let sorted = Vec.new<str>()
     for n in names {
         if n.len() == 0 || n.len() > MAX_NAME { fail SafetensorsError.Limit { bound: .Name } }
         if n == "__metadata__" { fail SafetensorsError.ReservedName }
-        sorted.push(n.clone())
     }
+    no_repeats(names)?
+}
+
+// Sorting finds repeats in n log n, so a hostile key count cannot cost n squared.
+priv fn no_repeats(keys: [str]) fails { SafetensorsError } {
+    let sorted = Vec.new<str>()
+    for k in keys { sorted.push(k.clone()) }
     sorted.sort()
     for i in 1..sorted.len() {
         if sorted[i] == sorted[i-1] { fail SafetensorsError.Duplicate { name: sorted[i].clone() } }
@@ -263,9 +268,6 @@ priv fn metadata(h: [u8], mut at: u64) -> Vec<Pair> fails { SafetensorsError } {
     if peek(h,at) == 125 { at = at+1; return out }
     while true {
         let key = string(h,mut at,MAX_NAME,.Name)?
-        for p in out {
-            if p.key == key { fail SafetensorsError.Duplicate { name: key } }
-        }
         expect(h,mut at,58)?
         let value = string(h,mut at,MAX_HEADER,.Header)?
         if out.len() == MAX_TENSORS { fail SafetensorsError.Limit { bound: .Tensors } }
@@ -276,6 +278,9 @@ priv fn metadata(h: [u8], mut at: u64) -> Vec<Pair> fails { SafetensorsError } {
         if c == 125 { break }
         if c != 44 { fail SafetensorsError.Syntax { at: at-1 } }
     }
+    let keys = Vec.new<str>()
+    for p in out { keys.push(p.key.clone()) }
+    no_repeats(keys)?
     out
 }
 
@@ -352,6 +357,12 @@ fn encode(f: Safetensors) -> Vec<u8> fails { SafetensorsError } {
     let names = Vec.new<str>()
     for e in f.entries { names.push(e.name.clone()) }
     check_names(names)?
+    let total: u64 = 0
+    for e in f.entries {
+        let size = byte_length(e.dtype,e.shape)?
+        if size > MAX_DATA-total { fail SafetensorsError.Limit { bound: .Data } }
+        total = total+size
+    }
     let header = std.bytes.Bytes.new()
     let plain = std.json.PutStrOptions {}
     header.push_str("{")
@@ -359,12 +370,14 @@ fn encode(f: Safetensors) -> Vec<u8> fails { SafetensorsError } {
     if f.metadata.len() > 0 {
         if f.metadata.len() > MAX_TENSORS { fail SafetensorsError.Limit { bound: .Tensors } }
         header.push_str("\"__metadata__\":{")
+        let keys = Vec.new<str>()
+        for p in f.metadata {
+            if p.key.len() > MAX_NAME { fail SafetensorsError.Limit { bound: .Name } }
+            keys.push(p.key.clone())
+        }
+        no_repeats(keys)?
         for i in 0..f.metadata.len() {
             let p = f.metadata[i]
-            if p.key.len() == 0 || p.key.len() > MAX_NAME { fail SafetensorsError.Limit { bound: .Name } }
-            for j in 0..i {
-                if f.metadata[j].key == p.key { fail SafetensorsError.Duplicate { name: p.key.clone() } }
-            }
             if i > 0 { header.push_str(",") }
             std.json.push_str_with(mut header,p.key,plain)
             header.push_str(":")
