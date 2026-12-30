@@ -214,12 +214,12 @@ priv fn tensor_info(h: [u8], mut at: u64, name: str) -> Raw fails { SafetensorsE
     let seen: u64 = 0
     while true {
         let key_at = at
-        let key = string(h,mut at,16,.Name)?
+        let key = string(h,mut at,MAX_NAME,.Name)?
         expect(h,mut at,58)?
         let bit: u64 = 0
         if key == "dtype" {
             bit = 1
-            let d = string(h,mut at,16,.Name)?
+            let d = string(h,mut at,MAX_NAME,.Name)?
             r.dtype = DType.parse(d) ?? { fail SafetensorsError.UnsupportedDType { name: d } }
         } else if key == "shape" {
             bit = 2

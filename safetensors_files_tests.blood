@@ -2,7 +2,8 @@ namespace glyphraft
 
 // A filesystem that behaves as the real one except at one point, chosen by
 // `stop`, where the save is interrupted: 1 after half of the staged bytes
-// are written, 2 just before the staged file would be renamed over the target.
+// are written, 2 just before the staged file would be renamed over the target,
+// 3 at the flush, with code -3 for a stable flush and -4 for a weaker one.
 // Every other operation goes to the real disk below it.
 layer Interrupt(stop: u64): std.sys.Fs needs { std.sys.Fs } {
     fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
@@ -32,7 +33,10 @@ layer Interrupt(stop: u64): std.sys.Fs needs { std.sys.Fs } {
     fn remove_tree(path: str) fails { std.sys.IoError } { std.sys.Fs.remove_tree(path)? }
     fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } { std.sys.Fs.open(path,how)? }
     fn read_some(fd: std.os.Fd, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { std.sys.Fs.read_some(fd,mut into)? }
-    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } { std.sys.Fs.sync(fd,how)? }
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } {
+        if stop == 3 { fail std.sys.io(std.sys.IoKind.Other { code: if how is .Stable { -3 } else { -4 } }, "sync") }
+        std.sys.Fs.sync(fd,how)?
+    }
     fn lock(fd: std.os.Fd, how: std.os.FlockMode) fails { std.sys.IoError } { std.sys.Fs.lock(fd,how)? }
     fn size(fd: std.os.Fd) -> u64 fails { std.sys.IoError } { std.sys.Fs.size(fd)? }
     fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { std.sys.Fs.read_at(fd,at,len,mut into)? }
@@ -102,6 +106,10 @@ test "an interrupted save keeps the previous file" {
         try { save(path,fixture())?; 0 } catch { std.sys.IoError { kind: std.sys.IoKind.Other { code }, .. } => code, _ => -2 }
     }
     assert published == -1
+    let flushed = provide { Interrupt(3) } {
+        try { save(path,fixture())?; 0 } catch { std.sys.IoError { kind: std.sys.IoKind.Other { code }, .. } => code, _ => -2 }
+    }
+    assert flushed == -3
     assert std.sys.Fs.read(path)? == before
     assert folder(dir)? == ["model.safetensors"].to_vec()
     same(load(path)?,old_model())
