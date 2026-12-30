@@ -26,11 +26,7 @@ enum TokenizerError {
 }
 
 // `file_ids[i]` is the file's ID of BloodTorch token i.
-struct Bpe { native: bloodtorch.Tokenizer, file_ids: Vec<u64>, ranks: Vec<Rank> }
-
-// A pair of BloodTorch tokens and the token it becomes, sorted by pair.
-@derive(Copy)
-struct Rank { left: u64, right: u64, id: u64 }
+struct Bpe { native: bloodtorch.Tokenizer, file_ids: Vec<u64> }
 
 priv struct Token { name: str, file_id: u64 }
 
@@ -131,107 +127,16 @@ fn Bpe.parse(vocab: [u8], merges: [u8], size: u64, end: u64) -> Bpe fails { Toke
     for i in 0..tokens.len() {
         if native[i] == UNSET { fail TokenizerError.UnusedToken { token: tokens[i].name.clone() } }
     }
-    let ranks = Vec.with_capacity<Rank>(pairs.len())
-    for i in 0..pairs.len() { ranks.push(Rank { left: pairs[i].left, right: pairs[i].right, id: 257+i }) }
-    ranks.sort_by { (a: Rank, b: Rank) -> std.Ordering => if a.left != b.left { a.left.cmp(b.left) } else { a.right.cmp(b.right) } }
     // The checks above leave one reason to refuse: more than 4 MiB of decoded pieces.
     let tok = try { bloodtorch.Tokenizer.from_pairs(pairs,true)? } catch { std.Malformed { .. } => fail TokenizerError.Expansion }
-    Bpe { native: tok, file_ids, ranks }
+    Bpe { native: tok, file_ids }
 }
 
 // ---- Encoding ----
 
-priv fn in_ranges(table: [u32], c: u32) -> bool {
-    let lo: u64 = 0
-    let hi = table.len()/2
-    while lo < hi {
-        let mid = lo+(hi-lo)/2
-        if c > table[2*mid+1] { lo = mid+1 } else if c < table[2*mid] { hi = mid } else { return true }
-    }
-    false
-}
-
-@derive(Copy, Eq, Show)
-priv enum Class { Space, Letter, Number, Other }
-
-priv fn class_of(c: std.text.Char) -> Class {
-    if c < 128 {
-        if (c >= 97 && c <= 122) || (c >= 65 && c <= 90) { return .Letter }
-        if c >= 48 && c <= 57 { return .Number }
-        return if c == 32 || (c >= 9 && c <= 13) { .Space } else { .Other }
-    }
-    if std.text.is_whitespace(c) { .Space } else if in_ranges(LETTERS,c) { .Letter } else if in_ranges(NUMBERS,c) { .Number } else { .Other }
-}
-
-// The end of the piece that starts at `at`, for the pattern
-// 's|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+
-priv fn piece_end(text: str, at: u64) -> u64 {
-    if text.byte(at) == 39 {
-        for suffix in ["'s","'t","'re","'ve","'m","'ll","'d"] {
-            if text.matches_at(at,suffix) { return at+suffix.len() }
-        }
-    }
-    let first = std.text.decode_char(text,at)
-    let i = at+first.len
-    let class = class_of(first.c)
-    if first.c == 32 && i < text.len() { class = class_of(std.text.decode_char(text,i).c) }
-    let last = at
-    while i < text.len() {
-        let next = std.text.decode_char(text,i)
-        if class_of(next.c) != class { break }
-        last = i
-        i = i+next.len
-    }
-    // White space before a word leaves its last character to the word.
-    if class == .Space && i < text.len() && last > at { last } else { i }
-}
-
-priv fn Bpe.pair(b: Bpe, left: u64, right: u64) -> u64 {
-    let lo: u64 = 0
-    let hi = b.ranks.len()
-    while lo < hi {
-        let mid = lo+(hi-lo)/2
-        let r = b.ranks[mid]
-        if r.left == left && r.right == right { return r.id }
-        if r.left < left || (r.left == left && r.right < right) { lo = mid+1 } else { hi = mid }
-    }
-    UNSET
-}
-
 // BloodTorch IDs. No normalization and no added space. Text never produces the
 // end-of-text token, so a document cannot forge one.
-fn Bpe.encode(b: Bpe, text: str) -> Vec<u64> {
-    let out = Vec.new<u64>()
-    let at: u64 = 0
-    while at < text.len() {
-        let end = piece_end(text,at)
-        let ids = Vec.with_capacity<u64>(end-at)
-        for i in at..end { ids.push(text.byte(i).to_u64()) }
-        while ids.len() > 1 {
-            // The earliest merge has the lowest ID.
-            let best = UNSET
-            for i in 1..ids.len() { best = std.num.min(best,b.pair(ids[i-1],ids[i])) }
-            if best == UNSET { break }
-            let m = b.native.merges[best-257]
-            let kept: u64 = 0
-            let i: u64 = 0
-            while i < ids.len() {
-                if i+1 < ids.len() && ids[i] == m.left && ids[i+1] == m.right {
-                    ids[kept] = best
-                    i = i+2
-                } else {
-                    ids[kept] = ids[i]
-                    i = i+1
-                }
-                kept = kept+1
-            }
-            ids.truncate(kept)
-        }
-        for id in ids { out.push(id) }
-        at = end
-    }
-    out
-}
+fn Bpe.encode(b: Bpe, text: str) -> Vec<u64> { b.native.encode(text) }
 
 fn Bpe.to_file(b: Bpe, ids: [u64]) -> Vec<u64> {
     let out = Vec.with_capacity<u64>(ids.len())

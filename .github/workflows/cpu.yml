@@ -31,5 +31,3 @@ jobs:
           if ($LASTEXITCODE) { throw 'Fixture differs' }
           python -I verify/gpt2_reference.py selftest
           if ($LASTEXITCODE) { throw 'Reference selftest failed' }
-          python -I verify/categories.py check
-          if ($LASTEXITCODE) { throw 'Category table differs' }

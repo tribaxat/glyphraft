@@ -60,11 +60,11 @@ The mask buffers `h.N.attn.bias` and `h.N.attn.masked_bias` are skipped without 
 - **Byte fallback.** All 256 byte tokens must exist, so every text has an encoding.
 - **Normalization.** None, and no space is added. A folder that sets `add_prefix_space` in `tokenizer_config.json` gets other IDs here than in Hugging Face, because that file is not read.
 - **Merges.** A first line that starts with `#version:` is skipped. Without it, the first line is a merge. Hugging Face's Python tokenizer always drops the first line, so it differs on such a file.
-- **Segmentation.** The GPT-2 pattern with Unicode general categories L and N from `letters_numbers.blood` (Unicode 16) and the White_Space property. Newer characters count as punctuation.
+- **Segmentation.** The GPT-2 pattern with Unicode general categories L and N (Unicode 16) and the White_Space property. Newer characters count as punctuation.
 - **Numbering.** BloodTorch orders tokens as 256 bytes, `<|endoftext|>`, then merges. `encode` returns these IDs. `Bpe.to_file` gives the file's IDs and `Bpe.from_file` the reverse table.
 - **Consistency.** Each token must be a byte, `<|endoftext|>` or the product of exactly one merge whose parts came earlier. IDs must be 0 to n-1, each used once.
 
-`m.tokenizer` and BloodTorch's own encoder `m.state.tok`, which its worker uses, give the same IDs. This needs BloodTorch v0.6.2. Earlier versions class some non-ASCII numbers and combining marks as letters.
+`Bpe.encode` calls BloodTorch's encoder, so `m.tokenizer`, `m.state.tok` and BloodTorch's worker give the same IDs. This needs BloodTorch v0.6.2 or later. Earlier versions class some non-ASCII numbers and combining marks as letters.
 
 ## Limits
 
@@ -89,7 +89,6 @@ pwsh -NoProfile -File build.ps1               # all tests, no Python
 pwsh -NoProfile -File verify/roundtrip.ps1    # export and import in new processes, no Python
 python -I verify/gpt2_reference.py check      # optional, regenerates the fixture
 python -I verify/gpt2_reference.py selftest   # optional, checks the reference itself
-python -I verify/categories.py check          # optional, complete only with Unicode 16 (Python 3.14)
 pwsh -NoProfile -File verify/published.ps1 -Model path/to/gpt2 -Python path/to/python.exe   # optional, see below
 ```
 
@@ -104,7 +103,7 @@ pwsh -NoProfile -File verify/published.ps1 -Model path/to/gpt2 -Python path/to/p
 
 `verify/published.ps1` compares a downloaded GPT-2 small folder with Hugging Face's own tokenizer and model. It needs a Python with transformers and PyTorch, downloads nothing and is not part of CI. Set `GLYPHRAFT_HF` if the packages are in a separate folder. On 30 December 2026 it was run on one Windows desktop with `openai-community/gpt2` at revision `607a30d`, transformers 5.27.1, tokenizers 0.23.3 and PyTorch 2.16.0.
 
-- **Tokens.** Both encoders gave Hugging Face's IDs for every text: all Unicode characters in several contexts, 100,000 random mixtures, 30 edge cases and the source files of this repository. Hugging Face was told to read `<|endoftext|>` as plain text, as GlyphRaft does.
+- **Tokens.** The IDs equal Hugging Face's for every text: all Unicode characters in several contexts, 100,000 random mixtures, 30 edge cases and the source files of this repository. Hugging Face was told to read `<|endoftext|>` as plain text, as GlyphRaft does.
 - **Logits.** The best token was the same at every position of 11 sequences of 1 to 128 tokens. The largest distance to PyTorch in 64-bit was 0.0088, for logits up to 339. PyTorch's own 32-bit result was up to 0.0092 away from it. The check allows 0.01.
 - **Greedy output.** Four prompts continued to 128 tokens gave the same text.
 

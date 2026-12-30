@@ -1,7 +1,7 @@
 namespace published
 
-// Writes GlyphRaft and BloodTorch results for verify/gpt2_huggingface.py.
-//   published tokens MODEL_DIR TEXTS OUT       both encoders, in the file's numbering
+// Writes GlyphRaft results for verify/gpt2_huggingface.py.
+//   published tokens MODEL_DIR TEXTS OUT       token IDs in the file's numbering
 //   published logits MODEL_DIR IDS OUT         logits in the file's numbering
 // Every record starts with its length as a little-endian u32.
 @derive(Show)
@@ -33,7 +33,6 @@ pub fn main() fails {
                 let .Some(bytes) = r.take(len) else { fail Problem.Input }
                 let text = std.text.from_utf8_slice(bytes)?
                 put(mut out,b.to_file(b.encode(text)))
-                put(mut out,b.to_file(b.native.encode(text)))
             }
         } else if args[0] == "logits" {
             let m = glyphraft.Gpt2.load(dir)?

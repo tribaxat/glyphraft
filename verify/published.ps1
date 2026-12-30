@@ -1,6 +1,6 @@
 # Optional: compare a downloaded GPT-2 small folder with Hugging Face's own programs.
 # Needs config.json, vocab.json, merges.txt and model.safetensors in -Model, and a
-# Python with transformers and PyTorch. Nothing is downloaded. About a minute.
+# Python with transformers and PyTorch. Nothing is downloaded. About two minutes.
 param(
     [Parameter(Mandatory)][string]$Model,
     [string]$Python = 'python',

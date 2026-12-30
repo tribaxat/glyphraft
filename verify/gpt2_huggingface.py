@@ -132,14 +132,13 @@ def compare_tokens(model_dir, work, shards):
           f"Python Unicode {unicodedata.unidata_version}")
     items = texts()
     want = encode(tokenizer(model_dir), [t for _, t in items])
-    bad = {"glyphraft": [], "bloodtorch": []}
+    bad = []
     seen = 0
     for k in range(shards):
         got = records(f"{work}/tokens-{k}.bin")
         for i in range(k, len(items), shards):
-            for name in bad:
-                if next(got) != want[i]:
-                    bad[name].append(i)
+            if next(got) != want[i]:
+                bad.append(i)
             seen += 1
         if next(got, None) is not None:
             raise SystemExit("Extra records")
@@ -147,8 +146,7 @@ def compare_tokens(model_dir, work, shards):
         raise SystemExit("Missing records")
     kinds = {k: sum(1 for x, _ in items if x == k) for k in ("edge", "scalar", "random", "file")}
     print(f"tokens: {sum(map(len, want))} in {len(items)} texts {kinds}")
-    for name, rows in bad.items():
-        print(f"  {name}: {len(rows)} texts differ", [(items[i][0], i) for i in rows[:10]])
+    print(f"  {len(bad)} texts differ", [(items[i][0], i) for i in bad[:10]])
     return bad
 
 
@@ -186,7 +184,7 @@ if __name__ == "__main__":
     if command == "inputs":
         inputs(model_dir, work, shards)
     elif command == "tokens":
-        sys.exit(1 if any(compare_tokens(model_dir, work, shards).values()) else 0)
+        sys.exit(1 if compare_tokens(model_dir, work, shards) else 0)
     elif command == "logits":
         sys.exit(0 if compare_logits(model_dir, work) else 1)
     else:

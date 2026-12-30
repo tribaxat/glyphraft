@@ -91,7 +91,6 @@ test "a merge does not cross from a letter to a number or a mark" {
     let b = read_files(bpe_files(["a \u{c2}"],false),257)?
     assert b.encode("a\u{aa}") == [257u64,170].to_vec()
     assert b.encode("a\u{b2}") == [97u64,194,178].to_vec()
-    assert b.native.encode("a\u{aa}") == b.encode("a\u{aa}") && b.native.encode("a\u{b2}") == b.encode("a\u{b2}")
 }
 
 test "text cannot forge the end-of-text token" {
@@ -166,26 +165,6 @@ test "written files read back as the same tokenizer" {
     }
 }
 
-priv fn ordered(table: [u32]) -> bool {
-    for i in 0..(table.len()/2) {
-        if table[2*i] > table[2*i+1] || (i > 0 && table[2*i] <= table[2*i-1]+1) { return false }
-    }
-    true
-}
-
-test "category ranges are ordered and agree with the standard library" {
-    assert ordered(LETTERS) && ordered(NUMBERS)
-    // Every letter is Alphabetic, and every number is alphanumeric.
-    for c in 0..0x110000 {
-        if c >= 0xD800 && c <= 0xDFFF { continue }
-        let x = std.text.Char(c.to_u32())
-        let letter = in_ranges(LETTERS,x)
-        let number = in_ranges(NUMBERS,x)
-        if letter && (number || !std.text.is_alphabetic(x)) { std.test.fail_msg("letter $c") }
-        if number && !std.text.is_alphanumeric(x) { std.test.fail_msg("number $c") }
-    }
-}
-
 // ---- Reference ----
 
 priv fn numbers(item: std.json.DocNode, key: str) -> Vec<u64> {
@@ -194,6 +173,78 @@ priv fn numbers(item: std.json.DocNode, key: str) -> Vec<u64> {
         for k in 0..list.len() { if list.at(k) is .Some(n) { out.push(n.as_u64() ?? UNSET) } }
     }
     out
+}
+
+priv fn byte_ids(text: str, from: u64, to: u64) -> Vec<u64> {
+    let out = Vec.with_capacity<u64>(to-from)
+    for i in from..to { out.push(text.byte(i).to_u64()) }
+    out
+}
+
+priv fn join(ids: [u64], m: bloodtorch.Merge, id: u64) -> Vec<u64> {
+    let out = Vec.with_capacity<u64>(ids.len())
+    let i: u64 = 0
+    while i < ids.len() {
+        let hit = i+1 < ids.len() && ids[i] == m.left && ids[i+1] == m.right
+        out.push(if hit { id } else { ids[i] })
+        i = if hit { i+2 } else { i+1 }
+    }
+    out
+}
+
+// Merges that turn text[from..to] into one token must apply inside each piece
+// and never across two.
+priv fn probe(text: str, pieces: [u64], from: u64, to: u64) -> bool fails { std.Malformed } {
+    let merges = Vec.new<bloodtorch.Merge>()
+    let span = byte_ids(text,from,to)
+    while span.len() > 1 {
+        let m = bloodtorch.Merge { left: span[0], right: span[1] }
+        span = join(span,m,257+merges.len())
+        merges.push(m)
+    }
+    let want = Vec.new<u64>()
+    let start: u64 = 0
+    for size in pieces {
+        let ids = byte_ids(text,start,start+size)
+        for i in 0..merges.len() { ids = join(ids,merges[i],257+i) }
+        for id in ids { want.push(id) }
+        start = start+size
+    }
+    bloodtorch.Tokenizer.from_pairs(merges,true)?.encode(text) == want
+}
+
+// Whether the encoder splits `text` into pieces of these byte lengths. BloodTorch
+// does not publish its split, so each piece and each boundary is probed with merges.
+priv fn splits_into(text: str, pieces: [u64]) -> bool fails { std.Malformed } {
+    let start: u64 = 0
+    for i in 0..pieces.len() {
+        let end = start+pieces[i]
+        if pieces[i] == 0 || end > text.len() || !probe(text,pieces,start,end)? { return false }
+        if i+1 < pieces.len() {
+            let next = end+pieces[i+1]
+            if pieces[i+1] == 0 || next > text.len() { return false }
+            // Equal bytes could pair up beside the boundary, so probe all of them in both pieces.
+            let from = end-1
+            let to = end+1
+            if text.byte(from) == text.byte(end) {
+                while from > start && text.byte(from-1) == text.byte(end) { from = from-1 }
+                while to < next && text.byte(to) == text.byte(end) { to = to+1 }
+            }
+            if !probe(text,pieces,from,to)? { return false }
+        }
+        start = end
+    }
+    start == text.len()
+}
+
+test "the split check notices a missing, extra or moved boundary" {
+    let text = "a     b1"
+    assert splits_into(text,[1u64,4,2,1])?
+    assert !splits_into(text,[1u64,4,3])?
+    assert !splits_into(text,[1u64,2,2,2,1])?
+    assert !splits_into(text,[1u64,3,1,2,1])?
+    assert !splits_into(text,[1u64,5,1,1])?
+    assert !splits_into(text,[1u64,4,2])?
 }
 
 test "pieces and token IDs match the reference for each text" {
@@ -209,18 +260,9 @@ test "pieces and token IDs match the reference for each text" {
         let .Some(node) = item.get("text") else { std.test.fail_msg("text $i"); continue }
         let .Some(text) = node.as_str() else { std.test.fail_msg("text $i"); continue }
         // The small merge list hides a wrong split, so the split is compared as well.
-        let pieces = Vec.new<u64>()
-        let start: u64 = 0
-        while start < text.len() {
-            let end = piece_end(text,start)
-            pieces.push(end-start)
-            start = end
-        }
-        if pieces != numbers(item,"pieces") { std.test.fail_msg("pieces of case $i: ${std.json.encode(text)}") }
+        if !splits_into(text,numbers(item,"pieces"))? { std.test.fail_msg("pieces of case $i: ${std.json.encode(text)}") }
         let got = b.encode(text)
         if b.to_file(got) != numbers(item,"ids") { std.test.fail_msg("IDs of case $i: ${std.json.encode(text)}") }
-        // BloodTorch's worker uses its own encoder for the same tokenizer.
-        if b.native.encode(text) != got { std.test.fail_msg("BloodTorch IDs of case $i: ${std.json.encode(text)}") }
         assert b.native.text(got)? == text
     }
     }
