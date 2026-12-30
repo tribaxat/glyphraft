@@ -135,6 +135,7 @@ test "weight files that do not fit are refused" {
     assert weight_outcome(renamed(s,"transformer.h.1.ln_1.bias","transformer.h.2.ln_1.bias")) == "Missing h.1.ln_1.bias"
     assert weight_outcome(renamed(s,"transformer.h.0.attn.bias","transformer.h.0.attn.scale")) == "Unknown transformer.h.0.attn.scale"
     assert weight_outcome(renamed(s,"transformer.h.0.attn.bias","transformer.h.2.attn.bias")) == "Unknown transformer.h.2.attn.bias"
+    assert weight_outcome(renamed(s,"transformer.h.0.attn.bias","transformer.h.0.attn.masked_bias")) == "ok"
     assert weight_outcome(renamed(s,"transformer.h.0.attn.bias","score.weight")) == "Unknown score.weight"
     assert weight_outcome(renamed(s,"transformer.ln_f.bias","ln_f.bias")) == "Missing ln_f.bias"
 
@@ -155,6 +156,15 @@ test "weight files that do not fit are refused" {
         odd.weights.entries[b].data[d-1] = (top >> 8).to_u8()
         odd.weights.entries[b].data[d-2] = (top & 0xff).to_u8()
         assert weight_outcome(odd) == "NotFinite ln_f.bias"
+    }
+    // The first element of every weight is checked too.
+    for w in s.model()?.config.weights() {
+        let odd = s.clone()
+        let k = named(odd.weights,"transformer.${w.name}")
+        odd.weights.entries[k].data[2] = 0x80
+        odd.weights.entries[k].data[3] = 0x7f
+        let got = weight_outcome(odd)
+        if got != "NotFinite ${w.name}" { std.test.fail_msg("${w.name}: $got") }
     }
     let large = s.clone()
     let d = large.weights.entries[b].data.len()
@@ -230,13 +240,39 @@ test "an exported model imports as the same model" {
     }
 }
 
+test "an export refuses a folder that holds any one of its files" {
+    provide { std.sys.Host } {
+    let m = Gpt2.load(FIXTURE_DIR)?
+    for name in ["config.json","vocab.json","merges.txt","model.safetensors"] {
+        let dir = std.r#test.TempDir.with_prefix("glyphraft")?.keep()
+        std.sys.Fs.write(std.path.join(dir,name),[1u8].to_vec())?
+        let r = try { m.save(dir)?; "saved" } catch { std.sys.IoError { kind: std.sys.IoKind.Exists, .. } => "exists", _ => "other" }
+        if r != "exists" { std.test.fail_msg("$name: $r") }
+        assert folder(dir)? == [name.clone()].to_vec() && std.sys.Fs.read(std.path.join(dir,name))? == [1u8].to_vec()
+        std.sys.Fs.remove_tree(dir)?
+    }
+    }
+}
+
+test "head width and epsilon come from the configuration" {
+    provide { std.sys.Host } {
+    let s = source()?
+    let text = std.text.from_utf8(s.config.clone())?
+    let other = text.replace("\"n_head\": 2","\"n_head\": 1").replace("1e-05","0.0003")
+    s.config = std.bytes.of_str(other)
+    let m = s.model()?
+    assert m.state.g.absolute_head == 16 && m.state.g.epsilon == 0.0003
+    assert Config.parse(std.bytes.of_str(m.config_json()).view_of())? == Config { positions: 128, ..m.config }
+    }
+}
+
 test "an interrupted export does not load" {
     provide { std.sys.Host } {
     let dir = std.r#test.TempDir.with_prefix("glyphraft")?.keep()
     let m = Gpt2.load(FIXTURE_DIR)?
-    let r = provide { Interrupt(2) } { try { m.save(dir)?; "saved" } catch { _ => "failed" } }
-    assert r == "failed" && folder(dir)?.is_empty()
-    save(std.path.join(dir,"model.safetensors"),m.tensors())?
+    let r = provide { Interrupt(4) } { try { m.save(dir)?; "saved" } catch { _ => "failed" } }
+    // The other three files are complete before config.json is written.
+    assert r == "failed" && folder(dir)?.len() == 3 && !std.sys.Fs.exists(std.path.join(dir,"config.json"))?
     let r = try { let _ = Gpt2.load(dir)?; "loaded" } catch { std.sys.IoError { .. } => "io", _ => "other" }
     assert r == "io"
     std.sys.Fs.remove_tree(dir)?

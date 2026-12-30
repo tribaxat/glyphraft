@@ -13,7 +13,7 @@ let out = m.state.g.forward(m.state.p,ids,ids.len())   // logits, up to 128 toke
 | Area | Supported | Refused or missing |
 | --- | --- | --- |
 | Family | `gpt2` with learned positions, `gelu_new` and tied output weights | Every other `model_type` |
-| Files | `config.json`, `vocab.json`, `merges.txt`, `model.safetensors` | `tokenizer.json`, `added_tokens.json`, sharded or pickled weights are never opened |
+| Files | `config.json`, `vocab.json`, `merges.txt`, `model.safetensors` | Any other file is never opened, including `tokenizer.json`, `tokenizer_config.json`, `added_tokens.json` and sharded or pickled weights |
 | Weights | F32 | F16, BF16 and quantized weights |
 | Context | The first 128 positions | Longer inputs. BloodTorch v0.6.1 stores 128 position rows |
 | Use | CPU inference | Training and CUDA |
@@ -29,7 +29,7 @@ A setting is supported, ignored or refused. An unknown key fails with `Unknown`,
 | `model_type`, `n_layer`, `n_embd`, `n_head`, `n_positions`, `vocab_size`, `bos_token_id`, `eos_token_id` | Required |
 | `n_layer` | 1 to 128 |
 | `n_embd`, `n_head` | Width up to 4,096, head width a multiple of 8 |
-| `n_positions` | At least 128. `n_ctx` must be equal if present |
+| `n_positions` | 128 to 1,048,576. `n_ctx` must be equal if present |
 | `vocab_size` | 257 to 65,536 |
 | `n_inner` | `null` or 4 × `n_embd` |
 | `layer_norm_epsilon` | Positive and finite, 1e-5 if absent |
@@ -37,7 +37,7 @@ A setting is supported, ignored or refused. An unknown key fails with `Unknown`,
 | `scale_attn_weights`, `tie_word_embeddings` | `true` |
 | `scale_attn_by_inverse_layer_idx`, `reorder_and_upcast_attn`, `add_cross_attention` | `false` |
 | `bos_token_id`, `eos_token_id` | Both the ID of the end-of-text token |
-| Dropout, initialization, summary head, cache, dtype labels, `architectures`, `pad_token_id`, `task_specific_params` and version keys | Ignored. The full list is `ignored` in `config.blood` |
+| Dropout, initialization, summary head, class labels, cache, dtype labels, `architectures`, `pad_token_id`, `task_specific_params` and version keys | Ignored. The full list is `ignored` in `config.blood` |
 
 The dtype labels are ignored because each tensor states its own type.
 
@@ -52,13 +52,14 @@ The dtype labels are ignored because each tensor states its own type.
 | `h.N.attn.c_attn`, `attn.c_proj`, `mlp.c_fc`, `mlp.c_proj` `.weight` | [inputs, outputs] | Transposed |
 | Biases, `h.N.ln_1`, `h.N.ln_2`, `ln_f` | [size] | None |
 
-The mask buffers `h.N.attn.bias` and `h.N.attn.masked_bias` are skipped. `lm_head.weight` is accepted only if it equals `wte.weight` byte for byte. A missing tensor, any other extra tensor, a wrong shape or type, and a NaN or infinite value are refused by name.
+The mask buffers `h.N.attn.bias` and `h.N.attn.masked_bias` are skipped without being read, so attention is always causal. `lm_head.weight` is accepted only if it equals `wte.weight` byte for byte. A missing tensor, any other extra tensor, a wrong shape or type, and a NaN or infinite value are refused by name.
 
 ## Tokenizer
 
 - **Special tokens.** `<|endoftext|>` is the only one. Text never produces it, so a document cannot forge a boundary. Add ID 256 yourself where you need it.
 - **Byte fallback.** All 256 byte tokens must exist, so every text has an encoding.
-- **Normalization.** None, and no space is added.
+- **Normalization.** None, and no space is added. A folder that sets `add_prefix_space` in `tokenizer_config.json` gets other IDs here than in Hugging Face, because that file is not read.
+- **Merges.** A first line that starts with `#version:` is skipped. Without it, the first line is a merge. Hugging Face's Python tokenizer always drops the first line, so it differs on such a file.
 - **Segmentation.** The GPT-2 pattern with Unicode general categories L and N from `letters_numbers.blood` (Unicode 16) and the White_Space property. Newer characters count as punctuation.
 - **Numbering.** BloodTorch orders tokens as 256 bytes, `<|endoftext|>`, then merges. `encode` returns these IDs. `Bpe.to_file` gives the file's IDs and `Bpe.from_file` the reverse table.
 - **Consistency.** Each token must be a byte, `<|endoftext|>` or the product of exactly one merge whose parts came earlier. IDs must be 0 to n-1, each used once.
@@ -79,7 +80,7 @@ Import holds the file, its tensors and the converted model in memory at the same
 
 ## Export
 
-`Gpt2.save` writes the four files with Hugging Face names and layouts, the original token numbering and 128 positions. It refuses a folder that already has one of them. `config.json` is written last, so an interrupted export does not load. `Gpt2.btp1` returns the bytes of a BTP1 file for the BloodTorch CPU worker's `base` field.
+`Gpt2.save` writes the four files with Hugging Face names and layouts, the original token numbering and 128 positions. It refuses a folder that already has one of them. The check comes before the first write, so do not export to one folder from two processes at once: their files could mix. `config.json` is written last, so an interrupted export does not load. `Gpt2.btp1` returns the bytes of a BTP1 file for the BloodTorch CPU worker's `base` field.
 
 ## Verification
 
@@ -88,7 +89,7 @@ pwsh -NoProfile -File build.ps1               # all tests, no Python
 pwsh -NoProfile -File verify/roundtrip.ps1    # export and import in new processes, no Python
 python -I verify/gpt2_reference.py check      # optional, regenerates the fixture
 python -I verify/gpt2_reference.py selftest   # optional, checks the reference itself
-python -I verify/categories.py check          # optional, needs Unicode 16 (Python 3.14)
+python -I verify/categories.py check          # optional, complete only with Unicode 16 (Python 3.14)
 ```
 
 `fixtures/gpt2-tiny` is generated data under this repository's license: 2 layers, width 16, 2 heads, 160 positions and 60 merges. `verify/gpt2_reference.py` wrote it with the Python standard library and shares no code with the package.

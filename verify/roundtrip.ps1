@@ -33,6 +33,8 @@ try {
     [IO.File]::WriteAllText("$dir\copy\config.json", $config.Replace('"n_embd"', '"rope_theta": 1, "n_embd"'))
     & $exe predict "$dir\copy" "$dir\third.btp" 2>$null | Out-Null
     if (!$LASTEXITCODE -or (Test-Path "$dir\third.btp")) { throw 'An unknown setting was accepted' }
+    # The last refusal left a failure code, which a calling shell such as CI would return.
+    $global:LASTEXITCODE = 0
     'round trip matches in new processes'
 } finally {
     Pop-Location
