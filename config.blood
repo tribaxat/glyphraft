@@ -1,0 +1,145 @@
+namespace glyphraft
+
+// Model configurations. Rules and limits: docs/gpt2.md.
+// A setting that changes predictions is either supported or refused. A setting
+// that cannot change inference is on the ignored list. Anything else is refused.
+const MAX_CONFIG: u64 = 1048576
+// BloodTorch's frozen GPT-2 layout stores exactly this many position rows.
+const POSITIONS: u64 = 128
+const MAX_PARAMETERS: u64 = 130000000
+
+@derive(Copy, Eq, Show)
+enum Family { Gpt2 }
+
+fn Family.parse(model_type: str) -> Option<Family> {
+    if model_type == "gpt2" { .Some(.Gpt2) } else { .None }
+}
+
+@derive(Eq, Show)
+enum ConfigError {
+    TooLong { length: u64 },
+    Json { at: u64 },
+    NotObject,
+    Duplicate { key: str },
+    Missing { key: str },
+    Unknown { key: str },
+    Unsupported { key: str }
+}
+
+// `end` is the file's ID of the end-of-text token.
+@derive(Copy, Eq, Show)
+struct Config { family: Family, layers: u64, width: u64, heads: u64, positions: u64, vocab: u64, epsilon: f32, end: u64 }
+
+// One tensor the model needs. `swap` marks weights stored as [inputs, outputs]
+// that BloodTorch keeps as [outputs, inputs].
+@derive(Eq, Show)
+struct Weight { name: str, shape: Vec<u64>, swap: bool }
+
+priv fn weight(name: str, shape: [u64], swap: bool) -> Weight {
+    Weight { name: name.clone(), shape: shape.to_vec(), swap }
+}
+
+// Tensors in the order of BloodTorch's parameter vector. The token table is
+// also the output projection. Positions are learned rows, stored last.
+fn Config.weights(c: Config) -> Vec<Weight> {
+    let w = c.width
+    let out = Vec.new<Weight>()
+    out.push(weight("wte.weight",[c.vocab,w],false))
+    for i in 0..c.layers {
+        out.push(weight("h.$i.ln_1.weight",[w],false))
+        out.push(weight("h.$i.ln_1.bias",[w],false))
+        out.push(weight("h.$i.ln_2.weight",[w],false))
+        out.push(weight("h.$i.ln_2.bias",[w],false))
+        out.push(weight("h.$i.attn.c_attn.weight",[w,3*w],true))
+        out.push(weight("h.$i.attn.c_attn.bias",[3*w],false))
+        out.push(weight("h.$i.attn.c_proj.weight",[w,w],true))
+        out.push(weight("h.$i.attn.c_proj.bias",[w],false))
+        out.push(weight("h.$i.mlp.c_fc.weight",[w,4*w],true))
+        out.push(weight("h.$i.mlp.c_fc.bias",[4*w],false))
+        out.push(weight("h.$i.mlp.c_proj.weight",[4*w,w],true))
+        out.push(weight("h.$i.mlp.c_proj.bias",[w],false))
+    }
+    out.push(weight("ln_f.weight",[w],false))
+    out.push(weight("ln_f.bias",[w],false))
+    out.push(weight("wpe.weight",[c.positions,w],false))
+    out
+}
+
+fn Config.parameters(c: Config) -> u64 {
+    c.vocab*c.width+c.layers*(12*c.width*c.width+13*c.width)+2*c.width+POSITIONS*c.width
+}
+
+// Training, dropout, bookkeeping and pooling-head settings.
+priv fn ignored(key: str) -> bool {
+    for k in ["_name_or_path","architectures","attn_pdrop","dtype","embd_pdrop","gradient_checkpointing","initializer_range",
+        "output_attentions","output_hidden_states","output_past","pad_token_id","resid_pdrop","return_dict","summary_activation",
+        "summary_first_dropout","summary_proj_to_labels","summary_type","summary_use_proj","task_specific_params","torch_dtype",
+        "transformers_version","unk_token_id","use_cache"] {
+        if k == key { return true }
+    }
+    false
+}
+
+priv fn whole(n: std.json.DocNode, key: str) -> u64 fails { ConfigError } {
+    n.as_u64() ?? { fail ConfigError.Unsupported { key: key.clone() } }
+}
+
+priv fn require(ok: bool, key: str) fails { ConfigError } {
+    if !ok { fail ConfigError.Unsupported { key: key.clone() } }
+}
+
+fn Config.parse(bytes: [u8]) -> Config fails { ConfigError } {
+    if bytes.len() > MAX_CONFIG { fail ConfigError.TooLong { length: bytes.len() } }
+    let doc = try { std.json.Doc.parse_bytes_with(bytes,std.json.ParseOptions { max_depth: 16, surrogates: .Reject })? } catch {
+        std.json.Bad { at, .. } => fail ConfigError.Json { at }
+    }
+    let root = doc.root()
+    if !root.is_object() { fail ConfigError.NotObject }
+    let c = Config { family: .Gpt2, layers: 0, width: 0, heads: 0, positions: 0, vocab: 0, epsilon: 0.00001, end: 0 }
+    let keys = Vec.new<str>()
+    let context: Option<u64> = .None
+    let inner: Option<u64> = .None
+    let begin: u64 = 0
+    let fields = root.fields()
+    while fields.next(root) is .Some(f) {
+        let key = f.key_str()
+        let v = f.value
+        if key == "model_type" { c.family = Family.parse(v.as_str() ?? "") ?? { fail ConfigError.Unsupported { key } } }
+        else if key == "n_layer" { c.layers = whole(v,key)? }
+        else if key == "n_embd" { c.width = whole(v,key)? }
+        else if key == "n_head" { c.heads = whole(v,key)? }
+        else if key == "n_positions" { c.positions = whole(v,key)? }
+        else if key == "vocab_size" { c.vocab = whole(v,key)? }
+        else if key == "eos_token_id" { c.end = whole(v,key)? }
+        else if key == "bos_token_id" { begin = whole(v,key)? }
+        else if key == "n_ctx" { context = .Some(whole(v,key)?) }
+        else if key == "n_inner" { if !v.is_null() { inner = .Some(whole(v,key)?) } }
+        else if key == "layer_norm_epsilon" { c.epsilon = (v.as_f64() ?? 0.0).to_f32() }
+        else if key == "activation_function" { require((v.as_str() ?? "") == "gelu_new",key)? }
+        else if key == "scale_attn_weights" || key == "tie_word_embeddings" { require(v.as_bool() ?? false,key)? }
+        else if key == "scale_attn_by_inverse_layer_idx" || key == "reorder_and_upcast_attn" || key == "add_cross_attention" {
+            require(!(v.as_bool() ?? true),key)?
+        } else if !ignored(key) { fail ConfigError.Unknown { key } }
+        keys.push(key)
+    }
+    let sorted = keys.clone()
+    sorted.sort()
+    for i in 1..sorted.len() {
+        if sorted[i] == sorted[i-1] { fail ConfigError.Duplicate { key: sorted[i].clone() } }
+    }
+    for k in ["model_type","n_layer","n_embd","n_head","n_positions","vocab_size","bos_token_id","eos_token_id"] {
+        if !keys.contains(k) { fail ConfigError.Missing { key: k.clone() } }
+    }
+    // Limits of BloodTorch's frozen path. Each bound keeps the products below small.
+    require(c.layers > 0 && c.layers <= 128,"n_layer")?
+    require(c.width > 0 && c.width <= 4096,"n_embd")?
+    require(c.heads > 0 && c.width%c.heads == 0 && (c.width/c.heads)%8 == 0,"n_head")?
+    require(c.positions >= POSITIONS && c.positions <= 1048576,"n_positions")?
+    require(c.vocab >= 257 && c.vocab <= 65536 && c.parameters() <= MAX_PARAMETERS,"vocab_size")?
+    require((context ?? c.positions) == c.positions,"n_ctx")?
+    require((inner ?? (4*c.width)) == 4*c.width,"n_inner")?
+    require(std.f32.is_finite(c.epsilon) && c.epsilon > 0.0,"layer_norm_epsilon")?
+    require(c.end < c.vocab,"eos_token_id")?
+    require(begin == c.end,"bos_token_id")?
+    c
+}

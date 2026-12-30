@@ -1,0 +1,111 @@
+namespace glyphraft
+
+const CONFIG: str = "{\"activation_function\":\"gelu_new\",\"attn_pdrop\":0.1,\"bos_token_id\":316,\"eos_token_id\":316,\"layer_norm_epsilon\":1e-05,\"model_type\":\"gpt2\",\"n_ctx\":160,\"n_embd\":16,\"n_head\":2,\"n_inner\":null,\"n_layer\":2,\"n_positions\":160,\"scale_attn_by_inverse_layer_idx\":false,\"scale_attn_weights\":true,\"reorder_and_upcast_attn\":false,\"task_specific_params\":{\"text-generation\":{\"do_sample\":true}},\"vocab_size\":317}"
+
+priv fn config_outcome(text: str) -> str {
+    try { let _ = Config.parse(std.bytes.of_str(text).view_of())?; "ok" } catch {
+        ConfigError.TooLong { .. } => "TooLong", ConfigError.Json { .. } => "Json", ConfigError.NotObject => "NotObject",
+        ConfigError.Duplicate { key } => "Duplicate $key", ConfigError.Missing { key } => "Missing $key",
+        ConfigError.Unknown { key } => "Unknown $key", ConfigError.Unsupported { key } => "Unsupported $key",
+    }
+}
+
+// The base configuration with one fragment replaced.
+priv fn config_case(from: str, to: str, want: str) needs { std.test.Asserts } {
+    if !CONFIG.contains(from) { std.test.fail_msg("base has no $from") }
+    let got = config_outcome(CONFIG.replace(from,to))
+    if got != want { std.test.fail_msg("$from to $to: got $got, want $want") }
+}
+
+test "a GPT-2 configuration is read" {
+    let c = Config.parse(std.bytes.of_str(CONFIG).view_of())?
+    assert c == Config { family: .Gpt2, layers: 2, width: 16, heads: 2, positions: 160, vocab: 317, epsilon: 0.00001, end: 316 }
+}
+
+test "settings that change predictions are refused" {
+    config_case("\"gpt2\"","\"gpt_neo\"","Unsupported model_type")
+    config_case("gelu_new","gelu","Unsupported activation_function")
+    config_case("\"scale_attn_weights\":true","\"scale_attn_weights\":false","Unsupported scale_attn_weights")
+    config_case("\"scale_attn_by_inverse_layer_idx\":false","\"scale_attn_by_inverse_layer_idx\":true","Unsupported scale_attn_by_inverse_layer_idx")
+    config_case("\"reorder_and_upcast_attn\":false","\"reorder_and_upcast_attn\":true","Unsupported reorder_and_upcast_attn")
+    config_case("\"attn_pdrop\":0.1","\"tie_word_embeddings\":false","Unsupported tie_word_embeddings")
+    config_case("\"attn_pdrop\":0.1","\"add_cross_attention\":true","Unsupported add_cross_attention")
+    config_case("\"n_inner\":null","\"n_inner\":32","Unsupported n_inner")
+    config_case("\"n_inner\":null","\"n_inner\":64","ok")
+    config_case("1e-05","0","Unsupported layer_norm_epsilon")
+    config_case("1e-05","-1e-05","Unsupported layer_norm_epsilon")
+    config_case("1e-05","1e300","Unsupported layer_norm_epsilon")
+    config_case("1e-05","\"1e-05\"","Unsupported layer_norm_epsilon")
+}
+
+test "unknown, missing and repeated settings are refused" {
+    config_case("attn_pdrop","rope_scaling","Unknown rope_scaling")
+    config_case("attn_pdrop","quantization_config","Unknown quantization_config")
+    config_case("\"attn_pdrop\":0.1","\"n_layer\":2","Duplicate n_layer")
+    config_case("\"attn_pdrop\":0.1","\"use_cache\":true,\"use_cache\":true","Duplicate use_cache")
+    for key in ["model_type","n_layer","n_embd","n_head","n_positions","vocab_size","bos_token_id","eos_token_id"] {
+        // Renaming the key to an ignored one leaves it missing.
+        config_case("\"$key\"","\"use_cache\"","Missing $key")
+    }
+}
+
+test "sizes outside the BloodTorch layout are refused" {
+    config_case("\"n_layer\":2","\"n_layer\":0","Unsupported n_layer")
+    config_case("\"n_layer\":2","\"n_layer\":129","Unsupported n_layer")
+    config_case("\"n_layer\":2","\"n_layer\":2.5","Unsupported n_layer")
+    config_case("\"n_layer\":2","\"n_layer\":-2","Unsupported n_layer")
+    config_case("\"n_layer\":2","\"n_layer\":\"2\"","Unsupported n_layer")
+    config_case("\"n_embd\":16","\"n_embd\":18446744073709551615","Unsupported n_embd")
+    config_case("\"n_embd\":16","\"n_embd\":4104","Unsupported n_embd")
+    config_case("\"n_head\":2","\"n_head\":0","Unsupported n_head")
+    config_case("\"n_head\":2","\"n_head\":3","Unsupported n_head")
+    // Head width 4 divides the width but not BloodTorch's vector size.
+    config_case("\"n_head\":2","\"n_head\":4","Unsupported n_head")
+    config_case("\"n_positions\":160","\"n_positions\":127","Unsupported n_positions")
+    config_case("\"n_ctx\":160","\"n_ctx\":128","Unsupported n_ctx")
+    config_case("\"vocab_size\":317","\"vocab_size\":256","Unsupported vocab_size")
+    config_case("\"vocab_size\":317","\"vocab_size\":65537","Unsupported vocab_size")
+    config_case("\"eos_token_id\":316","\"eos_token_id\":317","Unsupported eos_token_id")
+    config_case("\"bos_token_id\":316","\"bos_token_id\":0","Unsupported bos_token_id")
+    // 128 layers of width 4096 pass each single bound but not the parameter limit.
+    assert config_outcome(CONFIG.replace("\"n_layer\":2","\"n_layer\":128").replace("\"n_embd\":16","\"n_embd\":4096")) == "Unsupported vocab_size"
+}
+
+test "GPT-2 small fits the limits" {
+    let small = CONFIG.replace("\"n_layer\":2","\"n_layer\":12").replace("\"n_embd\":16","\"n_embd\":768").replace("\"n_head\":2","\"n_head\":12")
+        .replace("160","1024").replace("317","50257").replace("316","50256")
+    let c = Config.parse(std.bytes.of_str(small).view_of())?
+    // The published 124,439,808 parameters, less the position rows past 128.
+    assert c.positions == 1024 && c.vocab == 50257 && c.parameters() == 124439808-896*768
+    let medium = small.replace("\"n_layer\":12","\"n_layer\":24").replace("\"n_embd\":768","\"n_embd\":1024").replace("\"n_head\":12","\"n_head\":16")
+    assert config_outcome(medium) == "Unsupported vocab_size"
+}
+
+test "malformed configuration text is refused" {
+    assert config_outcome("") == "Json"
+    assert config_outcome("[]") == "NotObject"
+    assert config_outcome("{\"n_layer\":2") == "Json"
+    assert config_outcome("${CONFIG}x") == "Json"
+    let deep = "[".clone()
+    for _ in 0..5000 { deep.push("[") }
+    assert config_outcome(CONFIG.replace("0.1",deep)) == "Json"
+    assert config_outcome(CONFIG.replace("0.1","\"${std.text.repeat("a",1048576)}\"")) == "TooLong"
+}
+
+test "the weight list names each tensor, its shape and its transpose" {
+    let c = Config.parse(std.bytes.of_str(CONFIG).view_of())?
+    let list = c.weights()
+    assert list.len() == 28
+    assert list[0] == Weight { name: "wte.weight", shape: [317u64,16].to_vec(), swap: false }
+    assert list[5] == Weight { name: "h.0.attn.c_attn.weight", shape: [16u64,48].to_vec(), swap: true }
+    assert list[23] == Weight { name: "h.1.mlp.c_proj.weight", shape: [64u64,16].to_vec(), swap: true }
+    assert list[27] == Weight { name: "wpe.weight", shape: [160u64,16].to_vec(), swap: false }
+    let total: u64 = 0
+    for w in list {
+        let n: u64 = 1
+        for d in w.shape { n = n*d }
+        total = total+n
+    }
+    // All tensors, less the position rows past 128.
+    assert total-32*16 == c.parameters()
+}

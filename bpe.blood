@@ -1,0 +1,275 @@
+namespace glyphraft
+
+// GPT-2 byte-pair tokenizers from vocab.json and merges.txt. Rules: docs/gpt2.md.
+// BloodTorch numbers tokens as 256 bytes, the end-of-text marker, then merges in
+// order. The file may use any numbering, so both are kept.
+const MAX_TOKENIZER_FILE: u64 = 16777216
+const END_OF_TEXT: str = "<|endoftext|>"
+priv const UNSET: u64 = 18446744073709551615
+
+@derive(Eq, Show)
+enum TokenizerError {
+    TooLong { length: u64 },
+    Json { at: u64 },
+    NotObject,
+    NotUtf8 { at: u64 },
+    TokenId { token: str },
+    DuplicateToken { token: str },
+    MissingToken { token: str },
+    UnusedToken { token: str },
+    VocabSize { expected: u64, actual: u64 },
+    EndOfText { expected: u64, actual: u64 },
+    MergeSyntax { line: u64 },
+    MergeOrder { line: u64 },
+    MergeProduct { line: u64 },
+    Expansion
+}
+
+// `file_ids[i]` is the file's ID of BloodTorch token i.
+struct Bpe { native: bloodtorch.Tokenizer, file_ids: Vec<u64>, ranks: Vec<Rank> }
+
+// A pair of BloodTorch tokens and the token it becomes, sorted by pair.
+@derive(Copy)
+struct Rank { left: u64, right: u64, id: u64 }
+
+priv struct Token { name: str, file_id: u64 }
+
+// ---- Byte alphabet ----
+
+// GPT-2 writes each byte as one printable character. Bytes without a printable
+// form take the characters from U+0100 in order.
+priv fn byte_char(b: u64) -> u32 {
+    let c = if b <= 32 { 256+b } else if b >= 127 && b <= 160 { 162+b } else if b == 173 { 323 } else { b }
+    c.to_u32()
+}
+
+priv fn symbol(piece: [u8]) -> str {
+    let s = ""
+    for b in piece { s.push_scalar(byte_char(b.to_u64())) }
+    s
+}
+
+// ---- Reading ----
+
+priv fn find_token(tokens: [Token], name: str) -> Option<u64> {
+    let lo: u64 = 0
+    let hi = tokens.len()
+    while lo < hi {
+        let mid = lo+(hi-lo)/2
+        if tokens[mid].name == name { return .Some(mid) }
+        if tokens[mid].name < name { lo = mid+1 } else { hi = mid }
+    }
+    .None
+}
+
+// Sorted by name, with unique names and IDs 0 to n-1 each used once.
+priv fn read_vocab(bytes: [u8], size: u64) -> Vec<Token> fails { TokenizerError } {
+    if bytes.len() > MAX_TOKENIZER_FILE { fail TokenizerError.TooLong { length: bytes.len() } }
+    let doc = try { std.json.Doc.parse_bytes_with(bytes,std.json.ParseOptions { max_depth: 1, surrogates: .Reject })? } catch {
+        std.json.Bad { at, .. } => fail TokenizerError.Json { at }
+    }
+    let root = doc.root()
+    if !root.is_object() { fail TokenizerError.NotObject }
+    if root.len() != size { fail TokenizerError.VocabSize { expected: size, actual: root.len() } }
+    let tokens = Vec.with_capacity<Token>(size)
+    let used = Vec.filled<bool>(size,false)
+    let fields = root.fields()
+    while fields.next(root) is .Some(f) {
+        let name = f.key_str()
+        let id = f.value.as_u64() ?? size
+        if id >= size || used[id] { fail TokenizerError.TokenId { token: name } }
+        used[id] = true
+        tokens.push(Token { name, file_id: id })
+    }
+    tokens.sort_by { (a: Token, b: Token) -> std.Ordering => a.name.cmp(b.name) }
+    for i in 1..tokens.len() {
+        if tokens[i].name == tokens[i-1].name { fail TokenizerError.DuplicateToken { token: tokens[i].name.clone() } }
+    }
+    tokens
+}
+
+// Every token must be a byte, the end-of-text marker or the product of exactly
+// one merge whose parts came earlier. Nothing is built until all of them match.
+fn Bpe.parse(vocab: [u8], merges: [u8], size: u64, end: u64) -> Bpe fails { TokenizerError } {
+    let tokens = read_vocab(vocab,size)?
+    if merges.len() > MAX_TOKENIZER_FILE { fail TokenizerError.TooLong { length: merges.len() } }
+    let text = try { std.text.from_utf8_slice(merges)? } catch { std.Malformed { at } => fail TokenizerError.NotUtf8 { at } }
+    let native = Vec.filled<u64>(size,UNSET)
+    let file_ids = Vec.with_capacity<u64>(size)
+    for b in 0..256 {
+        let name = symbol([b.to_u8()])
+        let i = find_token(tokens,name) ?? { fail TokenizerError.MissingToken { token: name } }
+        native[i] = b
+        file_ids.push(tokens[i].file_id)
+    }
+    let marker = find_token(tokens,END_OF_TEXT) ?? { fail TokenizerError.MissingToken { token: END_OF_TEXT.clone() } }
+    if tokens[marker].file_id != end { fail TokenizerError.EndOfText { expected: end, actual: tokens[marker].file_id } }
+    native[marker] = 256
+    file_ids.push(end)
+    let pairs = Vec.new<bloodtorch.Merge>()
+    let start: u64 = 0
+    let line: u64 = 0
+    while start < text.len() {
+        line = line+1
+        let stop = text.find_from("\n",start) ?? text.len()
+        let row: view str = text[start..stop]
+        start = stop+1
+        if line == 1 && row.starts_with("#version:") { continue }
+        let gap = row.find(" ") ?? { fail TokenizerError.MergeSyntax { line } }
+        let left: view str = row[0..gap]
+        let right: view str = row[(gap+1)..row.len()]
+        if left.is_empty() || right.is_empty() || right.contains(" ") { fail TokenizerError.MergeSyntax { line } }
+        let a = find_token(tokens,left) ?? { fail TokenizerError.MergeOrder { line } }
+        let b = find_token(tokens,right) ?? { fail TokenizerError.MergeOrder { line } }
+        if native[a] == UNSET || native[b] == UNSET || native[a] == 256 || native[b] == 256 { fail TokenizerError.MergeOrder { line } }
+        let made = find_token(tokens,"$left$right") ?? { fail TokenizerError.MergeProduct { line } }
+        if native[made] != UNSET { fail TokenizerError.MergeProduct { line } }
+        native[made] = 257+pairs.len()
+        file_ids.push(tokens[made].file_id)
+        pairs.push(bloodtorch.Merge { left: native[a], right: native[b] })
+    }
+    for i in 0..tokens.len() {
+        if native[i] == UNSET { fail TokenizerError.UnusedToken { token: tokens[i].name.clone() } }
+    }
+    let ranks = Vec.with_capacity<Rank>(pairs.len())
+    for i in 0..pairs.len() { ranks.push(Rank { left: pairs[i].left, right: pairs[i].right, id: 257+i }) }
+    ranks.sort_by { (a: Rank, b: Rank) -> std.Ordering => if a.left != b.left { a.left.cmp(b.left) } else { a.right.cmp(b.right) } }
+    // The checks above leave one reason to refuse: more than 4 MiB of decoded pieces.
+    let tok = try { bloodtorch.Tokenizer.from_pairs(pairs,true)? } catch { std.Malformed { .. } => fail TokenizerError.Expansion }
+    Bpe { native: tok, file_ids, ranks }
+}
+
+// ---- Encoding ----
+
+priv fn in_ranges(table: [u32], c: u32) -> bool {
+    let lo: u64 = 0
+    let hi = table.len()/2
+    while lo < hi {
+        let mid = lo+(hi-lo)/2
+        if c > table[2*mid+1] { lo = mid+1 } else if c < table[2*mid] { hi = mid } else { return true }
+    }
+    false
+}
+
+@derive(Copy, Eq, Show)
+priv enum Class { Space, Letter, Number, Other }
+
+priv fn class_of(c: std.text.Char) -> Class {
+    if c < 128 {
+        if (c >= 97 && c <= 122) || (c >= 65 && c <= 90) { return .Letter }
+        if c >= 48 && c <= 57 { return .Number }
+        return if c == 32 || (c >= 9 && c <= 13) { .Space } else { .Other }
+    }
+    if std.text.is_whitespace(c) { .Space } else if in_ranges(LETTERS,c) { .Letter } else if in_ranges(NUMBERS,c) { .Number } else { .Other }
+}
+
+// The end of the piece that starts at `at`, for the pattern
+// 's|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+
+priv fn piece_end(text: str, at: u64) -> u64 {
+    if text.byte(at) == 39 {
+        for suffix in ["'s","'t","'re","'ve","'m","'ll","'d"] {
+            if text.matches_at(at,suffix) { return at+suffix.len() }
+        }
+    }
+    let first = std.text.decode_char(text,at)
+    let i = at+first.len
+    let class = class_of(first.c)
+    if first.c == 32 && i < text.len() { class = class_of(std.text.decode_char(text,i).c) }
+    let last = at
+    while i < text.len() {
+        let next = std.text.decode_char(text,i)
+        if class_of(next.c) != class { break }
+        last = i
+        i = i+next.len
+    }
+    // White space before a word leaves its last character to the word.
+    if class == .Space && i < text.len() && last > at { last } else { i }
+}
+
+priv fn Bpe.pair(b: Bpe, left: u64, right: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = b.ranks.len()
+    while lo < hi {
+        let mid = lo+(hi-lo)/2
+        let r = b.ranks[mid]
+        if r.left == left && r.right == right { return r.id }
+        if r.left < left || (r.left == left && r.right < right) { lo = mid+1 } else { hi = mid }
+    }
+    UNSET
+}
+
+// BloodTorch IDs. No normalization and no added space. Text never produces the
+// end-of-text token, so a document cannot forge one.
+fn Bpe.encode(b: Bpe, text: str) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    let at: u64 = 0
+    while at < text.len() {
+        let end = piece_end(text,at)
+        let ids = Vec.with_capacity<u64>(end-at)
+        for i in at..end { ids.push(text.byte(i).to_u64()) }
+        while ids.len() > 1 {
+            // The earliest merge has the lowest ID.
+            let best = UNSET
+            for i in 1..ids.len() { best = std.num.min(best,b.pair(ids[i-1],ids[i])) }
+            if best == UNSET { break }
+            let m = b.native.merges[best-257]
+            let kept: u64 = 0
+            let i: u64 = 0
+            while i < ids.len() {
+                if i+1 < ids.len() && ids[i] == m.left && ids[i+1] == m.right {
+                    ids[kept] = best
+                    i = i+2
+                } else {
+                    ids[kept] = ids[i]
+                    i = i+1
+                }
+                kept = kept+1
+            }
+            ids.truncate(kept)
+        }
+        for id in ids { out.push(id) }
+        at = end
+    }
+    out
+}
+
+fn Bpe.to_file(b: Bpe, ids: [u64]) -> Vec<u64> {
+    let out = Vec.with_capacity<u64>(ids.len())
+    for id in ids { out.push(b.file_ids[id]) }
+    out
+}
+
+// The BloodTorch token of each file ID.
+fn Bpe.from_file(b: Bpe) -> Vec<u64> {
+    let order = Vec.filled<u64>(b.file_ids.len(),0)
+    for i in 0..b.file_ids.len() { order[b.file_ids[i]] = i }
+    order
+}
+// ---- Writing ----
+
+// The files of this tokenizer in the numbering it was read with.
+fn Bpe.vocab_json(b: Bpe) -> Vec<u8> {
+    let order = b.from_file()
+    let out = std.bytes.Bytes.new()
+    for i in 0..order.len() {
+        out.push_str(if i == 0 { "{" } else { ", " })
+        let name = if order[i] == 256 { END_OF_TEXT.clone() } else { symbol(b.native.pieces[order[i]]) }
+        std.json.push_str_with(mut out,name,std.json.PutStrOptions { escape_non_ascii: true })
+        out.push_str(": ")
+        out.push_u64(i)
+    }
+    out.push_str("}")
+    std.bytes.Bytes.into_vec(move out)
+}
+
+fn Bpe.merges_txt(b: Bpe) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str("#version: 0.2\n")
+    for m in b.native.merges {
+        out.push_str(symbol(b.native.pieces[m.left]))
+        out.push_str(" ")
+        out.push_str(symbol(b.native.pieces[m.right]))
+        out.push_str("\n")
+    }
+    std.bytes.Bytes.into_vec(move out)
+}

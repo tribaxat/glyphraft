@@ -1,0 +1,214 @@
+namespace glyphraft
+
+// The model, tokenizer and golden outputs in fixtures/gpt2-tiny come from
+// verify/gpt2_reference.py, which shares no code with this package.
+const FIXTURE_DIR: str = "fixtures/gpt2-tiny"
+
+// A small tokenizer in memory: the byte alphabet, the given merges and the
+// marker. `order` turns a position in GPT-2's usual numbering into a file ID.
+priv struct Files { vocab: str, merges: str, size: u64 }
+
+priv fn alphabet() -> Vec<str> {
+    // GPT-2 numbers printable bytes first, then the rest in byte order.
+    let out = Vec.new<str>()
+    for b in 0..256 { if byte_char(b) == b.to_u32() { out.push(symbol([b.to_u8()])) } }
+    for b in 0..256 { if byte_char(b) != b.to_u32() { out.push(symbol([b.to_u8()])) } }
+    out
+}
+
+priv fn bpe_files(merges: [str], reverse: bool) -> Files {
+    let names = alphabet()
+    let text = "#version: 0.2\n"
+    for m in merges {
+        names.push(m.replace(" ",""))
+        text = "$text$m\n"
+    }
+    names.push(END_OF_TEXT.clone())
+    let vocab = std.bytes.Bytes.new()
+    for i in 0..names.len() {
+        vocab.push_str(if i == 0 { "{" } else { "," })
+        std.json.push_str_with(mut vocab,names[i],std.json.PutStrOptions {})
+        vocab.push_str(":")
+        vocab.push_u64(if reverse { names.len()-1-i } else { i })
+    }
+    vocab.push_str("}")
+    Files { vocab: vocab.to_str() ?? "", merges: text, size: names.len() }
+}
+
+priv fn read_files(f: Files, end: u64) -> Bpe fails { TokenizerError } {
+    Bpe.parse(std.bytes.of_str(f.vocab).view_of(),std.bytes.of_str(f.merges).view_of(),f.size,end)?
+}
+
+priv fn bpe_outcome(f: Files, end: u64) -> str {
+    try { let _ = read_files(f,end)?; "ok" } catch {
+        TokenizerError.TooLong { .. } => "TooLong", TokenizerError.Json { .. } => "Json", TokenizerError.NotObject => "NotObject",
+        TokenizerError.NotUtf8 { .. } => "NotUtf8", TokenizerError.TokenId { token } => "TokenId $token",
+        TokenizerError.DuplicateToken { token } => "DuplicateToken $token", TokenizerError.MissingToken { token } => "MissingToken $token",
+        TokenizerError.UnusedToken { token } => "UnusedToken $token", TokenizerError.VocabSize { .. } => "VocabSize",
+        TokenizerError.EndOfText { .. } => "EndOfText", TokenizerError.MergeSyntax { line } => "MergeSyntax $line",
+        TokenizerError.MergeOrder { line } => "MergeOrder $line", TokenizerError.MergeProduct { line } => "MergeProduct $line",
+        TokenizerError.Expansion => "Expansion",
+    }
+}
+
+priv fn bpe_case(label: str, f: Files, want: str) needs { std.test.Asserts } {
+    let got = bpe_outcome(f,f.size-1)
+    if got != want { std.test.fail_msg("$label: got $got, want $want") }
+}
+
+const SAMPLE: [str; 5] = ["h e","l l","he ll","hell o","\u{120} hello"]
+
+test "each byte has its own printable symbol" {
+    let names = alphabet()
+    assert names.len() == 256 && names[0] == "!" && names[187] == "\u{ff}" && names[188] == "\u{100}" && names[220] == "\u{120}"
+    let sorted = names.clone()
+    sorted.sort()
+    for i in 1..256 { assert sorted[i] != sorted[i-1] }
+}
+
+test "merges apply in file order" {
+    let b = read_files(bpe_files(SAMPLE,false),261)?
+    assert b.encode("hello") == [260u64].to_vec()
+    assert b.encode(" hello") == [261u64].to_vec()
+    assert b.encode("hell") == [259u64].to_vec()
+    assert b.encode("") == Vec.new<u64>()
+    assert b.to_file(b.encode("hello")) == [259u64].to_vec()
+    assert b.native.text(b.encode("say hello, h\u{e9}llo"))? == "say hello, h\u{e9}llo"
+}
+
+test "any file numbering maps to the same BloodTorch tokens" {
+    let a = read_files(bpe_files(SAMPLE,false),261)?
+    let b = read_files(bpe_files(SAMPLE,true),0)?
+    assert a.native.same_as(b.native) && a.encode("hello he") == b.encode("hello he")
+    assert a.file_ids[256] == 261 && b.file_ids[256] == 0
+    for i in 0..262 { assert a.file_ids[i] == 261-b.file_ids[i] }
+    let order = b.from_file()
+    for i in 0..262 { assert order[b.file_ids[i]] == i }
+}
+
+test "a merge does not cross from a letter to a number or a mark" {
+    // The merge joins "a" to the first byte of U+00B2, U+00AA and of nothing else here.
+    let b = read_files(bpe_files(["a \u{c2}"],false),257)?
+    assert b.encode("a\u{aa}") == [257u64,170].to_vec()
+    assert b.encode("a\u{b2}") == [97u64,194,178].to_vec()
+}
+
+test "text cannot forge the end-of-text token" {
+    let b = read_files(bpe_files(SAMPLE,false),261)?
+    let ids = b.encode("<|endoftext|>")
+    assert ids.len() == 13 && !ids.contains(256)
+}
+
+test "damaged vocabularies are refused" {
+    let ok = bpe_files(SAMPLE,false)
+    bpe_case("valid",ok,"ok")
+    bpe_case("repeated ID",Files { vocab: ok.vocab.replace("\"hell\":258","\"hell\":257"), ..ok.clone() },"TokenId hell")
+    bpe_case("ID out of range",Files { vocab: ok.vocab.replace("\"hell\":258","\"hell\":262"), ..ok.clone() },"TokenId hell")
+    bpe_case("ID as text",Files { vocab: ok.vocab.replace("\"hell\":258","\"hell\":\"258\""), ..ok.clone() },"TokenId hell")
+    bpe_case("nested value",Files { vocab: ok.vocab.replace("\"hell\":258","\"hell\":[258]"), ..ok.clone() },"Json")
+    bpe_case("repeated name",Files { vocab: ok.vocab.replace("\"hell\"","\"hello\""), ..ok.clone() },"DuplicateToken hello")
+    bpe_case("missing byte",Files { vocab: ok.vocab.replace("\"!\"","\"zz\""), ..ok.clone() },"MissingToken !")
+    bpe_case("missing marker",Files { vocab: ok.vocab.replace(END_OF_TEXT,"<|end|>"), ..ok.clone() },"MissingToken <|endoftext|>")
+    bpe_case("wrong count",Files { size: 263, ..ok.clone() },"VocabSize")
+    bpe_case("array",Files { vocab: "[]", ..ok.clone() },"NotObject")
+    assert bpe_outcome(ok,260) == "EndOfText"
+}
+
+test "damaged merges are refused" {
+    let ok = bpe_files(SAMPLE,false)
+    bpe_case("no version line",Files { merges: ok.merges.replace("#version: 0.2\n",""), ..ok.clone() },"ok")
+    bpe_case("no final newline",Files { merges: ok.merges.trim(), ..ok.clone() },"ok")
+    bpe_case("used before it is made",Files { merges: ok.merges.replace("h e\nl l\nhe ll","he ll\nh e\nl l"), ..ok.clone() },"MergeOrder 2")
+    bpe_case("repeated merge",Files { merges: ok.merges.replace("l l\n","l l\nl l\n"), ..ok.clone() },"MergeProduct 4")
+    bpe_case("second way to a token",Files { merges: ok.merges.replace("hell o","h ell"), ..ok.clone() },"MergeOrder 5")
+    bpe_case("unknown product",Files { merges: ok.merges.replace("l l","l m"), ..ok.clone() },"MergeProduct 3")
+    bpe_case("dropped merge",Files { merges: ok.merges.replace("\u{120} hello\n",""), ..ok.clone() },"UnusedToken \u{120}hello")
+    bpe_case("three parts",Files { merges: ok.merges.replace("l l","l l l"), ..ok.clone() },"MergeSyntax 3")
+    bpe_case("one part",Files { merges: ok.merges.replace("l l","ll"), ..ok.clone() },"MergeSyntax 3")
+    bpe_case("blank line",Files { merges: ok.merges.replace("l l\n","\nl l\n"), ..ok.clone() },"MergeSyntax 3")
+    bpe_case("carriage returns",Files { merges: ok.merges.replace("\n","\r\n"), ..ok.clone() },"MergeOrder 2")
+    bpe_case("merge with the marker",Files { merges: ok.merges.replace("l l","$END_OF_TEXT l"), ..ok.clone() },"MergeOrder 3")
+    let bad = std.bytes.of_str(ok.merges)
+    bad.push(255)
+    let r = try { let _ = Bpe.parse(std.bytes.of_str(ok.vocab).view_of(),bad.view_of(),ok.size,261)?; "ok" } catch { TokenizerError.NotUtf8 { .. } => "NotUtf8", _ => "other" }
+    assert r == "NotUtf8"
+}
+
+test "pieces that grow past 4 MiB are refused" {
+    // Each merge doubles the last token. 21 of them sum to 4,194,302 bytes, two below the limit.
+    let merges = Vec.new<str>()
+    let token = "a".clone()
+    for _ in 0..22 {
+        merges.push("$token $token")
+        token = "$token$token"
+    }
+    bpe_case("22 merges",bpe_files(merges,false),"Expansion")
+    merges.truncate(21)
+    bpe_case("21 merges",bpe_files(merges,false),"ok")
+}
+
+test "written files read back as the same tokenizer" {
+    for reverse in [false,true] {
+        let b = read_files(bpe_files(SAMPLE,reverse),if reverse { 0 } else { 261 })?
+        let c = Bpe.parse(b.vocab_json().view_of(),b.merges_txt().view_of(),262,b.file_ids[256])?
+        assert c.native.same_as(b.native) && c.file_ids == b.file_ids
+    }
+}
+
+priv fn ordered(table: [u32]) -> bool {
+    for i in 0..(table.len()/2) {
+        if table[2*i] > table[2*i+1] || (i > 0 && table[2*i] <= table[2*i-1]+1) { return false }
+    }
+    true
+}
+
+test "category ranges are ordered and agree with the standard library" {
+    assert ordered(LETTERS) && ordered(NUMBERS)
+    // Every letter is Alphabetic, and every number is alphanumeric.
+    for c in 0..0x110000 {
+        if c >= 0xD800 && c <= 0xDFFF { continue }
+        let x = std.text.Char(c.to_u32())
+        let letter = in_ranges(LETTERS,x)
+        let number = in_ranges(NUMBERS,x)
+        if letter && (number || !std.text.is_alphabetic(x)) { std.test.fail_msg("letter $c") }
+        if number && !std.text.is_alphanumeric(x) { std.test.fail_msg("number $c") }
+    }
+}
+
+// ---- Reference ----
+
+priv fn numbers(item: std.json.DocNode, key: str) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    if item.get(key) is .Some(list) {
+        for k in 0..list.len() { if list.at(k) is .Some(n) { out.push(n.as_u64() ?? UNSET) } }
+    }
+    out
+}
+
+test "pieces and token IDs match the reference for each text" {
+    provide { std.sys.Host } {
+    let vocab = std.sys.Fs.read(std.path.join(FIXTURE_DIR,"vocab.json"))?
+    let merges = std.sys.Fs.read(std.path.join(FIXTURE_DIR,"merges.txt"))?
+    let b = Bpe.parse(vocab.view_of(),merges.view_of(),317,316)?
+    let doc = std.json.Doc.parse_bytes(std.sys.Fs.read(std.path.join(FIXTURE_DIR,"tokens.json"))?.view_of())?
+    let root = doc.root()
+    assert root.len() >= 50
+    for i in 0..root.len() {
+        let .Some(item) = root.at(i) else { std.test.fail_msg("case $i"); continue }
+        let .Some(node) = item.get("text") else { std.test.fail_msg("text $i"); continue }
+        let .Some(text) = node.as_str() else { std.test.fail_msg("text $i"); continue }
+        // The small merge list hides a wrong split, so the split is compared as well.
+        let pieces = Vec.new<u64>()
+        let start: u64 = 0
+        while start < text.len() {
+            let end = piece_end(text,start)
+            pieces.push(end-start)
+            start = end
+        }
+        if pieces != numbers(item,"pieces") { std.test.fail_msg("pieces of case $i: ${std.json.encode(text)}") }
+        let got = b.encode(text)
+        if b.to_file(got) != numbers(item,"ids") { std.test.fail_msg("IDs of case $i: ${std.json.encode(text)}") }
+        assert b.native.text(got)? == text
+    }
+    }
+}
