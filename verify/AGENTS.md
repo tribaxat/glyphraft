@@ -1,0 +1,28 @@
+# Verification guide
+
+Applies to `verify/`. Follow the [root guide](../AGENTS.md). Run `bootstrap.ps1` once first. `build.ps1` covers the tests beside the source. The checks here need new processes, an independent reference or a downloaded model.
+
+## Pick a check
+
+| Changed behavior | Check | Needs | In CI |
+| --- | --- | --- | --- |
+| Import, export, the BTP1 bytes or refusals seen by a program | `roundtrip.ps1` | Pinned tools | Yes |
+| The file embedded in `safetensors_tests.blood` | `reference.ps1` | Python 3 | Yes |
+| `fixtures/gpt2-tiny` or its generator | `python -I verify/gpt2_reference.py check` | Python 3 | Yes |
+| The GPT-2 reference itself | `python -I verify/gpt2_reference.py selftest` | Python 3 | Yes |
+| Tokenizer, weight mapping or the BloodTorch pin | `published.ps1 -Model <folder> -Python <python.exe>` | A downloaded GPT-2 small, transformers and PyTorch | No |
+
+`roundtrip/` and `published/` are workspace members with one small program each for the script of the same name. See the [GPT-2 guide](../docs/gpt2.md#verification) and the [safetensors guide](../docs/safetensors.md#verification) for inputs, tolerances and recorded results.
+
+## Rules
+
+- Run `build.ps1`, `roundtrip.ps1` and `published.ps1` one after another in a checkout. Each one builds, and a second build stops the first. The Python checks can run beside them.
+- `published.ps1` downloads nothing. Ask the owner before downloading a model or packages. Set `GLYPHRAFT_HF` if the packages are in a separate folder. Record the model revision and package versions with the result.
+- Say so when a change to the tokenizer, weights or pin was not checked with `published.ps1`.
+- A reference program must share no code with the package. Otherwise both can be wrong in the same way.
+- `selftest` prints `FAIL: fixtures differ` while it proves that a damaged fixture is noticed. Its exit code and the last line `selftest ok` decide.
+- Test a refusal with one invalid input and a valid control. Check the specific error. A crash is not a refusal.
+- A script must fail on a missing reply, a wrong reply count or a nonzero exit code. Check `$LASTEXITCODE` after native commands.
+- Write to a new temporary folder and remove it afterwards. Only `gpt2_reference.py write` may change `fixtures/`.
+- Keep tolerances and fixed inputs.
+- Change the [workflow](../.github/workflows/cpu.yml) only after the owner agrees.
