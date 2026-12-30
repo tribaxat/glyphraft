@@ -15,7 +15,7 @@ let out = m.state.g.forward(m.state.p,ids,ids.len())   // logits, up to 128 toke
 | Family | `gpt2` with learned positions, `gelu_new` and tied output weights | Every other `model_type` |
 | Files | `config.json`, `vocab.json`, `merges.txt`, `model.safetensors` | Any other file is never opened, including `tokenizer.json`, `tokenizer_config.json`, `added_tokens.json` and sharded or pickled weights |
 | Weights | F32 | F16, BF16 and quantized weights |
-| Context | The first 128 positions | Longer inputs. BloodTorch v0.6.1 stores 128 position rows |
+| Context | The first 128 positions | Longer inputs. BloodTorch stores 128 position rows |
 | Use | CPU inference | Training and CUDA |
 
 GPT-2 small (124M) fits. Larger GPT-2 models exceed BloodTorch's limit of 130,000,000 parameters for this path.
@@ -64,7 +64,7 @@ The mask buffers `h.N.attn.bias` and `h.N.attn.masked_bias` are skipped without 
 - **Numbering.** BloodTorch orders tokens as 256 bytes, `<|endoftext|>`, then merges. `encode` returns these IDs. `Bpe.to_file` gives the file's IDs and `Bpe.from_file` the reverse table.
 - **Consistency.** Each token must be a byte, `<|endoftext|>` or the product of exactly one merge whose parts came earlier. IDs must be 0 to n-1, each used once.
 
-Use `m.tokenizer` for text and not `m.state.tok`. BloodTorch v0.6.1 classes some non-ASCII numbers and combining marks as letters, which can give different IDs. The same applies to text sent to its worker. Token IDs sent to the worker are unaffected.
+`m.tokenizer` and BloodTorch's own encoder `m.state.tok`, which its worker uses, give the same IDs. This needs BloodTorch v0.6.2. Earlier versions class some non-ASCII numbers and combining marks as letters.
 
 ## Limits
 
@@ -90,6 +90,7 @@ pwsh -NoProfile -File verify/roundtrip.ps1    # export and import in new process
 python -I verify/gpt2_reference.py check      # optional, regenerates the fixture
 python -I verify/gpt2_reference.py selftest   # optional, checks the reference itself
 python -I verify/categories.py check          # optional, complete only with Unicode 16 (Python 3.14)
+pwsh -NoProfile -File verify/published.ps1 -Model path/to/gpt2 -Python path/to/python.exe   # optional, see below
 ```
 
 `fixtures/gpt2-tiny` is generated data under this repository's license: 2 layers, width 16, 2 heads, 160 positions and 60 merges. `verify/gpt2_reference.py` wrote it with the Python standard library and shares no code with the package.
@@ -99,4 +100,12 @@ python -I verify/categories.py check          # optional, complete only with Uni
 - **Greedy output.** 24 tokens from one token and 9 tokens that end at 128 inputs match exactly.
 - **Sensitivity.** A missing transpose or a zeroed bias or position table moves logits by more than 0.01, so the comparison notices it.
 
-Not checked: the published GPT-2 weights, and the Hugging Face or OpenAI programs themselves. The reference follows their public definition.
+### Published GPT-2
+
+`verify/published.ps1` compares a downloaded GPT-2 small folder with Hugging Face's own tokenizer and model. It needs a Python with transformers and PyTorch, downloads nothing and is not part of CI. Set `GLYPHRAFT_HF` if the packages are in a separate folder. On 30 December 2026 it was run on one Windows desktop with `openai-community/gpt2` at revision `607a30d`, transformers 5.27.1, tokenizers 0.23.3 and PyTorch 2.16.0.
+
+- **Tokens.** Both encoders gave Hugging Face's IDs for every text: all Unicode characters in several contexts, 100,000 random mixtures, 30 edge cases and the source files of this repository. Hugging Face was told to read `<|endoftext|>` as plain text, as GlyphRaft does.
+- **Logits.** The best token was the same at every position of 11 sequences of 1 to 128 tokens. The largest distance to PyTorch in 64-bit was 0.0088, for logits up to 339. PyTorch's own 32-bit result was up to 0.0092 away from it. The check allows 0.01.
+- **Greedy output.** Four prompts continued to 128 tokens gave the same text.
+
+Not checked: OpenAI's original program.

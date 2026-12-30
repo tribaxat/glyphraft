@@ -1,0 +1,54 @@
+namespace published
+
+// Writes GlyphRaft and BloodTorch results for verify/gpt2_huggingface.py.
+//   published tokens MODEL_DIR TEXTS OUT       both encoders, in the file's numbering
+//   published logits MODEL_DIR IDS OUT         logits in the file's numbering
+// Every record starts with its length as a little-endian u32.
+@derive(Show)
+enum Problem { Usage, Input }
+
+priv fn put(mut out: std.bytes.Bytes, ids: [u64]) {
+    out.push_u32_le(ids.len().to_u32())
+    for id in ids { out.push_u32_le(id.to_u32()) }
+}
+
+pub fn main() fails {
+    Problem, glyphraft.ConfigError, glyphraft.TokenizerError, glyphraft.SafetensorsError, glyphraft.WeightError, std.Malformed, std.sys.IoError
+} {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() != 4 { fail Problem.Usage }
+        let dir = args[1].clone()
+        let input = std.sys.Fs.read_regular_bounded(args[2],1073741824)?
+        let r = std.bytes.Reader.new(input.view_of())
+        let out = std.bytes.Bytes.new()
+        if args[0] == "tokens" {
+            let config = std.sys.Fs.read_regular_bounded(std.path.join(dir,"config.json"),glyphraft.MAX_CONFIG)?
+            let vocab = std.sys.Fs.read_regular_bounded(std.path.join(dir,"vocab.json"),glyphraft.MAX_TOKENIZER_FILE)?
+            let merges = std.sys.Fs.read_regular_bounded(std.path.join(dir,"merges.txt"),glyphraft.MAX_TOKENIZER_FILE)?
+            let c = glyphraft.Config.parse(config.view_of())?
+            let b = glyphraft.Bpe.parse(vocab.view_of(),merges.view_of(),c.vocab,c.end)?
+            while r.remaining() > 0 {
+                let len = (r.u32_le() ?? { fail Problem.Input }).to_u64()
+                let .Some(bytes) = r.take(len) else { fail Problem.Input }
+                let text = std.text.from_utf8_slice(bytes)?
+                put(mut out,b.to_file(b.encode(text)))
+                put(mut out,b.to_file(b.native.encode(text)))
+            }
+        } else if args[0] == "logits" {
+            let m = glyphraft.Gpt2.load(dir)?
+            let order = m.tokenizer.from_file()
+            let v = m.config.vocab
+            while r.remaining() > 0 {
+                let n = (r.u32_le() ?? { fail Problem.Input }).to_u64()
+                let ids = Vec.with_capacity<u64>(n)
+                for _ in 0..n { ids.push(order[(r.u32_le() ?? { fail Problem.Input }).to_u64()]) }
+                let p = m.state.g.forward(m.state.p,ids,n)
+                for t in 0..n {
+                    for id in order { out.push_u32_le(p.logits[t*v+id].to_bits()) }
+                }
+            }
+        } else { fail Problem.Usage }
+        std.sys.Fs.write(args[3],std.bytes.Bytes.into_vec(move out))?
+    }
+}

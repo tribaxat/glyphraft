@@ -17,8 +17,7 @@ enum WeightError {
 }
 
 // `state` is ready for BloodTorch's CPU inference with up to 128 tokens.
-// Use `tokenizer` for text: BloodTorch's own splitter for imported tokenizers
-// treats some non-ASCII numbers and marks as letters.
+// `tokenizer` also converts between BloodTorch's and the file's token IDs.
 struct Gpt2 { config: Config, tokenizer: Bpe, state: bloodtorch.TrainingState }
 
 // ---- Import ----

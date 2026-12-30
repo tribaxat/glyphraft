@@ -2,7 +2,7 @@
 
 Convert local model weights, configurations and tokenizers into validated BloodTorch artifacts.
 
-**Project status** — Early. The Blood package reads and writes bounded [safetensors files](docs/safetensors.md) and [imports GPT-2](docs/gpt2.md) for CPU inference with up to 128 tokens. Llama and Qwen are planned. No executable is available yet. For working native GPT training and inference, see [BloodTorch v0.6.1](https://github.com/tribaxat/blood-torch/tree/v0.6.1).
+**Project status** — Early. The Blood package reads and writes bounded [safetensors files](docs/safetensors.md) and [imports GPT-2](docs/gpt2.md) for CPU inference with up to 128 tokens. Llama and Qwen are planned. No executable is available yet. For working native GPT training and inference, see [BloodTorch v0.6.2](https://github.com/tribaxat/blood-torch/tree/v0.6.2).
 
 [Roadmap](ROADMAP.md) · [Open issues](https://github.com/tribaxat/glyphraft/issues) · [Ecosystem plan](https://github.com/tribaxat/blood-torch/issues/2)
 

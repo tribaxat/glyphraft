@@ -91,6 +91,7 @@ test "a merge does not cross from a letter to a number or a mark" {
     let b = read_files(bpe_files(["a \u{c2}"],false),257)?
     assert b.encode("a\u{aa}") == [257u64,170].to_vec()
     assert b.encode("a\u{b2}") == [97u64,194,178].to_vec()
+    assert b.native.encode("a\u{aa}") == b.encode("a\u{aa}") && b.native.encode("a\u{b2}") == b.encode("a\u{b2}")
 }
 
 test "text cannot forge the end-of-text token" {
@@ -218,6 +219,8 @@ test "pieces and token IDs match the reference for each text" {
         if pieces != numbers(item,"pieces") { std.test.fail_msg("pieces of case $i: ${std.json.encode(text)}") }
         let got = b.encode(text)
         if b.to_file(got) != numbers(item,"ids") { std.test.fail_msg("IDs of case $i: ${std.json.encode(text)}") }
+        // BloodTorch's worker uses its own encoder for the same tokenizer.
+        if b.native.encode(text) != got { std.test.fail_msg("BloodTorch IDs of case $i: ${std.json.encode(text)}") }
         assert b.native.text(got)? == text
     }
     }
