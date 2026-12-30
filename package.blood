@@ -6,7 +6,7 @@ Package {
     deps: [
         Dep {
             name: "bloodtorch"
-            source: .Git { url: "https://github.com/tribaxat/blood-torch.git", rev: "3070ef6ff9e6039f37f8a77d00141c125fede829" }
+            source: .Git { url: "https://github.com/tribaxat/blood-torch.git", rev: "930fb04965379f0aaab7649a2fdd96271bce03ac" }
             caps: [.Scheduler]
         }
     ]

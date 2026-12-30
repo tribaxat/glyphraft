@@ -26,4 +26,4 @@ Compare IDs, logits and greedy output for a generated GPT-2 fixture before quali
 
 Use generated or redistributable fixtures and keep the required path Python-free. Include the exact revision, commands, dependency versions, tests and failure cases. For performance claims record hardware, input hashes, timing boundaries, individual trials and quality checks. Keep private data, weights and local paths out of commits.
 
-[All ecosystem milestones](https://github.com/tribaxat/blood-torch/milestones) · [Contribution guide](https://github.com/tribaxat/blood-torch/blob/v0.4.0/CONTRIBUTING.md)
+[All ecosystem milestones](https://github.com/tribaxat/blood-torch/milestones) · [Contribution guide](https://github.com/tribaxat/blood-torch/blob/v0.6.1/CONTRIBUTING.md)

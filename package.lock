@@ -3,9 +3,9 @@ Lock {
     LockedDep {
       name: "bloodtorch"
       url: "https://github.com/tribaxat/blood-torch.git"
-      version: "0.4.0"
-      commit: "3070ef6ff9e6039f37f8a77d00141c125fede829"
-      hash: "blake3:ff37a5beed108f55ab37783cb6eab69ef936984710b91458f43507f1d4cb09a5"
+      version: "0.6.1"
+      commit: "930fb04965379f0aaab7649a2fdd96271bce03ac"
+      hash: "blake3:a9fee45508cb74e5fb327734883000e3f9d080b84ff6d4ce6f2b2c9cb5ff133c"
       caps: [.Scheduler]
     }
   ]

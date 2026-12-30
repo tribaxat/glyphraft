@@ -2,7 +2,7 @@
 
 Convert local model weights, configurations and tokenizers into validated BloodTorch artifacts.
 
-**Project status** — Early. The Blood package reads and writes bounded [safetensors files](docs/safetensors.md). Model mapping and import are planned. No executable is available yet. For working native GPT training and inference, see [BloodTorch v0.4.0](https://github.com/tribaxat/blood-torch/tree/v0.4.0).
+**Project status** — Early. The Blood package reads and writes bounded [safetensors files](docs/safetensors.md). Model mapping and import are planned. No executable is available yet. For working native GPT training and inference, see [BloodTorch v0.6.1](https://github.com/tribaxat/blood-torch/tree/v0.6.1).
 
 [Roadmap](ROADMAP.md) · [Open issues](https://github.com/tribaxat/glyphraft/issues) · [Ecosystem plan](https://github.com/tribaxat/blood-torch/issues/2)
 
@@ -25,3 +25,7 @@ A glyph represents information. A raft carries it across a boundary, much as thi
 ## Related projects
 
 [BloodTorch](https://github.com/tribaxat/blood-torch) · [FuseKiln](https://github.com/tribaxat/fusekiln) · [Hearthwit](https://github.com/tribaxat/hearthwit) · [Stowfinch](https://github.com/tribaxat/stowfinch) · [QueueHelm](https://github.com/tribaxat/queuehelm)
+
+## License
+
+[MIT](LICENSE)
