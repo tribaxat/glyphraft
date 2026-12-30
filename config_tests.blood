@@ -22,6 +22,13 @@ test "a GPT-2 configuration is read" {
     assert c == Config { family: .Gpt2, layers: 2, width: 16, heads: 2, positions: 160, vocab: 317, epsilon: 0.00001, end: 316 }
 }
 
+test "an absent epsilon is 1e-5 and class labels are ignored" {
+    let c = Config.parse(std.bytes.of_str(CONFIG.replace("\"layer_norm_epsilon\":1e-05,","")).view_of())?
+    assert !CONFIG.replace("\"layer_norm_epsilon\":1e-05,","").contains("epsilon") && c.epsilon == 0.00001
+    // The published distilgpt2 configuration has these three keys.
+    config_case("\"attn_pdrop\":0.1","\"_num_labels\":1,\"id2label\":{\"0\":\"LABEL_0\"},\"label2id\":{\"LABEL_0\":0}","ok")
+}
+
 test "settings that change predictions are refused" {
     config_case("\"gpt2\"","\"gpt_neo\"","Unsupported model_type")
     config_case("gelu_new","gelu","Unsupported activation_function")
@@ -61,7 +68,10 @@ test "sizes outside the BloodTorch layout are refused" {
     config_case("\"n_head\":2","\"n_head\":3","Unsupported n_head")
     // Head width 4 divides the width but not BloodTorch's vector size.
     config_case("\"n_head\":2","\"n_head\":4","Unsupported n_head")
+    // 12 heads of width 8 leave 8 of 104 columns over.
+    assert config_outcome(CONFIG.replace("\"n_embd\":16","\"n_embd\":104").replace("\"n_head\":2","\"n_head\":12")) == "Unsupported n_head"
     config_case("\"n_positions\":160","\"n_positions\":127","Unsupported n_positions")
+    config_case("\"n_positions\":160","\"n_positions\":1048577","Unsupported n_positions")
     config_case("\"n_ctx\":160","\"n_ctx\":128","Unsupported n_ctx")
     config_case("\"vocab_size\":317","\"vocab_size\":256","Unsupported vocab_size")
     config_case("\"vocab_size\":317","\"vocab_size\":65537","Unsupported vocab_size")
@@ -89,6 +99,9 @@ test "malformed configuration text is refused" {
     let deep = "[".clone()
     for _ in 0..5000 { deep.push("[") }
     assert config_outcome(CONFIG.replace("0.1",deep)) == "Json"
+    // The object itself is the first of 16 levels.
+    config_case("0.1","${std.text.repeat("[",15)}${std.text.repeat("]",15)}","ok")
+    config_case("0.1","${std.text.repeat("[",16)}${std.text.repeat("]",16)}","Json")
     assert config_outcome(CONFIG.replace("0.1","\"${std.text.repeat("a",1048576)}\"")) == "TooLong"
 }
 

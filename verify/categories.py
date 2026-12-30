@@ -4,9 +4,11 @@ The GPT-2 pattern uses \\p{L} and \\p{N}. Blood's standard library has the wider
 Alphabetic property instead, so the package carries its own ranges.
 
   python -I verify/categories.py write     rewrite letters_numbers.blood
-  python -I verify/categories.py check     fail if the file differs (needs the same Unicode version)
+  python -I verify/categories.py check     fail if the file differs
+
+With an older Unicode version, check compares only the characters it knows.
 """
-import pathlib, sys, unicodedata
+import pathlib, re, sys, unicodedata
 
 TARGET = pathlib.Path(__file__).resolve().parent.parent / "letters_numbers.blood"
 
@@ -37,14 +39,40 @@ def build():
         + table("LETTERS", "L") + "\n" + table("NUMBERS", "N")
     )
 
+
+
+def known_differences(text):
+    """Characters assigned in this Python's Unicode that the file puts in another class."""
+    kind = {}
+    for name, letter in (("LETTERS", "L"), ("NUMBERS", "N")):
+        body = re.search(name + r": \[u32; \d+\] = \[([^\]]*)\]", text).group(1)
+        n = [int(x) for x in body.replace("\n", "").split(",")]
+        for first, last in zip(n[::2], n[1::2]):
+            for c in range(first, last + 1):
+                kind[c] = letter
+    out = []
+    for c in range(0x110000):
+        category = unicodedata.category(chr(c))
+        if category != "Cn" and kind.get(c) != (category[0] if category[0] in "LN" else None):
+            out.append(hex(c))
+    return out
+
+
 if __name__ == "__main__":
     cmd = sys.argv[1] if len(sys.argv) > 1 else ""
     if cmd == "write":
         TARGET.write_bytes(build().encode("ascii"))
     elif cmd == "check":
-        text = TARGET.read_bytes().decode("ascii")
-        if "Unicode " + unicodedata.unidata_version + "." not in text:
-            print("skipped: this Python has Unicode " + unicodedata.unidata_version)
+        text = TARGET.read_text("ascii")
+        here = unicodedata.unidata_version
+        table_version = re.search(r"from Unicode ([\d.]+)\. ", text).group(1)
+        if [int(x) for x in here.split(".")] > [int(x) for x in table_version.split(".")]:
+            print("skipped: this Python has the newer Unicode " + here)
+        elif here != table_version:
+            wrong = known_differences(text)
+            if wrong:
+                sys.exit("letters_numbers.blood is wrong for " + ", ".join(wrong[:20]))
+            print("categories match for the characters of Unicode " + here)
         elif text != build():
             sys.exit("letters_numbers.blood differs from verify/categories.py")
         else:

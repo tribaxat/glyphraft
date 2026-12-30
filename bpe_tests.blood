@@ -119,6 +119,8 @@ test "damaged merges are refused" {
     bpe_case("no version line",Files { merges: ok.merges.replace("#version: 0.2\n",""), ..ok.clone() },"ok")
     bpe_case("no final newline",Files { merges: ok.merges.trim(), ..ok.clone() },"ok")
     bpe_case("used before it is made",Files { merges: ok.merges.replace("h e\nl l\nhe ll","he ll\nh e\nl l"), ..ok.clone() },"MergeOrder 2")
+    bpe_case("right part made later",Files { merges: ok.merges.replace("l l\nhe ll","he ll\nl l"), ..ok.clone() },"MergeOrder 3")
+    bpe_case("left part made later",Files { merges: ok.merges.replace("h e\nl l\nhe ll","l l\nhe ll\nh e"), ..ok.clone() },"MergeOrder 3")
     bpe_case("repeated merge",Files { merges: ok.merges.replace("l l\n","l l\nl l\n"), ..ok.clone() },"MergeProduct 4")
     bpe_case("second way to a token",Files { merges: ok.merges.replace("hell o","h ell"), ..ok.clone() },"MergeOrder 5")
     bpe_case("unknown product",Files { merges: ok.merges.replace("l l","l m"), ..ok.clone() },"MergeProduct 3")
@@ -132,6 +134,14 @@ test "damaged merges are refused" {
     bad.push(255)
     let r = try { let _ = Bpe.parse(std.bytes.of_str(ok.vocab).view_of(),bad.view_of(),ok.size,261)?; "ok" } catch { TokenizerError.NotUtf8 { .. } => "NotUtf8", _ => "other" }
     assert r == "NotUtf8"
+}
+
+test "tokenizer files over 16 MiB are refused" {
+    let ok = bpe_files(SAMPLE,false)
+    let full = "${ok.vocab}${std.text.repeat(" ",16777216-ok.vocab.len())}"
+    bpe_case("vocabulary at the limit",Files { vocab: full.clone(), ..ok.clone() },"ok")
+    bpe_case("vocabulary over the limit",Files { vocab: "$full ", ..ok.clone() },"TooLong")
+    bpe_case("merges over the limit",Files { merges: std.text.repeat("\n",16777217), ..ok.clone() },"TooLong")
 }
 
 test "pieces that grow past 4 MiB are refused" {
