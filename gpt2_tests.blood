@@ -1,0 +1,244 @@
+namespace glyphraft
+
+// Declared before the first comparison: FP32 import against an FP64 reference.
+const LOGIT_TOLERANCE: f32 = 0.0001
+
+priv struct Source { config: Vec<u8>, vocab: Vec<u8>, merges: Vec<u8>, weights: Safetensors }
+
+priv fn source() -> Source needs { std.sys.Fs } fails { SafetensorsError, std.sys.IoError } {
+    Source {
+        config: std.sys.Fs.read(std.path.join(FIXTURE_DIR,"config.json"))?
+        vocab: std.sys.Fs.read(std.path.join(FIXTURE_DIR,"vocab.json"))?
+        merges: std.sys.Fs.read(std.path.join(FIXTURE_DIR,"merges.txt"))?
+        weights: load(std.path.join(FIXTURE_DIR,"model.safetensors"))?
+    }
+}
+
+priv fn Source.model(s: Source) -> Gpt2 fails { ConfigError, TokenizerError, SafetensorsError, WeightError } {
+    Gpt2.parse(s.config.view_of(),s.vocab.view_of(),s.merges.view_of(),encode(s.weights)?.view_of())?
+}
+
+priv fn weight_outcome(s: Source) -> str {
+    try { let _ = s.model()?; "ok" } catch {
+        WeightError.Missing { name } => "Missing $name", WeightError.Unknown { name } => "Unknown $name",
+        WeightError.Type { name } => "Type $name", WeightError.Shape { name } => "Shape $name",
+        WeightError.NotFinite { name } => "NotFinite $name", WeightError.Untied => "Untied",
+        WeightError.Refused { .. } => "Refused", _ => "other",
+    }
+}
+
+priv fn named(f: Safetensors, name: str) -> u64 needs { std.test.Asserts } {
+    find_entry(f.entries,name) ?? { std.test.fail_msg("no $name"); 0 }
+}
+
+// Golden integers and logits.
+priv fn integers(f: Safetensors, name: str) -> Vec<u64> needs { std.test.Asserts } {
+    let e: view Entry = f.entries[named(f,name)]
+    let r = std.bytes.Reader.new(e.data.view_of())
+    let out = Vec.new<u64>()
+    for _ in 0..(e.data.len()/8) { out.push(r.u64_le() ?? 0) }
+    out
+}
+
+priv fn to_native(b: Bpe, ids: [u64]) -> Vec<u64> {
+    let order = b.from_file()
+    let out = Vec.new<u64>()
+    for id in ids { out.push(order[id]) }
+    out
+}
+
+// Largest distance to the golden rows for the first `time` tokens.
+priv fn distance(m: Gpt2, golden: [f32], ids: [u64], time: u64) -> f32 {
+    let p = m.state.g.forward(m.state.p,ids[0..time],time)
+    let worst: f32 = 0.0
+    let v = m.config.vocab
+    for t in 0..time {
+        for i in 0..v { worst = std.f32.max(worst,std.f32.abs(p.logits[t*v+i]-golden[t*v+m.tokenizer.file_ids[i]])) }
+    }
+    worst
+}
+
+priv fn golden() -> Safetensors needs { std.sys.Fs } fails { SafetensorsError, std.sys.IoError } {
+    load(std.path.join(FIXTURE_DIR,"golden.safetensors"))?
+}
+
+test "logits match the reference at short and boundary lengths" {
+    provide { std.sys.Host } {
+    let m = Gpt2.load(FIXTURE_DIR)?
+    let g = golden()?
+    let want = g.entries[named(g,"logits")].tensor()?
+    let ids = to_native(m.tokenizer,integers(g,"ids"))
+    assert ids.len() == 128 && want.layout().shape() == [128u64,m.config.vocab]
+    for time in [1u64,2,63,127,128] {
+        let d = distance(m,want.values(),ids,time)
+        if !(d <= LOGIT_TOLERANCE) { std.test.fail_msg("length $time: $d") }
+    }
+    }
+}
+
+test "greedy continuations match the reference up to 128 tokens" {
+    provide { std.sys.Host } {
+    let m = Gpt2.load(FIXTURE_DIR)?
+    let g = golden()?
+    for name in ["short","long"] {
+        let ids = to_native(m.tokenizer,integers(g,"prompt.$name"))
+        let want = integers(g,"greedy.$name")
+        let got = Vec.new<u64>()
+        for _ in 0..want.len() {
+            let n = ids.len()
+            assert n <= 128
+            let p = m.state.g.forward(m.state.p,ids,n)
+            let rng = bloodtorch.Random { state: 1 }
+            let next = bloodtorch.draw_token(mut p.logits,(n-1)*m.config.vocab,m.config.vocab,0.0,mut rng)
+            ids.push(next)
+            got.push(m.tokenizer.file_ids[next])
+        }
+        assert got == want
+    }
+    }
+}
+
+// A model whose square output projections were not transposed still loads. The
+// golden comparison has to notice it, and each other structural mistake.
+test "the golden comparison notices structural mistakes" {
+    provide { std.sys.Host } {
+    let s = source()?
+    let g = golden()?
+    let want = g.entries[named(g,"logits")].tensor()?
+    let ids = to_native(s.model()?.tokenizer,integers(g,"ids"))
+    let bad = s.clone()
+    let i = named(bad.weights,"transformer.h.1.attn.c_proj.weight")
+    for row in 0..16 { for col in 0..16 { for k in 0..4 {
+        bad.weights.entries[i].data[4*(16*row+col)+k] = s.weights.entries[i].data[4*(16*col+row)+k]
+    } } }
+    assert distance(bad.model()?,want.values(),ids,128) > 0.01
+    for name in ["wpe.weight","h.0.attn.c_attn.bias","h.0.mlp.c_proj.bias","h.1.ln_2.bias","ln_f.bias"] {
+        let zero = s.clone()
+        let at = named(zero.weights,"transformer.$name")
+        for k in 0..zero.weights.entries[at].data.len() { zero.weights.entries[at].data[k] = 0 }
+        if !(distance(zero.model()?,want.values(),ids,128) > 0.01) { std.test.fail_msg("zeroed $name went unnoticed") }
+    }
+    }
+}
+
+priv fn renamed(s: Source, from: str, to: str) -> Source needs { std.test.Asserts } {
+    let out = s.clone()
+    let i = named(out.weights,from)
+    out.weights.entries[i].name = to.clone()
+    out
+}
+
+test "weight files that do not fit are refused" {
+    provide { std.sys.Host } {
+    let s = source()?
+    assert weight_outcome(s) == "ok"
+    assert weight_outcome(renamed(s,"transformer.h.1.ln_1.bias","transformer.h.2.ln_1.bias")) == "Missing h.1.ln_1.bias"
+    assert weight_outcome(renamed(s,"transformer.h.0.attn.bias","transformer.h.0.attn.scale")) == "Unknown transformer.h.0.attn.scale"
+    assert weight_outcome(renamed(s,"transformer.h.0.attn.bias","transformer.h.2.attn.bias")) == "Unknown transformer.h.2.attn.bias"
+    assert weight_outcome(renamed(s,"transformer.h.0.attn.bias","score.weight")) == "Unknown score.weight"
+    assert weight_outcome(renamed(s,"transformer.ln_f.bias","ln_f.bias")) == "Missing ln_f.bias"
+
+    // A transposed rectangular weight has the right size and the wrong shape.
+    let flipped = s.clone()
+    let i = named(flipped.weights,"transformer.h.0.attn.c_attn.weight")
+    flipped.weights.entries[i].shape = [48u64,16].to_vec()
+    assert weight_outcome(flipped) == "Shape h.0.attn.c_attn.weight"
+    let half = s.clone()
+    let b = named(half.weights,"transformer.ln_f.bias")
+    half.weights.entries[b].dtype = .F16
+    half.weights.entries[b].shape = [32u64].to_vec()
+    assert weight_outcome(half) == "Type ln_f.bias"
+    // Infinity and NaN in the last element, then the largest finite value.
+    for top in [0x7f80u32,0x7fc0,0xff80] {
+        let odd = s.clone()
+        let d = odd.weights.entries[b].data.len()
+        odd.weights.entries[b].data[d-1] = (top >> 8).to_u8()
+        odd.weights.entries[b].data[d-2] = (top & 0xff).to_u8()
+        assert weight_outcome(odd) == "NotFinite ln_f.bias"
+    }
+    let large = s.clone()
+    let d = large.weights.entries[b].data.len()
+    large.weights.entries[b].data[d-1] = 0x7f
+    large.weights.entries[b].data[d-2] = 0x7f
+    assert weight_outcome(large) == "ok"
+    }
+}
+
+test "names without the prefix and a tied output table are accepted" {
+    provide { std.sys.Host } {
+    let s = source()?
+    let want = s.model()?.btp1()
+    let bare = s.clone()
+    for i in 0..bare.weights.entries.len() { bare.weights.entries[i].name = bare.weights.entries[i].name.replace("transformer.","") }
+    assert bare.model()?.btp1() == want
+    let tied = s.clone()
+    let table = tied.weights.entries[named(tied.weights,"transformer.wte.weight")].clone()
+    table.name = "lm_head.weight"
+    tied.weights.entries.push(table)
+    assert tied.model()?.btp1() == want
+    let last = tied.weights.entries.len()-1
+    tied.weights.entries[last].data[0] = tied.weights.entries[last].data[0]^1
+    assert weight_outcome(tied) == "Untied"
+    }
+}
+
+test "a refused import leaves the live model unchanged" {
+    provide { std.sys.Host } {
+    let s = source()?
+    let live = s.model()?
+    let before = live.btp1()
+    let swapped = s.clone()
+    swapped.merges = std.bytes.of_str((std.text.from_utf8(swapped.merges.clone())?).replace("#version: 0.2\n","#version: 0.2\nq q\n"))
+    let r = try { live = swapped.model()?; "replaced" } catch { TokenizerError.MergeProduct { .. } => "refused", _ => "other" }
+    assert r == "refused" && live.btp1() == before
+    let r = try { live = renamed(s,"transformer.ln_f.bias","transformer.extra").model()?; "replaced" } catch { WeightError.Missing { .. } => "refused", _ => "other" }
+    assert r == "refused" && live.btp1() == before
+    }
+}
+
+test "the interchange bytes load through the BloodTorch reader" {
+    provide { std.sys.Host } {
+    let m = Gpt2.load(FIXTURE_DIR)?
+    let bytes = m.btp1()
+    let state = bloodtorch.frozen_model(bytes.view_of(),7)?
+    assert state.p == m.state.p && state.tok.same_as(m.tokenizer.native) && state.g.epsilon == m.config.epsilon
+    assert state.g.absolute_head == 8 && bytes.len() == 24+8*m.tokenizer.native.merges.len()+4*m.config.parameters()
+    }
+}
+
+test "an exported model imports as the same model" {
+    provide { std.sys.Host } {
+    let dir = std.r#test.TempDir.with_prefix("glyphraft")?.keep()
+    let out = std.path.join(dir,"model")
+    let m = Gpt2.load(FIXTURE_DIR)?
+    m.save(out)?
+    let back = Gpt2.load(out)?
+    assert back.btp1() == m.btp1() && back.tokenizer.file_ids == m.tokenizer.file_ids
+    assert back.config == Config { positions: 128, ..m.config }
+    // The exported weights are the original tensors, apart from the masks and later positions.
+    let a = load(std.path.join(FIXTURE_DIR,"model.safetensors"))?
+    let b = load(std.path.join(out,"model.safetensors"))?
+    assert b.entries.len() == 28
+    for e in b.entries {
+        let from: view Entry = a.entries[named(a,e.name)]
+        assert e.data.view_of() == from.data.view_of()[0..e.data.len()]
+        assert e.shape == from.shape || e.name == "transformer.wpe.weight"
+    }
+    let again = try { m.save(out)?; "saved" } catch { std.sys.IoError { kind: std.sys.IoKind.Exists, .. } => "exists", _ => "other" }
+    assert again == "exists"
+    std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+test "an interrupted export does not load" {
+    provide { std.sys.Host } {
+    let dir = std.r#test.TempDir.with_prefix("glyphraft")?.keep()
+    let m = Gpt2.load(FIXTURE_DIR)?
+    let r = provide { Interrupt(2) } { try { m.save(dir)?; "saved" } catch { _ => "failed" } }
+    assert r == "failed" && folder(dir)?.is_empty()
+    save(std.path.join(dir,"model.safetensors"),m.tensors())?
+    let r = try { let _ = Gpt2.load(dir)?; "loaded" } catch { std.sys.IoError { .. } => "io", _ => "other" }
+    assert r == "io"
+    std.sys.Fs.remove_tree(dir)?
+    }
+}

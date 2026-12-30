@@ -1,0 +1,33 @@
+namespace roundtrip
+
+// One step of verify/roundtrip.ps1, so that each step is its own process.
+//   roundtrip export MODEL_DIR NEW_DIR    import a model and export it again
+//   roundtrip predict MODEL_DIR FILE.btp  import, write BTP1 and print predictions
+@derive(Show)
+enum Problem { Usage }
+
+const TEXT: str = "The fox isn't in the caf\u{e9}, x\u{b2} \u{663} 2024.\n"
+
+pub fn main() fails {
+    Problem, glyphraft.ConfigError, glyphraft.TokenizerError, glyphraft.SafetensorsError, glyphraft.WeightError, std.sys.IoError
+} {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() != 3 { fail Problem.Usage }
+        let m = glyphraft.Gpt2.load(args[1])?
+        if args[0] == "export" { m.save(args[2])? } else if args[0] == "predict" {
+            std.sys.Fs.write(args[2],m.btp1())?
+            let ids = m.tokenizer.encode(TEXT)
+            std.sys.Stdio.write_out("ids ${std.json.encode(m.tokenizer.to_file(ids))}\n")?
+            let v = m.config.vocab
+            for _ in 0..16 {
+                let n = ids.len()
+                let p = m.state.g.forward(m.state.p,ids,n)
+                let best: u64 = 0
+                for i in 1..v { if p.logits[(n-1)*v+i] > p.logits[(n-1)*v+best] { best = i } }
+                std.sys.Stdio.write_out("next ${m.tokenizer.file_ids[best]} bits ${p.logits[(n-1)*v+best].to_bits()}\n")?
+                ids.push(best)
+            }
+        } else { fail Problem.Usage }
+    }
+}

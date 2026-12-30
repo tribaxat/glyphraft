@@ -1,0 +1,191 @@
+namespace glyphraft
+
+// GPT-2 import and export through BloodTorch's frozen interchange (BTP1).
+// Rules, limits and layout: docs/gpt2.md.
+priv const BTP1: u32 = 0x31505442
+priv const PREFIX: str = "transformer."
+
+@derive(Eq, Show)
+enum WeightError {
+    Missing { name: str },
+    Unknown { name: str },
+    Type { name: str },
+    Shape { name: str },
+    NotFinite { name: str },
+    Untied,
+    Refused { at: u64 }
+}
+
+// `state` is ready for BloodTorch's CPU inference with up to 128 tokens.
+// Use `tokenizer` for text: BloodTorch's own splitter for imported tokenizers
+// treats some non-ASCII numbers and marks as letters.
+struct Gpt2 { config: Config, tokenizer: Bpe, state: bloodtorch.TrainingState }
+
+// ---- Import ----
+
+// Attention masks that Hugging Face saved as buffers. They hold no weights.
+priv fn is_mask(c: Config, name: str) -> bool {
+    for i in 0..c.layers {
+        if name == "h.$i.attn.bias" || name == "h.$i.attn.masked_bias" { return true }
+    }
+    false
+}
+
+priv fn find_entry(entries: [Entry], name: str) -> Option<u64> {
+    for i in 0..entries.len() {
+        if entries[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+// Every needed tensor is present once with its exact shape and finite F32
+// values, and nothing else is in the file except masks and a tied output table.
+// Returns the entry index of each weight in `wanted`.
+priv fn match_entries(c: Config, wanted: [Weight], entries: [Entry]) -> Vec<u64> fails { WeightError } {
+    let prefix = if find_entry(entries,"${PREFIX}wte.weight").is_some() { PREFIX } else { "" }
+    let at = Vec.with_capacity<u64>(wanted.len())
+    let known = Vec.filled<bool>(entries.len(),false)
+    for w in wanted {
+        let i = find_entry(entries,"$prefix${w.name}") ?? { fail WeightError.Missing { name: w.name.clone() } }
+        let e: view Entry = entries[i]
+        if e.dtype != .F32 { fail WeightError.Type { name: w.name.clone() } }
+        if e.shape != w.shape { fail WeightError.Shape { name: w.name.clone() } }
+        for k in 0..(e.data.len()/4) {
+            if e.data[4*k+3] & 0x7f == 0x7f && e.data[4*k+2] & 0x80 != 0 { fail WeightError.NotFinite { name: w.name.clone() } }
+        }
+        known[i] = true
+        at.push(i)
+    }
+    for i in 0..entries.len() {
+        if known[i] { continue }
+        let e: view Entry = entries[i]
+        if e.name == "lm_head.weight" {
+            let table: view Entry = entries[at[0]]
+            if e.dtype != .F32 || e.shape != table.shape || e.data != table.data { fail WeightError.Untied }
+        } else if !e.name.starts_with(prefix) || !is_mask(c,e.name[prefix.len()..e.name.len()]) {
+            fail WeightError.Unknown { name: e.name.clone() }
+        }
+    }
+    at
+}
+
+// Checks all inputs, then builds the interchange bytes. The token table is put
+// in BloodTorch's token order and only the first 128 position rows are kept.
+priv fn interchange(c: Config, b: Bpe, f: Safetensors) -> std.bytes.Bytes fails { WeightError } {
+    let wanted = c.weights()
+    let at = match_entries(c,wanted,f.entries)?
+    let out = std.bytes.Bytes.with_capacity(24+8*b.native.merges.len()+4*c.parameters())
+    out.push_u32_le(BTP1)
+    out.push_u32_le(c.layers.to_u32())
+    out.push_u32_le(c.width.to_u32())
+    out.push_u32_le((c.width/c.heads).to_u32())
+    out.push_u32_le(c.epsilon.to_bits())
+    out.push_u32_le(b.native.merges.len().to_u32())
+    for m in b.native.merges {
+        out.push_u32_le(m.left.to_u32())
+        out.push_u32_le(m.right.to_u32())
+    }
+    for k in 0..wanted.len() {
+        let w: view Weight = wanted[k]
+        let data: view Vec<u8> = f.entries[at[k]].data
+        if k == 0 {
+            for id in b.file_ids { out.push_bytes(data.view_of()[(4*id*c.width)..(4*(id+1)*c.width)]) }
+        } else if w.swap {
+            for col in 0..w.shape[1] {
+                for row in 0..w.shape[0] {
+                    let p = 4*(row*w.shape[1]+col)
+                    out.push_bytes(data.view_of()[p..(p+4)])
+                }
+            }
+        } else if k+1 == wanted.len() {
+            out.push_bytes(data.view_of()[0..(4*POSITIONS*c.width)])
+        } else { out.push_bytes(data.view_of()) }
+    }
+    out
+}
+
+// The four files in memory. The result is a new value: a refused import leaves
+// every model the caller already holds as it was.
+fn Gpt2.parse(config: [u8], vocab: [u8], merges: [u8], weights: [u8]) -> Gpt2
+    fails { ConfigError, TokenizerError, SafetensorsError, WeightError } {
+    let c = Config.parse(config)?
+    let b = Bpe.parse(vocab,merges,c.vocab,c.end)?
+    let bytes = interchange(c,b,decode(weights)?)?
+    let state = try { bloodtorch.frozen_model(bytes.view_of(),1)? } catch { std.Malformed { at } => fail WeightError.Refused { at } }
+    Gpt2 { config: c, tokenizer: b, state }
+}
+
+// Reads config.json, vocab.json, merges.txt and model.safetensors from `dir`.
+// No other file is opened.
+fn Gpt2.load(dir: str) -> Gpt2 needs { std.sys.Fs }
+    fails { ConfigError, TokenizerError, SafetensorsError, WeightError, std.sys.IoError } {
+    let config = std.sys.Fs.read_regular_bounded(std.path.join(dir,"config.json"),MAX_CONFIG)?
+    let vocab = std.sys.Fs.read_regular_bounded(std.path.join(dir,"vocab.json"),MAX_TOKENIZER_FILE)?
+    let merges = std.sys.Fs.read_regular_bounded(std.path.join(dir,"merges.txt"),MAX_TOKENIZER_FILE)?
+    let weights = std.sys.Fs.read_regular_bounded(std.path.join(dir,"model.safetensors"),8+MAX_HEADER+MAX_DATA)?
+    Gpt2.parse(config.view_of(),vocab.view_of(),merges.view_of(),weights.view_of())?
+}
+
+// ---- Export ----
+
+// Bytes of a BTP1 file, which the BloodTorch CPU worker loads as `base`.
+fn Gpt2.btp1(m: Gpt2) -> Vec<u8> {
+    let g = m.state.g
+    let out = std.bytes.Bytes.with_capacity(24+8*m.state.tok.merges.len()+4*m.state.p.len())
+    out.push_u32_le(BTP1)
+    out.push_u32_le(g.layers.to_u32())
+    out.push_u32_le(g.width.to_u32())
+    out.push_u32_le(g.absolute_head.to_u32())
+    out.push_u32_le(g.epsilon.to_bits())
+    out.push_u32_le(m.state.tok.merges.len().to_u32())
+    for x in m.state.tok.merges {
+        out.push_u32_le(x.left.to_u32())
+        out.push_u32_le(x.right.to_u32())
+    }
+    for x in m.state.p { out.push_u32_le(x.to_bits()) }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// Hugging Face names and layouts. The model keeps 128 positions.
+fn Gpt2.tensors(m: Gpt2) -> Safetensors {
+    let c = Config { positions: POSITIONS, ..m.config }
+    let entries = Vec.new<Entry>()
+    let order = m.tokenizer.from_file()
+    let base: u64 = 0
+    let wanted = c.weights()
+    for k in 0..wanted.len() {
+        let w: view Weight = wanted[k]
+        let n: u64 = 1
+        for d in w.shape { n = n*d }
+        let data = std.bytes.Bytes.with_capacity(4*n)
+        for i in 0..n {
+            let from = if k == 0 { order[i/c.width]*c.width+i%c.width }
+                else if w.swap { (i%w.shape[1])*w.shape[0]+i/w.shape[1] } else { i }
+            data.push_u32_le(m.state.p[base+from].to_bits())
+        }
+        entries.push(Entry { name: "$PREFIX${w.name}", dtype: .F32, shape: w.shape.clone(), data: std.bytes.Bytes.into_vec(move data) })
+        base = base+n
+    }
+    let metadata = Vec.new<Pair>()
+    metadata.push(Pair { key: "format", value: "pt" })
+    Safetensors { entries, metadata }
+}
+
+fn Gpt2.config_json(m: Gpt2) -> str {
+    let c = m.config
+    "{\n  \"activation_function\": \"gelu_new\",\n  \"architectures\": [\"GPT2LMHeadModel\"],\n  \"bos_token_id\": ${c.end},\n  \"eos_token_id\": ${c.end},\n  \"layer_norm_epsilon\": ${c.epsilon},\n  \"model_type\": \"gpt2\",\n  \"n_embd\": ${c.width},\n  \"n_head\": ${c.heads},\n  \"n_layer\": ${c.layers},\n  \"n_positions\": $POSITIONS,\n  \"tie_word_embeddings\": true,\n  \"vocab_size\": ${c.vocab}\n}\n"
+}
+
+// Writes the four files. config.json is written last, so an interrupted export
+// has no config and does not load. Existing model files are refused, not mixed.
+fn Gpt2.save(m: Gpt2, dir: str) needs { std.sys.Fs } fails { SafetensorsError, std.sys.IoError } {
+    for name in ["config.json","vocab.json","merges.txt","model.safetensors"] {
+        let path = std.path.join(dir,name)
+        if std.sys.Fs.exists(path)? { fail std.sys.io(std.sys.IoKind.Exists,path) }
+    }
+    std.sys.Fs.make_dir_all(dir)?
+    save(std.path.join(dir,"model.safetensors"),m.tensors())?
+    std.sys.Fs.write_durable(std.path.join(dir,"vocab.json"),m.tokenizer.vocab_json().view_of(),std.os.SyncMode.Stable)?
+    std.sys.Fs.write_durable(std.path.join(dir,"merges.txt"),m.tokenizer.merges_txt().view_of(),std.os.SyncMode.Stable)?
+    std.sys.Fs.write_durable(std.path.join(dir,"config.json"),std.bytes.of_str(m.config_json()).view_of(),std.os.SyncMode.Stable)?
+}

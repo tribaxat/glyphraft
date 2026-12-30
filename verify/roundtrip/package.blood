@@ -1,0 +1,8 @@
+Package {
+    name: "roundtrip"
+    entry: "roundtrip.main"
+    deps: [
+        Dep { name: "glyphraft", source: .Path { path: "../.." }, caps: [.Fs, .Scheduler] }
+        Dep { name: "bloodtorch", source: .Git { url: "https://github.com/tribaxat/blood-torch.git", rev: "930fb04965379f0aaab7649a2fdd96271bce03ac" }, caps: [.Scheduler] }
+    ]
+}
