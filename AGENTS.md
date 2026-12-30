@@ -73,7 +73,7 @@ Review independently of the implementation. Apply both reviews when scopes overl
 
 ## Easy to miss
 
-- **Moving the BloodTorch pin.** The commit is in `package.blood`, `package.lock`, `verify/roundtrip/package.blood` and `verify/published/package.blood`. The version is also named in `README.md`, `ROADMAP.md` and `docs/gpt2.md`. CI fails if fetching changes the lock.
+- **Moving the BloodTorch pin.** The commit is in `package.blood`, `package.lock`, `verify/roundtrip/package.blood` and `verify/published/package.blood`. The version is also named in `README.md`, `ROADMAP.md` and `docs/gpt2.md`. A move is a dependency change, so ask first. Edit the three `package.blood` files, run `.tools\bin\blood.exe pkg lock` and commit the new `package.lock`. The command can take minutes without output. `pkg fetch`, which CI runs, refuses a pin that differs from the lock.
 - **Generated fixtures.** `verify/gpt2_reference.py write` creates `fixtures/gpt2-tiny`. Never edit those files by hand. `REFERENCE` in `safetensors_tests.blood` must equal the output of `verify/reference.py`.
 - **Two token numberings.** `Bpe.encode` returns BloodTorch's IDs. Use `Bpe.to_file` before comparing with a file or another program.
 - **Two builds at once.** A second Blood build in the same checkout stops the first with `source was superseded by a newer owner`. Run checks that build one after another, or in separate worktrees.
