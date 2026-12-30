@@ -15,8 +15,10 @@ jobs:
         run: ./bootstrap.ps1
       - name: Fetch the locked BloodTorch revision
         run: |
-          .tools/bin/blood.exe pkg fetch --frozen
+          .tools/bin/blood.exe pkg fetch
           if ($LASTEXITCODE) { throw 'Dependency fetch failed' }
+          git diff --exit-code package.blood package.lock
+          if ($LASTEXITCODE) { throw 'Fetch changed the lock' }
       - name: Check and test
         run: ./build.ps1
       - name: Compare the embedded fixture with the independent reference
