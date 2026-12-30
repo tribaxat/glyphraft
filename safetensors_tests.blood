@@ -139,6 +139,10 @@ test "names, keys and dtypes" {
     rejects("duplicate field",file("{\"a\":{\"dtype\":\"F32\",\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[0,4]}}",4).view_of(),"Duplicate")
     rejects("unsupported F8",file(one(info("F8_E4M3","[1]","0","1")),1).view_of(),"UnsupportedDType")
     rejects("lowercase dtype",file(one(info("f32","[1]","0","4")),4).view_of(),"UnsupportedDType")
+    rejects("dtype longer than any name",file(one(info("F8_E4M3FNUZ_LONGER_NAME","[1]","0","1")),1).view_of(),"UnsupportedDType")
+    rejects("long unknown field",file("{\"a\":{\"a_long_unknown_field\":1}}",0).view_of(),"Syntax")
+    rejects("missing dtype",file("{\"a\":{\"shape\":[4],\"data_offsets\":[0,4]}}",4).view_of(),"Missing")
+    rejects("missing offsets",file("{\"a\":{\"dtype\":\"F32\",\"shape\":[0]}}",0).view_of(),"Missing")
     rejects("missing shape",file("{\"a\":{\"dtype\":\"F32\",\"data_offsets\":[0,4]}}",4).view_of(),"Missing")
     rejects("unknown field",file("{\"a\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[0,4],\"x\":1}}",4).view_of(),"Syntax")
     rejects("empty name",file("{\"\":$a}",4).view_of(),"Limit Bound.Name")
@@ -190,6 +194,10 @@ test "header framing" {
     let cut = std.bytes.Bytes.new()
     cut.push_u64_le(100)
     cut.push_str("{}")
+    let full = std.bytes.Bytes.new()
+    full.push_str("{}")
+    full.push_str(std.text.repeat(" ",16777214))
+    rejects("length at limit",raw(full.view_of(),pattern(0,0).view_of()).view_of(),"ok")
     rejects("length past end",cut.view_of(),"HeaderTruncated")
     rejects("not an object",file("[]",0).view_of(),"Syntax")
 }
@@ -222,6 +230,13 @@ test "escapes decode to the same name" {
     let a = info("U8","[1]","0","1")
     let got = decode(file("{\"\\u00e9\\ud83d\\ude00\\n\\/\":$a}",1).view_of())?
     assert got.entries[0].name == "\u{e9}\u{1F600}\n/"
+}
+
+test "every short escape, three-byte escapes and CR white space decode" {
+    let a = info("U8","[1]","0","1")
+    let got = decode(file("{\r\n\"\\u20ac\\b\\f\\r\\t\\\\\\\"\":$a\r\n}",1).view_of())?
+    assert got.entries[0].name == "\u{20ac}\u{8}\u{c}\r\t\\\""
+    rejects("high surrogate before another escape",file("{\"\\ud83d\\u0041\":$a}",1).view_of(),"Syntax")
 }
 
 test "invalid UTF-8 in the header" {
@@ -282,6 +297,12 @@ test "metadata section" {
     rejects("nested value",file("{\"__metadata__\":{\"k\":{\"j\":\"v\"}}}",0).view_of(),"Syntax")
     rejects("not an object",file("{\"__metadata__\":[]}",0).view_of(),"Syntax")
     rejects("duplicate key",file("{\"__metadata__\":{\"k\":\"1\",\"k\":\"2\"}}",0).view_of(),"Duplicate")
+    let over = std.bytes.Bytes.new()
+    over.push_str("{\"__metadata__\":{\"k\":\"\"")
+    for i in 0..65536 { over.push_str(",\"k$i\":\"\"") }
+    over.push_str("}}")
+    rejects("65537 keys",file(over.to_str()?,0).view_of(),"Limit Bound.Tensors")
+    rejects("key over limit",file("{\"__metadata__\":{\"${std.text.repeat("k",1025)}\":\"\"}}",0).view_of(),"Limit Bound.Name")
     rejects("duplicate section",file("{\"__metadata__\":{},\"__metadata__\":{}}",0).view_of(),"Duplicate")
 }
 
@@ -327,6 +348,43 @@ test "writer refuses what the reader refuses" {
     assert write_outcome(Safetensors { entries: Vec.new<Entry>(), metadata: dup }) == "Duplicate"
 }
 
+test "each dtype has its name and size" {
+    let names: [str] = ["BOOL","U8","I8","I16","U16","F16","BF16","I32","U32","F32","I64","U64","F64"]
+    let sizes: [u64] = [1,1,1,2,2,2,2,4,4,4,8,8,8]
+    for i in 0..13 {
+        let bytes = file(one(info(names[i],"[1]","0","${sizes[i]}")),sizes[i])
+        rejects(names[i],bytes.view_of(),"ok")
+        // Same header text after the padding, so the writer uses the same name.
+        assert decode(encode(decode(bytes.view_of())?)?.view_of())?.entries[0].dtype.name() == names[i]
+        rejects("${names[i]} one byte short",file(one(info(names[i],"[1]","0","${sizes[i]-1}")),sizes[i]-1).view_of(),"ByteLength")
+    }
+}
+
+priv fn single(move e: Entry) -> Safetensors {
+    let list = Vec.new<Entry>()
+    list.push(move e)
+    Safetensors { entries: list, metadata: Vec.new<Pair>() }
+}
+
+test "the writer applies the reader's size and key limits" {
+    let wide = single(Entry { name: "a", dtype: .U8, shape: [0u64,4294967297].to_vec(), data: Vec.new<u8>() })
+    assert write_outcome(wide) == "Limit Bound.Dimension"
+    // Two halves of exactly 4 GiB pass the total and stop at the missing data.
+    let halves = Vec.new<Entry>()
+    halves.push(Entry { name: "a", dtype: .U8, shape: [2147483648u64].to_vec(), data: Vec.new<u8>() })
+    halves.push(Entry { name: "b", dtype: .U8, shape: [2147483648u64].to_vec(), data: Vec.new<u8>() })
+    assert write_outcome(Safetensors { entries: halves, metadata: Vec.new<Pair>() }) == "ByteLength"
+    let long = Vec.new<Pair>()
+    long.push(Pair { key: std.text.repeat("k",1025), value: "" })
+    assert write_outcome(Safetensors { entries: Vec.new<Entry>(), metadata: long }) == "Limit Bound.Name"
+    let many = Vec.new<Pair>()
+    for i in 0..65537 { many.push(Pair { key: "k$i", value: "" }) }
+    assert write_outcome(Safetensors { entries: Vec.new<Entry>(), metadata: many }) == "Limit Bound.Tensors"
+    let big = Vec.new<Pair>()
+    big.push(Pair { key: "k", value: std.text.repeat("v",16777216) })
+    assert write_outcome(Safetensors { entries: Vec.new<Entry>(), metadata: big }) == "Limit Bound.Header"
+}
+
 test "names with quotes, controls and non-ASCII round trip" {
     let list = Vec.new<Entry>()
     list.push(entry(0,"a\"b\\c\n\t\u{1}\u{7f}\u{e9}\u{1F600}",.U8,[1]))
@@ -347,9 +405,12 @@ test "an F32 tensor round trips through a file image" {
 }
 
 test "only F32 entries become tensors" {
-    let e = entry(0,"a",.F16,[2])
-    let r: Option<bloodtorch.Tensor> = try e.tensor()
-    assert r.is_none()
+    // Four-byte types would otherwise pass as F32 bits.
+    for d in [DType.I32, .U32, .F16] {
+        let e = entry(0,"a",d,[2])
+        let r = try { let _ = e.tensor()?; "tensor" } catch { SafetensorsError.UnsupportedDType { .. } => "refused", _ => "other" }
+        assert r == "refused"
+    }
 }
 
 test "tensor ranges that tie on BEGIN sort by END" {

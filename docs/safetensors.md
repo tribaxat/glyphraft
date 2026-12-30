@@ -31,7 +31,8 @@ Any other name, including the FP8, FP6 and FP4 formats and lower-case spellings,
 | --- | --- | --- |
 | Header length `N` | 16,777,216 bytes (the reference reader allows 100,000,000) | `HeaderLength` |
 | Tensor count | 65,536 | `Limit { bound: Tensors }` |
-| Name length | 1 to 1,024 UTF-8 bytes after decoding escapes | `Limit { bound: Name }` |
+| Tensor name length | 1 to 1,024 UTF-8 bytes after decoding escapes | `Limit { bound: Name }` |
+| `__metadata__` key, tensor field and dtype string | At most 1,024 UTF-8 bytes after decoding escapes | `Limit { bound: Name }` |
 | Rank | 8 | `Limit { bound: Rank }` |
 | One dimension | 4,294,967,296 | `Limit { bound: Dimension }` |
 | Data buffer, and so any one tensor | 4,294,967,296 bytes | `Limit { bound: Data }` |
@@ -50,7 +51,7 @@ The parser accepts only this grammar, which has a fixed nesting depth. Anything 
 - A repeated tensor name, tensor field, `__metadata__` key or `__metadata__` section fails with `Duplicate`. Names that become equal after unescaping count as repeats.
 - Metadata values must be strings.
 
-Stricter than the reference reader: the lower header limit, the name and count limits, the dtype set, and the refusal of unknown tensor keys.
+Stricter than the reference reader: the lower header limit, the name, metadata key and count limits, the dtype set, and the refusal of unknown tensor keys.
 
 ## Validation order
 
@@ -69,7 +70,7 @@ The offset arithmetic uses comparisons and one subtraction that is guarded by th
 
 `encode` writes entries in the given order with consecutive offsets and no padding between tensors, because gaps are forbidden. Payloads are therefore not aligned to their element size (a tensor after an odd-sized one can start at any byte); the format does not require it, but a zero-copy reader such as mmap into numpy may copy or warn. It also refuses a summed payload above 4 GiB (`Limit` `Data`) before it allocates, so it never writes a file the reader refuses. Duplicate metadata and tensor names are found by sorting, so the cost stays n log n at the 65,536 entry cap. An empty metadata key is legal in both directions. The header is padded with spaces so the data buffer starts at a multiple of 8 bytes. The writer applies the same name, shape, byte length and size rules as the reader and returns the same error type. `__metadata__` is written first when present.
 
-`save` encodes the whole file in memory and calls `Fs.write_durable` with a stable flush. The standard library writes the bytes to an exclusive sibling file, flushes it, closes it, renames it over the target and flushes the directory. A failure before the rename removes the staged file and leaves the previous file unchanged. A process killed outright can leave its staged sibling behind (named like `.m.safetensors.blood-tmp-<pid>-<seed>`, as large as the whole file), but never a partly written target. Nothing removes such files; delete them by hand, since repeated crashes fill the disk.
+`save` encodes the whole file in memory and calls `Fs.write_durable` with a stable flush. The standard library writes the bytes to an exclusive sibling file, flushes it, closes it, renames it over the target and flushes the directory. A failure before the rename removes the staged file and leaves the previous file unchanged. If only the last step, the directory flush, fails, `save` returns an `IoError` although the new file is already in place. A process killed outright can leave its staged sibling behind (named like `.m.safetensors.blood-tmp-<pid>-<seed>`, as large as the whole file), but never a partly written target. Nothing removes such files; delete them by hand, since repeated crashes fill the disk.
 
 ## API
 
