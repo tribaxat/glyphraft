@@ -7,7 +7,12 @@ const MAX_TENSORS: u64 = 65536
 const MAX_NAME: u64 = 1024
 const MAX_RANK: u64 = 8
 const MAX_DIM: u64 = 4294967296
+// One tensor, and a file held whole in memory by `decode`, `encode` and `load`.
 const MAX_DATA: u64 = 4294967296
+// The data buffer of a file read through `open_index`, which holds one tensor at a time.
+const MAX_FILE_DATA: u64 = 17179869184
+// One read call, so a 4 GiB tensor is never requested at once.
+const CHUNK: u64 = 67108864
 
 @derive(Copy, Eq, Show)
 enum DType { Bool, U8, I8, I16, U16, F16, BF16, I32, U32, F32, I64, U64, F64 }
@@ -284,16 +289,12 @@ priv fn metadata(h: [u8], mut at: u64) -> Vec<Pair> fails { SafetensorsError } {
     out
 }
 
-// The whole file in memory. The header length, tensor count, every size and
-// every offset are checked before the first payload byte is copied.
-fn decode(bytes: [u8]) -> Safetensors fails { SafetensorsError } {
-    if bytes.len() < 8 { fail SafetensorsError.TooShort { len: bytes.len() } }
-    let reader = std.bytes.Reader.new(bytes)
-    let length = reader.u64_le() ?? 0
-    if length > MAX_HEADER { fail SafetensorsError.HeaderLength { length } }
-    if length > bytes.len()-8 { fail SafetensorsError.HeaderTruncated { length, available: bytes.len()-8 } }
-    let h = bytes[8..(8+length)]
-    let data = bytes[(8+length)..bytes.len()]
+struct Layout { raws: Vec<Raw>, metadata: Vec<Pair>, end: u64 }
+
+// Parses and checks a header alone. `limit` bounds the end of the data buffer.
+// `raws` come back in data order and `end` is where the last tensor ends. The
+// caller compares `end` with the data it has, so the header never costs payload memory.
+priv fn layout(h: [u8], limit: u64) -> Layout fails { SafetensorsError } {
     try { std.bytes.validate_utf8(h)? } catch { std.Malformed { at } => fail SafetensorsError.NotUtf8 { at } }
     if peek(h,0) != 123 { fail SafetensorsError.Syntax { at: 0 } }
     let at: u64 = 1
@@ -328,7 +329,7 @@ fn decode(bytes: [u8]) -> Safetensors fails { SafetensorsError } {
     for r in raws {
         let expected = byte_length(r.dtype,r.shape)?
         if r.end < r.begin { fail SafetensorsError.Offsets { name: r.name.clone() } }
-        if r.end > MAX_DATA { fail SafetensorsError.Limit { bound: .Data } }
+        if r.end > limit { fail SafetensorsError.Limit { bound: .Data } }
         if r.end-r.begin != expected {
             fail SafetensorsError.ByteLength { name: r.name.clone(), expected, actual: r.end-r.begin }
         }
@@ -340,13 +341,32 @@ fn decode(bytes: [u8]) -> Safetensors fails { SafetensorsError } {
         if r.begin > pos { fail SafetensorsError.Gap { name: r.name.clone() } }
         pos = r.end
     }
-    if pos > data.len() { fail SafetensorsError.Truncated { expected: pos, actual: data.len() } }
-    if pos < data.len() { fail SafetensorsError.Trailing { extra: data.len()-pos } }
+    Layout { raws, metadata: meta, end: pos }
+}
+
+// The data buffer must hold exactly `end` bytes.
+priv fn cover(end: u64, have: u64) fails { SafetensorsError } {
+    if end > have { fail SafetensorsError.Truncated { expected: end, actual: have } }
+    if end < have { fail SafetensorsError.Trailing { extra: have-end } }
+}
+
+// The whole file in memory. The header length, tensor count, every size and
+// every offset are checked before the first payload byte is copied.
+fn decode(bytes: [u8]) -> Safetensors fails { SafetensorsError } {
+    if bytes.len() < 8 { fail SafetensorsError.TooShort { len: bytes.len() } }
+    let reader = std.bytes.Reader.new(bytes)
+    let length = reader.u64_le() ?? 0
+    if length > MAX_HEADER { fail SafetensorsError.HeaderLength { length } }
+    if length > bytes.len()-8 { fail SafetensorsError.HeaderTruncated { length, available: bytes.len()-8 } }
+    let h = bytes[8..(8+length)]
+    let data = bytes[(8+length)..bytes.len()]
+    let l = layout(h,MAX_DATA)?
+    cover(l.end,data.len())?
     let entries = Vec.new<Entry>()
-    for r in move raws {
+    for r in l.raws {
         entries.push(Entry { name: r.name.clone(), dtype: r.dtype, shape: r.shape.clone(), data: data[r.begin..r.end].to_vec() })
     }
-    Safetensors { entries, metadata: meta }
+    Safetensors { entries, metadata: l.metadata.clone() }
 }
 
 // ---- Writing ----
@@ -426,6 +446,60 @@ fn load(path: str) -> Safetensors needs { std.sys.Fs } fails { SafetensorsError,
     decode(bytes.view_of())?
 }
 
+// ---- Streaming ----
+
+// The checked header of a file. Payload bytes stay on disk until `Index.entry`
+// reads one tensor. `slots` are in data order and `start` is where the data buffer begins.
+struct Index { slots: Vec<Raw>, metadata: Vec<Pair>, start: u64, size: u64 }
+
+priv fn read_exact(fd: std.os.Fd, at: u64, len: u64) -> std.bytes.Bytes needs { std.sys.Fs } fails { SafetensorsError, std.sys.IoError } {
+    let out = std.bytes.Bytes.with_capacity(len)
+    while out.len() < len {
+        let want = len-out.len()
+        if want > CHUNK { want = CHUNK }
+        let got = std.sys.Fs.read_at(fd,at+out.len(),want,mut out)?
+        if got == 0 { fail SafetensorsError.Truncated { expected: at+len, actual: at+out.len() } }
+    }
+    out
+}
+
+priv fn index_of(fd: std.os.Fd) -> Index needs { std.sys.Fs } fails { SafetensorsError, std.sys.IoError } {
+    let size = std.sys.Fs.size(fd)?
+    if size < 8 { fail SafetensorsError.TooShort { len: size } }
+    let head = read_exact(fd,0,8)?
+    let reader = std.bytes.Reader.new(head.view_of())
+    let length = reader.u64_le() ?? 0
+    if length > MAX_HEADER { fail SafetensorsError.HeaderLength { length } }
+    if length > size-8 { fail SafetensorsError.HeaderTruncated { length, available: size-8 } }
+    let h = read_exact(fd,8,length)?
+    let l = layout(h.view_of(),MAX_FILE_DATA)?
+    cover(l.end,size-8-length)?
+    Index { slots: l.raws, metadata: l.metadata, start: 8+length, size }
+}
+
+// Reads and checks the header only, with the same errors as `decode`. The data
+// buffer may be up to 16 GiB, and every tensor is still limited to 4 GiB.
+// Nothing past the header is read, so a refused file costs no payload I/O.
+fn open_index(path: str) -> Index needs { std.sys.Fs } fails { SafetensorsError, std.sys.IoError } {
+    let fd = std.sys.Fs.open(path,.Read)?
+    let ix = try { index_of(fd)? } catch { e => { std.sys.Fs.close(move fd)?; fail e } }
+    std.sys.Fs.close(move fd)?
+    ix
+}
+
+// Tensor `i` of the index, read alone: memory is one payload. The file must not
+// change between `open_index` and this call; a different size is refused.
+fn Index.entry(ix: Index, path: str, i: u64) -> Entry needs { std.sys.Fs } fails { SafetensorsError, std.sys.IoError } {
+    let r = ix.slots[i]
+    let fd = std.sys.Fs.open(path,.Read)?
+    let data = try {
+        cover(ix.size,std.sys.Fs.size(fd)?)?
+        read_exact(fd,ix.start+r.begin,r.end-r.begin)?
+    } catch { e => { std.sys.Fs.close(move fd)?; fail e } }
+    std.sys.Fs.close(move fd)?
+    Entry { name: r.name.clone(), dtype: r.dtype, shape: r.shape.clone(), data: std.bytes.Bytes.into_vec(move data) }
+}
+
 // Stages a sibling file, flushes it, then renames it over `path`. Any failure
 // before the rename removes the staged file and leaves the old file as it was.
 fn save(path: str, f: Safetensors) needs { std.sys.Fs } fails { SafetensorsError, std.sys.IoError } {
@@ -439,7 +513,7 @@ fn save(path: str, f: Safetensors) needs { std.sys.Fs } fails { SafetensorsError
 fn Entry.tensor(e: Entry) -> bloodtorch.Tensor fails { SafetensorsError, bloodtorch.TensorError } {
     if e.dtype != .F32 { fail SafetensorsError.UnsupportedDType { name: e.dtype.name() } }
     let r = std.bytes.Reader.new(e.data.view_of())
-    let values = Vec.new<f32>()
+    let values = Vec.with_capacity<f32>(e.data.len()/4)
     for _ in 0..(e.data.len()/4) { values.push(std.f32.from_bits(r.u32_le() ?? 0)) }
     bloodtorch.Tensor.from_vec(move values,e.shape.view_of())?
 }

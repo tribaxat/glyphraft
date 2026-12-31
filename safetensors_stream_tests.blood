@@ -1,0 +1,127 @@
+namespace glyphraft
+
+// The streaming reader must agree with `decode`: the same tensors for the files it
+// accepts and the same error for the files it refuses. Builders come from safetensors_tests.blood.
+
+// Writes `bytes` to a new file in `dir` and reads it back one tensor at a time.
+priv fn stream_outcome(dir: str, bytes: [u8]) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = std.path.join(dir,"case.safetensors")
+    std.sys.Fs.write(path,bytes.to_vec())?
+    try {
+        let ix = open_index(path)?
+        for i in 0..ix.slots.len() { let _ = ix.entry(path,i)? }
+        "ok"
+    } catch { std.sys.IoError { .. } => "io", e => kind(e) }
+}
+
+priv fn agree(dir: str, label: str, bytes: [u8]) needs { std.sys.Fs, std.test.Asserts } fails { std.sys.IoError } {
+    let want = outcome(bytes)
+    let got = stream_outcome(dir,bytes)?
+    if got != want { std.test.fail_msg("$label: stream $got, whole file $want") }
+}
+
+test "the streaming reader agrees with decode on accepted and refused files" {
+    provide { std.sys.Host } {
+    let dir = std.r#test.TempDir.with_prefix("glyphraft")?.keep()
+    let ok = two(f32one("0","4"),f32one("4","8"))
+    let e = info("U8","[0]","0","0")
+    let a = f32one("0","4")
+    let long = std.text.repeat("a",1025)
+    let over = std.bytes.Bytes.new()
+    over.push_u64_le(16777217)
+    let max = std.bytes.Bytes.new()
+    max.push_u64_le(std.u64.MAX)
+    let cut = std.bytes.Bytes.new()
+    cut.push_u64_le(100)
+    cut.push_str("{}")
+    let bad8 = std.bytes.Bytes.new()
+    bad8.push_str("{\"a")
+    bad8.push_byte(0xff)
+    bad8.push_str("\":{}}")
+    let cases = Vec.new<Vec<u8>>()
+    let labels = Vec.new<str>()
+    cases.push(hex_bytes(REFERENCE)); labels.push("reference file")
+    cases.push(file(ok,8)); labels.push("two tensors")
+    cases.push(file("{}",0)); labels.push("empty object")
+    cases.push(file("{\"a\":$e,\"b\":$e}",0)); labels.push("empty tensors")
+    cases.push(file(two(f32one("0","4"),f32one("2","6")),8)); labels.push("overlap")
+    cases.push(file(two(f32one("0","4"),f32one("0","4")),4)); labels.push("same range")
+    cases.push(file(two(f32one("0","4"),f32one("8","12")),12)); labels.push("gap inside")
+    cases.push(file(one(f32one("4","8")),8)); labels.push("gap at start")
+    cases.push(file(one(f32one("4","0")),4)); labels.push("end before begin")
+    cases.push(file(ok,7)); labels.push("truncated by one byte")
+    cases.push(file(ok,9)); labels.push("one trailing byte")
+    cases.push(file(ok,0)); labels.push("no data")
+    cases.push(file("{\"a\":$a,\"a\":${f32one("4","8")}}",8)); labels.push("duplicate name")
+    cases.push(file(one(info("F8_E4M3","[1]","0","1")),1)); labels.push("unsupported dtype")
+    cases.push(file(one(info("F32","[2]","0","4")),4)); labels.push("shape and range disagree")
+    cases.push(file(one(info("U8","[1,1,1,1,1,1,1,1,1]","0","1")),1)); labels.push("rank 9")
+    cases.push(file(one(info("U8","[4294967297]","0","1")),1)); labels.push("dimension over limit")
+    cases.push(file(one(info("F32","[65536,65536]","0","4")),4)); labels.push("tensor over limit")
+    cases.push(file(one(info("U8","[4]","18446744073709551611","18446744073709551615")),4)); labels.push("end past every limit")
+    cases.push(file(one(info("U8","[1]","0","99999999999999999999")),1)); labels.push("offset over u64")
+    cases.push(file("{\"$long\":$a}",4)); labels.push("name over limit")
+    cases.push(file("{\"__metadata__\":{\"k\":1}}",0)); labels.push("metadata value is a number")
+    cases.push(file("{\"__metadata__\":{\"k\":\"v\"},\"__metadata__\":{}}",0)); labels.push("metadata twice")
+    cases.push(file("{\"a\":$a} x",4)); labels.push("trailing text")
+    cases.push(file("[]",0)); labels.push("not an object")
+    cases.push(raw(bad8.view_of(),pattern(0,0).view_of())); labels.push("invalid UTF-8")
+    cases.push(pattern(0,7)); labels.push("seven bytes")
+    cases.push(max.view_of().to_vec()); labels.push("length u64 max")
+    cases.push(over.view_of().to_vec()); labels.push("length over limit")
+    cases.push(cut.view_of().to_vec()); labels.push("length past end")
+    cases.push(Vec.new<u8>()); labels.push("empty file")
+    for i in 0..cases.len() { agree(dir,labels[i],cases[i].view_of())? }
+    std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+test "the streaming reader gives the tensors and metadata of the whole-file reader" {
+    provide { std.sys.Host } {
+    let dir = std.r#test.TempDir.with_prefix("glyphraft")?.keep()
+    let path = std.path.join(dir,"model.safetensors")
+    save(path,fixture())?
+    let ix = open_index(path)?
+    let got = Vec.new<Entry>()
+    for i in 0..ix.slots.len() { got.push(ix.entry(path,i)?) }
+    same(Safetensors { entries: got.clone(), metadata: ix.metadata.clone() },load(path)?)
+    same(Safetensors { entries: got, metadata: ix.metadata.clone() },fixture())
+    std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+test "a file past the old whole-file limit is indexed, a tensor past the per-tensor limit is not" {
+    provide { std.sys.Host } {
+    let dir = std.r#test.TempDir.with_prefix("glyphraft")?.keep()
+    // Two tensors of 3 GiB claim 6 GiB and the file holds none of it.
+    let big = "{\"a\":${info("U8","[3221225472]","0","3221225472")},\"b\":${info("U8","[3221225472]","3221225472","6442450944")}}"
+    assert outcome(file(big,4).view_of()) == "Limit Bound.Data"
+    assert stream_outcome(dir,file(big,4).view_of())? == "Truncated"
+    // One tensor of 4 GiB + 4 bytes is refused from the header although the file stops there.
+    let one_big = one(info("F32","[1073741825]","0","4294967300"))
+    assert stream_outcome(dir,file(one_big,0).view_of())? == "Limit Bound.Data"
+    // The total is still bounded, at 16 GiB.
+    let past = one(info("U8","[1]","17179869184","17179869185"))
+    assert stream_outcome(dir,file(past,0).view_of())? == "Limit Bound.Data"
+    std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+test "a file that changed size after indexing is refused" {
+    provide { std.sys.Host } {
+    let dir = std.r#test.TempDir.with_prefix("glyphraft")?.keep()
+    let path = std.path.join(dir,"model.safetensors")
+    let whole = hex_bytes(REFERENCE)
+    std.sys.Fs.write(path,whole.clone())?
+    let ix = open_index(path)?
+    let _ = ix.entry(path,0)?
+    std.sys.Fs.write(path,whole.slice(0,whole.len()-1))?
+    let r = try { let _ = ix.entry(path,0)?; "read" } catch { SafetensorsError.Truncated { .. } => "truncated", _ => "other" }
+    assert r == "truncated"
+    std.sys.Fs.write(path,whole.clone())?
+    assert ix.entry(path,0)?.data == fixture().entries[0].data
+    let gone = try { let _ = open_index(std.path.join(dir,"missing"))?; "opened" } catch { std.sys.IoError { .. } => "io", _ => "other" }
+    assert gone == "io"
+    std.sys.Fs.remove_tree(dir)?
+    }
+}
