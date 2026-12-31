@@ -1,0 +1,254 @@
+namespace glyphraft
+
+// GGUF export of byte-level BloodTorch models for llama.cpp's GPT-NeoX graph.
+// Rules, limits and layout: docs/gguf.md.
+priv const GGUF_ALIGNMENT: u64 = 32
+priv const GGUF_STRING: u32 = 8
+priv const GGUF_ARRAY: u32 = 9
+priv const HEAD: u64 = 32
+
+// The largest checkpoint BloodTorch writes: a BTR3 header with batch rows, every
+// merge, the step counters and four vectors of the largest model.
+priv const MAX_CHECKPOINT: u64 = 52+8*32511+16+16*150000000
+
+@derive(Eq, Show)
+enum GgufError {
+    Checkpoint { at: u64 },
+    Memory,
+    AbsolutePositions,
+    Merges { count: u64 },
+    Context { context: u64 },
+    Unmapped { index: u64 }
+}
+
+// One tensor of the file: `n` values of `p` from `at`. When `reorder` is the model
+// width, the first 2*reorder rows of `row` values are query and key rows, and each
+// 32-channel head gets llama.cpp's rotary pairs (j, j+16) instead of (2j, 2j+1).
+priv struct Piece { name: str, ne: Vec<u64>, at: u64, n: u64, row: u64 = 1, reorder: u64 = 0 }
+
+priv fn gguf_piece(move name: str, at: u64, rows: u64, cols: u64) -> Piece {
+    let ne = Vec.new<u64>()
+    ne.push(cols)
+    if rows > 1 { ne.push(rows) }
+    Piece { name, ne, at, n: rows*cols, row: cols }
+}
+
+// Weight [outputs][inputs] and the bias after it, as BloodTorch stores a Dense.
+priv fn gguf_dense(name: str, d: bloodtorch.Dense, reorder: u64, mut out: Vec<Piece>) {
+    out.push(Piece { reorder, ..gguf_piece("$name.weight",d.offset,d.outputs,d.inputs) })
+    // A bias is one row in the file, but each of its values follows its weight row.
+    out.push(Piece { reorder, row: 1, ..gguf_piece("$name.bias",d.offset+d.outputs*d.inputs,1,d.outputs) })
+}
+
+priv fn gguf_norm(name: str, at: u64, w: u64, mut out: Vec<Piece>) {
+    out.push(gguf_piece("$name.weight",at,1,w))
+    out.push(gguf_piece("$name.bias",at+w,1,w))
+}
+
+priv fn gguf_pieces(g: bloodtorch.GPT) -> Vec<Piece> {
+    let w = g.width
+    let out = Vec.new<Piece>()
+    out.push(gguf_piece("token_embd.weight",0,g.vocab,w))
+    for i in 0..g.layers {
+        let b = g.block(i)
+        gguf_norm("blk.$i.attn_norm",b.n1,w,mut out)
+        gguf_dense("blk.$i.attn_qkv",b.qkv,w,mut out)
+        gguf_dense("blk.$i.attn_output",b.out,0,mut out)
+        gguf_norm("blk.$i.ffn_norm",b.n2,w,mut out)
+        gguf_dense("blk.$i.ffn_up",b.up,0,mut out)
+        gguf_dense("blk.$i.ffn_down",b.down,0,mut out)
+    }
+    gguf_norm("output_norm",g.start(g.layers),w,mut out)
+    out.push(gguf_piece("output.weight",0,g.vocab,w))
+    out
+}
+
+// The BloodTorch row that llama.cpp's row `r` of a query and key projection reads.
+priv fn rotary_row(r: u64, w: u64) -> u64 {
+    if r >= 2*w { return r }
+    let c = r%HEAD
+    r-c+(if c < HEAD/2 { 2*c } else { 2*(c-HEAD/2)+1 })
+}
+
+priv fn Piece.source(x: Piece, k: u64) -> u64 {
+    if x.reorder == 0 { return x.at+k }
+    x.at+rotary_row(k/x.row,x.reorder)*x.row+k%x.row
+}
+
+// Every parameter is read once, and the tied token table twice.
+priv fn check_mapping(g: bloodtorch.GPT, all: [Piece]) fails { GgufError } {
+    let reads = Vec.filled<u8>(g.count(),0)
+    for x in all {
+        for k in 0..x.n {
+            let i = x.source(k)
+            if i >= reads.len() || reads[i] == 2 { fail GgufError.Unmapped { index: i } }
+            reads[i] = reads[i]+1
+        }
+    }
+    let table = g.vocab*g.width
+    for i in 0..reads.len() {
+        if reads[i] != (if i < table { 2u8 } else { 1u8 }) { fail GgufError.Unmapped { index: i } }
+    }
+}
+
+// GPT-2's printable form of a byte, which llama.cpp's "gpt2" tokenizer expects.
+priv fn byte_text(b: u64) -> Vec<u8> {
+    let code = b
+    if !((b >= 0x21 && b <= 0x7e) || (b >= 0xa1 && b <= 0xac) || (b >= 0xae && b <= 0xff)) {
+        let n: u64 = 0
+        for c in 0..b {
+            if !((c >= 0x21 && c <= 0x7e) || (c >= 0xa1 && c <= 0xac) || (c >= 0xae && c <= 0xff)) { n = n+1 }
+        }
+        code = 256+n
+    }
+    let out = Vec.new<u8>()
+    if code < 0x80 { out.push(code.to_u8()) } else {
+        out.push((0xc0+code/64).to_u8())
+        out.push((0x80+code%64).to_u8())
+    }
+    out
+}
+
+priv fn put_text(mut b: std.bytes.Bytes, s: [u8]) {
+    b.push_u64_le(s.len())
+    b.push_bytes(s)
+}
+
+priv fn put_key(mut b: std.bytes.Bytes, key: str, kind: u32) {
+    put_text(mut b,std.bytes.of_str(key).view_of())
+    b.push_u32_le(kind)
+}
+
+priv fn put_u32(mut b: std.bytes.Bytes, key: str, v: u64) {
+    put_key(mut b,key,4)
+    b.push_u32_le(v.to_u32())
+}
+
+priv fn put_f32(mut b: std.bytes.Bytes, key: str, v: f32) {
+    put_key(mut b,key,6)
+    b.push_u32_le(v.to_bits())
+}
+
+priv fn put_bool(mut b: std.bytes.Bytes, key: str, v: bool) {
+    put_key(mut b,key,7)
+    b.push_byte(if v { 1 } else { 0 })
+}
+
+priv fn put_str(mut b: std.bytes.Bytes, key: str, v: str) {
+    put_key(mut b,key,GGUF_STRING)
+    put_text(mut b,std.bytes.of_str(v).view_of())
+}
+
+priv fn gguf_padding(n: u64) -> u64 { (GGUF_ALIGNMENT-n%GGUF_ALIGNMENT)%GGUF_ALIGNMENT }
+
+// Metadata for llama.cpp's "gptneox" graph and a byte tokenizer without merges.
+priv fn gguf_metadata(g: bloodtorch.GPT, context: u64, mut b: std.bytes.Bytes) -> u64 {
+    let w = g.width
+    put_str(mut b,"general.architecture","gptneox")
+    put_str(mut b,"general.name","BloodTorch ${g.layers}x$w")
+    put_u32(mut b,"general.file_type",0)
+    put_u32(mut b,"gptneox.context_length",context)
+    put_u32(mut b,"gptneox.embedding_length",w)
+    put_u32(mut b,"gptneox.block_count",g.layers)
+    put_u32(mut b,"gptneox.feed_forward_length",4*w)
+    put_u32(mut b,"gptneox.attention.head_count",w/HEAD)
+    put_u32(mut b,"gptneox.attention.head_count_kv",w/HEAD)
+    put_u32(mut b,"gptneox.rope.dimension_count",HEAD)
+    put_f32(mut b,"gptneox.rope.freq_base",10000.0)
+    put_f32(mut b,"gptneox.attention.layer_norm_epsilon",g.epsilon)
+    put_bool(mut b,"gptneox.use_parallel_residual",false)
+    put_str(mut b,"gptneox.hidden_activation","gelu")
+    put_str(mut b,"tokenizer.ggml.model","gpt2")
+    put_str(mut b,"tokenizer.ggml.pre","gpt-2")
+    put_key(mut b,"tokenizer.ggml.tokens",GGUF_ARRAY)
+    b.push_u32_le(GGUF_STRING)
+    b.push_u64_le(257)
+    for i in 0..256u64 { put_text(mut b,byte_text(i).view_of()) }
+    put_text(mut b,std.bytes.of_str(END_TEXT).view_of())
+    put_key(mut b,"tokenizer.ggml.token_type",GGUF_ARRAY)
+    b.push_u32_le(5)
+    b.push_u64_le(257)
+    for i in 0..257u64 { b.push_u32_le(if i < 256 { 1 } else { 3 }) }
+    put_key(mut b,"tokenizer.ggml.merges",GGUF_ARRAY)
+    b.push_u32_le(GGUF_STRING)
+    b.push_u64_le(0)
+    put_u32(mut b,"tokenizer.ggml.bos_token_id",256)
+    put_u32(mut b,"tokenizer.ggml.eos_token_id",256)
+    put_bool(mut b,"tokenizer.ggml.add_bos_token",true)
+    put_bool(mut b,"tokenizer.ggml.add_eos_token",false)
+    23
+}
+
+// Text of token 256, which starts every document and ends generation.
+priv const END_TEXT: str = "<|endoftext|>"
+
+// GGUF version 3 bytes of a byte-level BloodTorch model with rotary positions,
+// FP32 throughout. `context` is the length it was trained for.
+fn gguf(s: bloodtorch.TrainingState, context: u64) -> Vec<u8> fails { GgufError } {
+    let g = s.g
+    if g.memory { fail GgufError.Memory }
+    if g.absolute_head != 0 { fail GgufError.AbsolutePositions }
+    if g.vocab != 257 || s.tok.merges.len() != 0 { fail GgufError.Merges { count: g.vocab-std.num.min(g.vocab,257) } }
+    if context == 0 || context > 4096 { fail GgufError.Context { context } }
+    // A state built in Blood may not match its shape.
+    if s.p.len() != g.count() || !g.shape_error().is_empty() { fail GgufError.Unmapped { index: s.p.len() } }
+    let all = gguf_pieces(g)
+    check_mapping(g,all)?
+    let head = std.bytes.Bytes.new()
+    head.push_str("GGUF")
+    head.push_u32_le(3)
+    head.push_u64_le(all.len())
+    let kv_count_at = head.len()
+    head.push_u64_le(0)
+    let kv = gguf_metadata(g,context,mut head)
+    let data: u64 = 0
+    for x in all {
+        put_text(mut head,std.bytes.of_str(x.name).view_of())
+        head.push_u32_le(x.ne.len().to_u32())
+        for d in x.ne { head.push_u64_le(d) }
+        head.push_u32_le(0)
+        head.push_u64_le(data)
+        data = data+4*x.n+gguf_padding(4*x.n)
+    }
+    let start = head.len()+gguf_padding(head.len())
+    let out = std.bytes.Bytes.with_capacity(start+data)
+    out.push_bytes(head.view_of()[0..kv_count_at])
+    out.push_u64_le(kv)
+    out.push_bytes(head.view_of()[(kv_count_at+8)..head.len()])
+    for _ in 0..gguf_padding(head.len()) { out.push_byte(0) }
+    for x in all {
+        for k in 0..x.n { out.push_u32_le(s.p[x.source(k)].to_bits()) }
+        for _ in 0..gguf_padding(4*x.n) { out.push_byte(0) }
+    }
+    assert out.len() == start+data
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// GGUF bytes of a BloodTorch inference file (BT01, BT02, BT03) or training file
+// (BTR1, BTR2, BTR3). A training file with a moving average exports the average.
+fn gguf_checkpoint(bytes: [u8]) -> Vec<u8> fails { GgufError } {
+    let info = try { bloodtorch.snapshot_header(mut std.bytes.Reader.new(bytes))? } catch { std.Malformed { at } => fail GgufError.Checkpoint { at } }
+    if info.g.memory { fail GgufError.Memory }
+    if info.g.vocab != 257 { fail GgufError.Merges { count: info.g.vocab-std.num.min(info.g.vocab,257) } }
+    let s = try { bloodtorch.restore_training(bytes,1,false)? } catch { std.Malformed { at } => fail GgufError.Checkpoint { at } }
+    gguf(s,info.context)?
+}
+
+// Reads one checkpoint and writes one GGUF file. `out` appears only complete: the
+// bytes go to a new temporary file beside it, which is synced and then linked as
+// `out`. The link fails if `out` exists, even one another process created meanwhile.
+fn save_gguf(checkpoint: str, out: str) needs { std.sys.Fs } fails { GgufError, std.sys.IoError } {
+    if std.sys.Fs.exists(out)? { fail std.sys.io(std.sys.IoKind.Exists,out) }
+    let bytes = std.sys.Fs.read_regular_bounded(checkpoint,MAX_CHECKPOINT)?
+    let file = gguf_checkpoint(bytes.view_of())?
+    let seed = std.sys.Fs.temp_seed(out)
+    let temp = "$out.${seed.0}.${seed.1}.tmp"
+    let fd = std.sys.Fs.open(temp,.CreateNew)?
+    defer std.sys.Fs.remove(temp)?
+    {
+        defer std.sys.Fs.close(move fd)?
+        std.sys.Fs.write_all(fd,file.view_of())?
+        std.sys.Fs.sync(fd,.Stable)?
+    }
+    std.sys.Fs.link_os(std.path.OsPath.from_str(temp),std.path.OsPath.from_str(out))?
+}

@@ -1,0 +1,255 @@
+namespace ggufcheck
+
+// Steps of verify/gguf.ps1, each its own process. Shares no code with the GGUF writer.
+//   ggufcheck make DIR                       generated checkpoints, token IDs and text
+//   ggufcheck variant unordered|parallel IN OUT   a wrong copy of a GGUF file
+//   ggufcheck compare CHECKPOINT IDS LOGITS LAST PROMPT STEPS GREEDY
+//                                            BloodTorch against llama.cpp's output
+@derive(Show)
+enum Problem { Usage, Layout }
+
+// Declared before the first comparison: both sides compute in FP32 with different
+// summation orders, and llama.cpp's GELU and softmax use their own functions.
+const TOLERANCE: f32 = 0.001
+const CONTEXT: u64 = 256
+const STEPS: u64 = 300
+const RATE: f32 = 0.003
+// Fewer distinct tokens than this in the continuation would make greedy agreement trivial.
+const VARIED: u64 = 8
+const TEXT: str = "The quick brown fox jumps over the lazy dog. Caf\u{e9} na\u{ef}ve \u{3c0} \u{2014} 2026!\n"
+
+// A byte-level model trained briefly on TEXT, so that its greedy continuation follows
+// the text instead of repeating one token, and every bias and norm has left its
+// starting value. Training and comparison use the same tokens.
+fn model() -> (bloodtorch.GPT, Vec<f32>, f32, f32) {
+    let g = bloodtorch.GPT { layers: 2, width: 64 }
+    let p = g.init(42)
+    let all = stream(CONTEXT+1)
+    let x = all[0..CONTEXT]
+    let y = all[1..(CONTEXT+1)]
+    let opt = bloodtorch.AdamW.new(g.count())
+    let first: f32 = 0.0
+    let loss: f32 = 0.0
+    for step in 0..STEPS {
+        let grad = bloodtorch.gradient(g,p,x,y,CONTEXT)
+        if step == 0 { first = grad.loss }
+        loss = grad.loss
+        let _ = opt.update(mut p,grad.values,RATE)
+    }
+    (g,p,first,loss)
+}
+fn checkpoint(g: bloodtorch.GPT, p: [f32]) -> Vec<u8> {
+    let s = bloodtorch.Snapshot { g, resume: false, averaged: false, versioned: true, context: CONTEXT }
+    let b = std.bytes.Bytes.new()
+    s.header(mut b)
+    for x in p { b.push_u32_le(x.to_bits()) }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+fn ids() -> Vec<u64> { stream(CONTEXT) }
+
+// Token 256 and the first n-1 bytes of repeated TEXT.
+fn stream(n: u64) -> Vec<u64> {
+    let text = std.bytes.of_str(TEXT)
+    let out = Vec.new<u64>()
+    out.push(256)
+    while out.len() < n { out.push(text[(out.len()-1)%text.len()].to_u64()) }
+    out
+}
+
+fn lines(xs: [u64]) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    for x in xs { b.push_str("$x\n") }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+fn read_ids(text: str) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    for line in text.split("\n") {
+        let t = line.trim()
+        if !t.is_empty() { out.push(std.num.parse_u64(t) ?? 999999) }
+    }
+    out
+}
+
+fn text_of(mut r: std.bytes.Reader) -> Vec<u8> {
+    let n = r.u64_le() ?? 0
+    match r.take(n) { .Some(v) => v.to_vec(), .None => Vec.new<u8>() }
+}
+
+fn skip(mut r: std.bytes.Reader, kind: u32) {
+    if kind == 8 { let _ = text_of(mut r) } else if kind == 9 {
+        let element = r.u32_le() ?? 0
+        let n = r.u64_le() ?? 0
+        for _ in 0..n { skip(mut r,element) }
+    } else if kind == 0 || kind == 1 || kind == 7 { let _ = r.u8() }
+    else if kind == 2 || kind == 3 { let _ = r.u16_le() }
+    else if kind == 4 || kind == 5 || kind == 6 { let _ = r.u32_le() }
+    else { let _ = r.u64_le() }
+}
+
+// The BloodTorch row behind row r of a query and key part, as docs/gguf.md defines it.
+fn source_row(r: u64, w: u64) -> u64 {
+    if r >= 2*w { return r }
+    let c = r%32
+    r-c+(if c < 16 { 2*c } else { 2*(c-16)+1 })
+}
+
+// `unordered` puts the query and key rows back in BloodTorch's order, so llama.cpp
+// rotates the wrong pairs. `parallel` sets use_parallel_residual.
+fn variant(mode: str, bytes: [u8]) -> Vec<u8> fails { Problem } {
+    let out = bytes.to_vec()
+    let r = std.bytes.Reader.new(bytes)
+    let _ = r.skip(8)
+    let tensors = r.u64_le() ?? 0
+    let count = r.u64_le() ?? 0
+    let flag: u64 = 0
+    for _ in 0..count {
+        let key = text_of(mut r)
+        let kind = r.u32_le() ?? 0
+        if key == std.bytes.of_str("gptneox.use_parallel_residual") && kind == 7 { flag = r.pos() }
+        skip(mut r,kind)
+    }
+    let qkv = Vec.new<Qkv>()
+    for _ in 0..tensors {
+        let name = std.text.from_utf8_slice(text_of(mut r).view_of()) ?? ""
+        let ne = Vec.new<u64>()
+        for _ in 0..(r.u32_le() ?? 0) { ne.push(r.u64_le() ?? 0) }
+        let _ = r.u32_le()
+        let offset = r.u64_le() ?? 0
+        if name.ends_with(".attn_qkv.weight") || name.ends_with(".attn_qkv.bias") { qkv.push(Qkv { offset, ne }) }
+    }
+    let data = (r.pos()+31)/32*32
+    if mode == "parallel" {
+        if flag == 0 { fail Problem.Layout }
+        out[flag] = 1
+        return out
+    }
+    if mode != "unordered" || qkv.len() == 0 { fail Problem.Usage }
+    for t in qkv {
+        let row = if t.ne.len() == 2 { t.ne[0] } else { 1u64 }
+        let rows = if t.ne.len() == 2 { t.ne[1] } else { t.ne[0] }
+        let w = rows/3
+        for g in 0..rows {
+            let b = source_row(g,w)
+            for k in 0..(4*row) { out[data+t.offset+4*b*row+k] = bytes[data+t.offset+4*g*row+k] }
+        }
+    }
+    out
+}
+
+struct Qkv { offset: u64, ne: Vec<u64> }
+
+fn floats(bytes: [u8]) -> Vec<f32> {
+    let r = std.bytes.Reader.new(bytes)
+    let out = Vec.new<f32>()
+    for _ in 0..(bytes.len()/4) { out.push(std.f32.from_bits(r.u32_le() ?? 0)) }
+    out
+}
+
+// The largest distance between two rows, where a NaN or an infinity is infinitely far.
+fn distance(a: [f32], b: [f32]) -> f32 {
+    let d: f32 = 0.0
+    for i in 0..a.len() {
+        let e = std.f32.abs(a[i]-b[i])
+        if !std.f32.is_finite(e) { return 1.0f32/0.0 }
+        d = std.f32.max(d,e)
+    }
+    d
+}
+
+// Lengths 1, 2, 127, 128 and n, each kept when it fits and is longer than the last.
+fn lengths(n: u64) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    for l in [1u64,2,127,128,n] {
+        if l <= n && (out.len() == 0 || l > out[out.len()-1]) { out.push(l) }
+    }
+    out
+}
+
+fn best(row: [f32]) -> u64 {
+    let b: u64 = 0
+    for i in 1..row.len() { if row[i] > row[b] { b = i } }
+    b
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let ok = try {
+            if args.len() == 2 && args[0] == "make" {
+                let dir = args[1]
+                let m = model()
+                std.sys.Stdio.write_out("trained $STEPS steps, loss ${m.2} to ${m.3}\n")?
+                std.sys.Fs.write(std.path.join(dir,"model.bt03"),checkpoint(m.0,m.1))?
+                let full = checkpoint(m.0,m.1)
+                std.sys.Fs.write(std.path.join(dir,"damaged.bt03"),full[0..(full.len()-1)].to_vec())?
+                let memory = bloodtorch.GPT { layers: 2, width: 64, memory: true }
+                std.sys.Fs.write(std.path.join(dir,"memory.bt03"),checkpoint(memory,memory.init(1)))?
+                std.sys.Fs.write(std.path.join(dir,"ids.txt"),lines(ids()))?
+                std.sys.Fs.write(std.path.join(dir,"text.txt"),std.bytes.of_str(TEXT))?
+                let expected = Vec.new<u64>()
+                expected.push(256)
+                for b in std.bytes.of_str(TEXT) { expected.push(b.to_u64()) }
+                std.sys.Fs.write(std.path.join(dir,"text-ids.txt"),lines(expected))?
+                true
+            } else if args.len() == 4 && args[0] == "variant" {
+                std.sys.Fs.write(args[3],variant(args[1],std.sys.Fs.read(args[2])?.view_of())?)?
+                true
+            } else if args.len() == 8 && args[0] == "compare" {
+                let s = bloodtorch.restore_training(std.sys.Fs.read(args[1])?.view_of(),1,false)?
+                let input = read_ids(std.sys.Fs.read_text(args[2])?)
+                let got = floats(std.sys.Fs.read(args[3])?.view_of())
+                let last = floats(std.sys.Fs.read(args[4])?.view_of())
+                let prompt = std.num.parse_u64(args[5]) ?? 0
+                let steps = std.num.parse_u64(args[6]) ?? 0
+                let theirs = read_ids(std.sys.Fs.read_text(args[7])?)
+                let v = s.g.vocab
+                let n = input.len()
+                let runs = lengths(n)
+                if n == 0 || got.len() != n*v || last.len() != runs.len()*v || prompt == 0 || prompt > n || theirs.len() != steps { fail Problem.Usage }
+                // Each length on its own in llama.cpp, against BloodTorch on the same prefix.
+                let close = true
+                for k in 0..runs.len() {
+                    let l = runs[k]
+                    let row = s.g.forward(s.p,input[0..l],l).logits
+                    let d = distance(last[(k*v)..((k+1)*v)],row[((l-1)*v)..(l*v)])
+                    close = close && d <= TOLERANCE
+                    std.sys.Stdio.write_out("length $l max_logit_diff $d\n")?
+                }
+                // Every position of one batch of all IDs.
+                let want = s.g.forward(s.p,input,n).logits
+                let worst: f32 = 0.0
+                let top: f32 = 0.0
+                for x in want { top = std.f32.max(top,std.f32.abs(x)) }
+                for t in 0..n {
+                    let d = distance(got[(t*v)..((t+1)*v)],want[(t*v)..((t+1)*v)])
+                    if !(d <= worst) { worst = d }
+                }
+                std.sys.Stdio.write_out("all $n positions max_logit_diff $worst largest_logit $top tolerance $TOLERANCE\n")?
+                let text = input[0..prompt].to_vec()
+                let ours = Vec.new<u64>()
+                for _ in 0..steps {
+                    let k = text.len()
+                    let row = s.g.forward(s.p,text,k).logits
+                    let b = best(row[((k-1)*v)..(k*v)])
+                    ours.push(b)
+                    text.push(b)
+                }
+                let kinds = Vec.new<u64>()
+                for b in ours {
+                    let seen = false
+                    for k in kinds { if k == b { seen = true } }
+                    if !seen { kinds.push(b) }
+                }
+                if kinds.len() < VARIED {
+                    std.sys.Stdio.eprintln("ggufcheck: BloodTorch's continuation has only ${kinds.len()} distinct tokens")
+                    fail Problem.Usage
+                }
+                std.sys.Stdio.write_out("greedy bloodtorch ${std.json.encode(ours)}\ngreedy llama.cpp ${std.json.encode(theirs)}\n")?
+                close && worst <= TOLERANCE && ours == theirs
+            } else { fail Problem.Usage }
+        } catch { _ => { std.sys.Stdio.eprintln("ggufcheck: failed"); return 2 } }
+        if ok { 0 } else { 1 }
+    }
+}

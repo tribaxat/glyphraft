@@ -1,0 +1,8 @@
+Package {
+    name: "glyphraft_gguf"
+    entry: "glyphraft_gguf.main"
+    caps: [.Env, .Fs, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "glyphraft", source: .Path { path: ".." }, caps: [.Fs, .Scheduler] }
+    ]
+}

@@ -16,6 +16,12 @@ This is the [v0.6.0 planning milestone](https://github.com/tribaxat/glyphraft/mi
 | [GlyphRaft #2](https://github.com/tribaxat/glyphraft/issues/2) | Map external model configurations and tokenizer identities | [BloodTorch #25](https://github.com/tribaxat/blood-torch/issues/25), [GlyphRaft #1](https://github.com/tribaxat/glyphraft/issues/1) |
 | [GlyphRaft #3](https://github.com/tribaxat/glyphraft/issues/3) | Import a tiny GPT-2 fixture and prove prediction parity | [BloodTorch #32](https://github.com/tribaxat/blood-torch/issues/32), [GlyphRaft #2](https://github.com/tribaxat/glyphraft/issues/2) |
 | [GlyphRaft #6](https://github.com/tribaxat/glyphraft/issues/6) | Export BloodTorch models to Hugging Face and GGUF files | [GlyphRaft #1](https://github.com/tribaxat/glyphraft/issues/1), [GlyphRaft #3](https://github.com/tribaxat/glyphraft/issues/3) |
+| [GlyphRaft #7](https://github.com/tribaxat/glyphraft/issues/7) | Write a byte-level BloodTorch model as GGUF and match llama.cpp | [GlyphRaft #3](https://github.com/tribaxat/glyphraft/issues/3) |
+| [GlyphRaft #8](https://github.com/tribaxat/glyphraft/issues/8) | Keep token IDs identical in llama.cpp for models with BPE merges | [GlyphRaft #7](https://github.com/tribaxat/glyphraft/issues/7) |
+| [GlyphRaft #9](https://github.com/tribaxat/glyphraft/issues/9) | Check GGUF exports with llama.cpp's default settings and on GPUs | [GlyphRaft #7](https://github.com/tribaxat/glyphraft/issues/7) |
+| [GlyphRaft #10](https://github.com/tribaxat/glyphraft/issues/10) | Compare larger and longer GGUF exports with llama.cpp | [GlyphRaft #7](https://github.com/tribaxat/glyphraft/issues/7) |
+| [GlyphRaft #11](https://github.com/tribaxat/glyphraft/issues/11) | Run the GGUF check on Linux and macOS and decide about CI | [GlyphRaft #7](https://github.com/tribaxat/glyphraft/issues/7) |
+| [GlyphRaft #12](https://github.com/tribaxat/glyphraft/issues/12) | Compare quantized copies of GGUF exports with BloodTorch | [GlyphRaft #7](https://github.com/tribaxat/glyphraft/issues/7) |
 
 [GlyphRaft #4](https://github.com/tribaxat/glyphraft/issues/4) (Llama) and [#5](https://github.com/tribaxat/glyphraft/issues/5) (Qwen) were closed as not planned on 31 December 2026. Other Blood projects already run those models, and BloodTorch has no runtime for them.
 
