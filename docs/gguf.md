@@ -68,7 +68,9 @@ The metadata selects 32-channel heads, rotary positions over the whole head with
 ## Limits
 
 - The checkpoint, the model and the GGUF bytes are all in memory at once. The file is 4 bytes per parameter plus the token table again and the metadata, which is 6 KB for 2 layers. The generated model below gives 0.5 MB.
-- llama.cpp can run more positions than the stored context. Predictions beyond it were not compared. [GlyphRaft #10](https://github.com/tribaxat/glyphraft/issues/10) covers longer contexts and larger models.
+- **Memory.** The export peaked at 2,063 MiB for a checkpoint of 404,987,952 bytes (101,246,976 parameters), 5.3 times its size, about 20 bytes per parameter. This is the working set of one run on 31 December 2026 and 1 January 2027, sampled every 20 ms. A checkpoint at the 2.4 GB limit below would need about 13 GB if the ratio holds. It was measured at one size only.
+- **Size.** BloodTorch v0.6.2 builds no model above 150,000,000 parameters (`GPT.planning_error`), and the export reads no checkpoint above 2.4 GB (`MAX_CHECKPOINT` in `gguf.blood`). The widest model it builds with 257 tokens has 2 layers of width 2,048 and 64 heads, and 3 layers are refused. The model of the 1.28-billion row of [GlyphRaft #10](https://github.com/tribaxat/glyphraft/issues/10), 24 layers of width 2,048, cannot be built, trained or written as a checkpoint with this BloodTorch (`ggufcheck shape` refuses it). Its vocabulary of 32,768 also needs the BPE merges that the export refuses. [GlyphRaft #19](https://github.com/tribaxat/glyphraft/issues/19) covers the export's memory for such a model, once BloodTorch can build one.
+- llama.cpp can run more positions than the stored context, and a file never stores more than 4,096. [Larger and longer models](#larger-and-longer-models) has a row that compares positions past the stored context.
 - BPE merges, quantized types, Hugging Face files, adapters and reading GGUF are not supported. [GlyphRaft #6](https://github.com/tribaxat/glyphraft/issues/6) tracks the rest of the export.
 
 ## Verification
@@ -105,4 +107,39 @@ On 31 December 2026 the check passed on one Windows 11 laptop with GlyphRaft at 
 - **Greedy output.** Both continued the sentence with the same 64 tokens.
 - **Sensitivity.** Without the reordering the logits moved by up to 18.8, and with parallel residuals by up to 13.8. Both continuations differed from the first token.
 
-Not checked, each with its own issue: llama.cpp's default F16 caches, flash attention and GPU backends ([#9](https://github.com/tribaxat/glyphraft/issues/9)), larger models, longer contexts and training files in llama.cpp ([#10](https://github.com/tribaxat/glyphraft/issues/10)), Linux, macOS and CI ([#11](https://github.com/tribaxat/glyphraft/issues/11)), and quantized copies ([#12](https://github.com/tribaxat/glyphraft/issues/12)).
+Not checked, each with its own issue: llama.cpp's default F16 caches, flash attention and GPU backends ([#9](https://github.com/tribaxat/glyphraft/issues/9)), larger models, longer contexts and training files in llama.cpp ([#10](https://github.com/tribaxat/glyphraft/issues/10), see below), Linux, macOS and CI ([#11](https://github.com/tribaxat/glyphraft/issues/11)), and quantized copies ([#12](https://github.com/tribaxat/glyphraft/issues/12)).
+
+### Larger and longer models
+
+```powershell
+pwsh -NoProfile -File verify/gguf_large.ps1 -LlamaBuild runs\gguf-check   # needs the llama.cpp build above
+pwsh -NoProfile -File verify/gguf_large.ps1 -ExportOnly                   # no llama.cpp: generates, exports and measures
+pwsh -NoProfile -File verify/gguf_large.ps1 -ExportOnly -Rows 4x128,average
+```
+
+`verify/gguf_large.ps1` uses the same `llama_logits` and `ggufcheck` programs, the same lengths (1, 2, 127, 128 and the full length of separate runs, every position of one batch, and 64 tokens of greedy continuation after 64 of prompt) and the same FP32, flash-attention-off settings as `gguf.ps1`. Each model is trained on the sentence of the first check, repeated, and its continuation must hold at least 8 different tokens. `gguf.ps1` is unchanged.
+
+| Row | Shape | Heads | Stored context | IDs compared | Steps | Tolerance | Wrong copies |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `4x128` | 4 layers, width 128 | 4 | 256 | 256 | 300 | 1e-3 | both |
+| `6x192` | 6 layers, width 192 | 6 | 256 | 256 | 300 | 1e-3 | both |
+| `2x512-16-heads` | 2 layers, width 512 | 16 | 256 | 256 | 100 | 1e-3 | both |
+| `4x128-context-1024` | 4 layers, width 128 | 4 | 1,024 | 1,024 | 300 | 1e-3 | none |
+| `4x128-context-4096` | 4 layers, width 128 | 4 | 4,096 | 4,096 | 300 | 1e-3 | none |
+| `4x128-past-stored-1024` | 4 layers, width 128 | 4 | 1,024 | 2,048 | 300 | 1e-3 | none |
+| `2x2048-64-heads` | 2 layers, width 2,048 | 64 | 1,024 | 1,024 | 80 | 6e-3 | both |
+| `average` | 2 layers, width 64, the file BTR2 | 2 | 128 | 128 | 300 | 1e-3 | the final weights |
+
+- **Tolerances.** They were declared in the script before any comparison with llama.cpp. 1e-3 is the tolerance of `gguf.ps1`. A distance between two FP32 programs that sum in different orders grows with the square root of the length of a sum. Width 64 has sums of up to 256 terms (the MLP) and width 2,048 has 2,048 and 8,192, 32 times as many, so the tolerance for width 2,048 is 1e-3 times the square root of 32, 5.7e-3, rounded up to 6e-3. A NaN or an infinity counts as infinitely far, and the greedy continuations must be identical. Never loosen them. A row that fails stays a failure of the export or of the reasoning, and is recorded as it is.
+- **Past the stored context.** The row with 2,048 IDs and a stored context of 1,024 runs llama.cpp with 2,048 positions. The file has no rope scaling key, so llama.cpp rotates every position the way BloodTorch does, and the row expects the same tolerance. If llama.cpp refuses or differs there, that is the finding to record.
+- **Wrong copies.** Rows of up to 256 IDs also run the copy with the query and key rows in BloodTorch's order and the copy with `use_parallel_residual`. Both must fail, as in `gguf.ps1`. Rows of 1,024 IDs and more skip them, because what they show does not depend on the length. The `2x2048-64-heads` row runs them, so that 64 heads are checked for the same sensitivity.
+- **Training file.** `ggufcheck average` trains the 2x64 model for 300 steps while keeping a moving average (2% of the weights per step) and writes the BTR2 file `average.btr2` with the final weights and the average, which differ by up to 0.054 per weight and 1.39 per logit. The export must give llama.cpp the average's predictions. `ggufcheck compare` reads the file as BloodTorch's own inference does, with the average. The same GGUF compared against the final weights `final.bt03` must fail.
+- **Export.** For every row the script prints the sizes, the peak working set and peak commit of `glyphraft-gguf`, sampled every 20 ms, and the seconds. A run of a few milliseconds is not sampled well. The seconds are not a result: record a time only from a quiet machine.
+- **1.28 billion parameters.** Not checked, see [Limits](#limits).
+
+Status on 1 January 2027, with GlyphRaft at `dbde0b5` plus this change, BloodTorch v0.6.2 (`694d7033`), Windows 11:
+
+- **Not compared with llama.cpp.** The machine that wrote the script had no llama.cpp build, and downloading and building one needs the owner's approval. No row has been compared, and no distance, continuation or wrong-copy result exists yet. The script, its tolerances and its rows were written and run without llama.cpp, so the first run may find faults in the script itself.
+- **BloodTorch side.** With llama.cpp's files replaced by zeros, `ggufcheck compare` ran each model, which checks generation, every length up to 4,096 and 2,048 past a stored 1,024, and that BloodTorch's greedy continuation holds at least 8 different tokens. A model of width 2,048 trained for 20 steps had 3 and was replaced by one trained for 80 steps.
+- **Export only.** `gguf_large.ps1 -ExportOnly` generated and exported every row with exit status 0. The export of the widest row peaked at 2,063 MiB, see [Limits](#limits).
+- **Tests.** `every head of wider models is reordered in the same way` checks the tensors of 16 and 64 heads, and `unsupported models and damaged checkpoints are refused by cause` checks the contexts 4,096 and 4,097.

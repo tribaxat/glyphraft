@@ -210,11 +210,22 @@ test "a byte-level checkpoint becomes a GGUF file with sequential aligned tensor
 }
 
 test "tensors hold BloodTorch's weights with only query and key rows reordered" {
-    let g = byte_model()
+    check_tensors(byte_model(),128)?
+}
+
+test "every head of wider models is reordered in the same way" {
+    // 16 heads, and 64 heads at the width of the largest model BloodTorch builds in one layer.
+    check_tensors(bloodtorch.GPT { layers: 1, width: 512 },1024)?
+    check_tensors(bloodtorch.GPT { layers: 1, width: 2048 },4096)?
+}
+
+priv fn check_tensors(g: bloodtorch.GPT, context: u64) needs { std.test.Asserts } fails { GgufError } {
     // Distinct values everywhere: initial biases and norm offsets are all zero.
     let p = g.init(11)
     for i in 0..p.len() { p[i] = i.to_f32() }
-    let file = gguf_checkpoint(versioned(g,p,128).view_of())?
+    let file = gguf_checkpoint(versioned(g,p,context).view_of())?
+    assert walk(file.view_of()).key("gptneox.context_length") == context
+    assert walk(file.view_of()).key("gptneox.attention.head_count") == g.width/32
     let w = walk(file.view_of())
     let n = g.width
     let checked: u64 = 0
@@ -359,6 +370,9 @@ test "unsupported models and damaged checkpoints are refused by cause" {
     assert state_refusal(bloodtorch.TrainingState { g: bloodtorch.GPT { absolute_head: 32, ..g }, ..bloodtorch.restore_training(good.view_of(),1,false)? },128) == "AbsolutePositions"
     assert state_refusal(bloodtorch.TrainingState { g: bloodtorch.GPT { vocab: 258, ..g }, ..bloodtorch.restore_training(good.view_of(),1,false)? },128) == "Merges 1"
     assert state_refusal(bloodtorch.restore_training(good.view_of(),1,false)?,0) == "Context"
+    // 4,096 is BloodTorch's longest context and 4,097 is past it.
+    assert state_refusal(bloodtorch.restore_training(good.view_of(),1,false)?,4096) == "ok"
+    assert state_refusal(bloodtorch.restore_training(good.view_of(),1,false)?,4097) == "Context"
     let short = bloodtorch.restore_training(good.view_of(),1,false)?.p[0..100].to_vec()
     assert state_refusal(bloodtorch.TrainingState { p: short, ..bloodtorch.restore_training(good.view_of(),1,false)? },128) == "Unmapped"
 }
