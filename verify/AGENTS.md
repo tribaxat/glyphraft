@@ -7,6 +7,7 @@ Applies to `verify/`. Follow the [root guide](../AGENTS.md). Run `bootstrap.ps1`
 | Changed behavior | Check | Needs | In CI |
 | --- | --- | --- | --- |
 | Import, export, the BTP1 bytes or refusals seen by a program | `roundtrip.ps1` | Pinned tools | Yes |
+| The output, reasons, exit statuses or leftovers of `glyphraft-gguf` | `gguf_cli.ps1` | Pinned tools | No |
 | The file embedded in `safetensors_tests.blood` | `reference.ps1` | Python 3 | Yes |
 | `fixtures/gpt2-tiny` or its generator | `python -I verify/gpt2_reference.py check` | Python 3 | Yes |
 | The GPT-2 reference itself | `python -I verify/gpt2_reference.py selftest` | Python 3 | Yes |
@@ -17,9 +18,10 @@ Applies to `verify/`. Follow the [root guide](../AGENTS.md). Run `bootstrap.ps1`
 
 ## Rules
 
-- Run `build.ps1`, `roundtrip.ps1`, `published.ps1` and `gguf.ps1` one after another in a checkout. Each one builds, and a second build stops the first. The Python checks can run beside them.
+- Run `build.ps1`, `roundtrip.ps1`, `published.ps1`, `gguf.ps1` and `gguf_cli.ps1` one after another in a checkout. Each one builds, and a second build stops the first. The Python checks can run beside them.
 - `published.ps1` downloads nothing. Ask the owner before downloading a model or packages. Set `GLYPHRAFT_HF` if the packages are in a separate folder. Record the model revision and package versions with the result.
 - Say so when a change to the tokenizer, weights or pin was not checked with `published.ps1`, or a change to the GGUF export with `gguf.ps1`.
+- `gguf_cli.ps1` needs only the pinned tools, so it could run in CI once the owner adds a step to the [workflow](../.github/workflows/cpu.yml). Say so when a change to `cli/main.blood` or to the GGUF refusals was not checked with it.
 - Keep llama.cpp, its build and CMake under `runs/`. Never commit them or make the package depend on them.
 - A reference program must share no code with the package. Otherwise both can be wrong in the same way.
 - `selftest` prints `FAIL: fixtures differ` while it proves that a damaged fixture is noticed. Its exit code and the last line `selftest ok` decide.

@@ -1,0 +1,180 @@
+# Run the built glyphraft-gguf in new processes and check the one status line it prints on standard
+# output, its reason codes, its exit status and that no refusal leaves OUT or a temporary file.
+# Needs only the pinned tools: no llama.cpp and no Python. See docs/gguf.md#status-line.
+param([string]$Tools = "$PSScriptRoot\..\.tools")
+$ErrorActionPreference = 'Stop'
+$root = Split-Path -Parent $PSScriptRoot
+$Tools = (Resolve-Path -LiteralPath $Tools).Path
+. "$root\scripts\windows.ps1"
+$old = $env:Path, $env:BLOOD_CC, $env:LIB
+$dir = (New-Item -ItemType Directory -Path (Join-Path ([IO.Path]::GetTempPath()) "glyphraft-$([guid]::NewGuid())")).FullName
+Push-Location $root
+try {
+    $env:Path = "$Tools\bin;$Tools\llvm\bin;$env:Path"
+    $env:BLOOD_CC = Join-Path $Tools 'llvm\bin\clang-23.exe'
+    $env:LIB = "$msvc\lib\x64;$sdk\ucrt\x64;$sdk\um\x64;$env:LIB"
+    $exe = "$dir\glyphraft-gguf.exe"
+    blood build glyphraft_gguf.main --release -o $exe
+    if ($LASTEXITCODE) { throw 'Build of glyphraft-gguf failed' }
+    blood build roundtrip.main --release -o "$dir\roundtrip.exe"
+    if ($LASTEXITCODE) { throw 'Build of roundtrip failed' }
+    $in = New-Item -ItemType Directory -Path "$dir\in"
+    $work = New-Item -ItemType Directory -Path "$dir\work"
+
+    # A BT03 file of 2 layers and width 64 with zero weights, which GlyphRaft accepts as a model.
+    function New-Checkpoint([string]$Path, [int]$Merges = 0, [bool]$Memory = $false) {
+        $w = 64; $layers = 2
+        $p = (257 + $Merges) * $w + $layers * (12 * $w * $w + 13 * $w) + 2 * $w + $(if ($Memory) { 17 * $w } else { 0 })
+        $stream = [IO.File]::Create($Path)
+        $b = New-Object IO.BinaryWriter($stream)
+        $b.Write([Text.Encoding]::ASCII.GetBytes('BT03'))
+        foreach ($v in $layers, $w, [int]$Memory, $Merges, 1, 32, 1, 128, 8) { $b.Write([uint32]$v) }
+        $b.Write([uint64]$p)
+        $b.Write([byte[]]::new(8 * $Merges))
+        $b.Flush()
+        $stream.SetLength(48 + 8 * $Merges + 4 * $p)
+        $b.Close()
+    }
+    # BloodTorch's smallest external index: 8,263 words, vocabulary 257, no rows, CRC-32 in word 5.
+    function New-Index([string]$Path) {
+        $data = [byte[]]::new(8263 * 4)
+        foreach ($pair in @(@(0, 1), @(1, 257), @(3, 1))) { [BitConverter]::GetBytes([uint32]$pair[1]).CopyTo($data, 4 * $pair[0]) }
+        $crc = [uint32]::MaxValue
+        foreach ($i in (0..19) + (24..($data.Length - 1))) {
+            $crc = $crc -bxor $data[$i]
+            for ($k = 0; $k -lt 8; $k++) { $crc = if ($crc -band 1) { ($crc -shr 1) -bxor 0xEDB88320 } else { $crc -shr 1 } }
+        }
+        [BitConverter]::GetBytes([uint32]($crc -bxor [uint32]::MaxValue)).CopyTo($data, 20)
+        [IO.File]::WriteAllBytes($Path, $data)
+    }
+    function New-Tagged([string]$Path, [string]$Tag) {
+        [IO.File]::WriteAllBytes($Path, [byte[]]([Text.Encoding]::ASCII.GetBytes($Tag) + [byte[]]::new(64)))
+    }
+    $good = "$in\model.bt03"
+    New-Checkpoint $good
+    New-Checkpoint "$in\memory.bt03" -Memory $true
+    New-Checkpoint "$in\merges.bt03" -Merges 3
+    $bytes = [IO.File]::ReadAllBytes($good)
+    [IO.File]::WriteAllBytes("$in\damaged.bt03", $bytes[0..($bytes.Length - 2)])
+    [IO.File]::WriteAllText("$in\notes.txt", 'not a checkpoint')
+    New-Tagged "$in\adapter.bta" 'BTA1'
+    [IO.File]::WriteAllText("$in\adapter.json", '{"rank":4}')
+    New-Tagged "$in\paired.btv" 'BTV1'
+    New-Index "$in\index.bin"
+    & "$dir\roundtrip.exe" predict "$root\fixtures\gpt2-tiny" "$in\imported.btp" | Out-Null
+    if ($LASTEXITCODE) { throw 'Making the imported base failed' }
+    $broken = [IO.File]::ReadAllBytes("$in\index.bin")
+    $broken[20] = $broken[20] -bxor 1
+    [IO.File]::WriteAllBytes("$in\index-damaged.bin", $broken)
+
+    # One new process per call. Standard output must be exactly one JSON line.
+    function Invoke-Cli([string[]]$Arguments, [hashtable]$Environment = @{}) {
+        $psi = New-Object Diagnostics.ProcessStartInfo $exe
+        foreach ($a in $Arguments) { $psi.ArgumentList.Add($a) }
+        foreach ($k in $Environment.Keys) { $psi.Environment[$k] = $Environment[$k] }
+        $psi.RedirectStandardOutput = $true
+        $psi.RedirectStandardError = $true
+        $psi.StandardOutputEncoding = [Text.Encoding]::UTF8
+        $psi.StandardErrorEncoding = [Text.Encoding]::UTF8
+        $psi.UseShellExecute = $false
+        $proc = [Diagnostics.Process]::Start($psi)
+        $out = $proc.StandardOutput.ReadToEndAsync()
+        $err = $proc.StandardError.ReadToEndAsync()
+        $proc.WaitForExit()
+        [pscustomobject]@{ Code = $proc.ExitCode; Out = $out.Result; Err = $err.Result }
+    }
+    function Assert-Folder([string]$Folder, [string[]]$Names, [string]$What) {
+        $left = (Get-ChildItem -LiteralPath $Folder -Force | ForEach-Object Name | Sort-Object) -join ','
+        if ($left -ne (($Names | Sort-Object) -join ',')) { throw "$What left $left in $Folder" }
+    }
+    # $Detail is the one extra key and a script block that checks its value.
+    function Assert-Line($r, [string]$What, [int]$Code, [string]$Status, [string]$Reason, [string]$Key = '', [scriptblock]$Check = $null) {
+        if ($r.Code -ne $Code) { throw "${What}: exit $($r.Code), expected $Code. stderr: $($r.Err)" }
+        if ($r.Out -notmatch '^\{[^\r\n]*\}\n$') { throw "${What}: standard output is not exactly one line: [$($r.Out)]" }
+        $line = $r.Out | ConvertFrom-Json
+        $keys = ($line.PSObject.Properties.Name) -join ','
+        $want = (@('status', 'exit', 'reason') + $(if ($Key) { $Key })) -join ','
+        if ($keys -ne $want) { throw "${What}: keys $keys, expected $want" }
+        if ($line.status -ne $Status -or $line.exit -ne $Code -or $line.reason -ne $Reason) { throw "${What}: line $($r.Out.Trim()), expected $Status $Code $Reason" }
+        if ($Key -and !(& $Check $line.$Key)) { throw "${What}: $Key is $($line.$Key)" }
+        "$What -> $($r.Out.Trim())"
+    }
+    function Expect-Refusal([string]$What, [string]$From, [int]$Code, [string]$Reason, [string]$Key = '', [scriptblock]$Check = $null) {
+        $out = "$work\$What.gguf"
+        $r = Invoke-Cli @($From, $out)
+        Assert-Line $r $What $Code $(if ($Code -eq 1) { 'refused' } else { 'error' }) $Reason $Key $Check
+        Assert-Folder $work @() "A refusal ($What)"
+        if ($r.Err.Trim() -eq '') { throw "${What}: standard error is empty" }
+    }
+
+    # The valid control writes the file, and the line holds its byte count.
+    $r = Invoke-Cli @($good, "$work\control.gguf")
+    $size = (Get-Item "$work\control.gguf").Length
+    Assert-Line $r 'valid control' 0 'ok' 'written' 'bytes' { param($v) $v -eq $size -and $v -gt 0 }
+    if ($r.Err -ne '') { throw 'The valid control wrote to standard error' }
+    Assert-Folder $work @('control.gguf') 'The valid control'
+    $hash = (Get-FileHash "$work\control.gguf").Hash
+    Remove-Item "$work\control.gguf"
+
+    # Usage, an existing output and a missing input.
+    Assert-Line (Invoke-Cli @()) 'no arguments' 2 'error' 'usage'
+    Assert-Line (Invoke-Cli @('a', 'b', 'c')) 'three arguments' 2 'error' 'usage'
+    Assert-Folder $work @() 'The usage errors'
+    Invoke-Cli @($good, "$work\exists.gguf") | Out-Null
+    Assert-Line (Invoke-Cli @($good, "$work\exists.gguf")) 'existing output' 2 'error' 'exists'
+    $kept = (Get-FileHash "$work\exists.gguf").Hash
+    if ($kept -ne $hash) { throw 'The existing output changed' }
+    Assert-Folder $work @('exists.gguf') 'An existing output'
+    Remove-Item "$work\exists.gguf"
+    Expect-Refusal 'missing-input' "$in\none.bt03" 2 'missing_input'
+    Expect-Refusal 'input-is-a-folder' "$in" 2 'file_error'
+    $r = Invoke-Cli @($good, "$work\no-such-folder\out.gguf")
+    Assert-Line $r 'missing output folder' 2 'error' 'file_error'
+    Assert-Folder $work @() 'A missing output folder'
+
+    # Each refusal with its own reason. The valid control above is the same model without the fault.
+    Expect-Refusal 'damaged' "$in\damaged.bt03" 1 'damaged' 'at' { param($v) $v -ge 0 }
+    Expect-Refusal 'not-a-checkpoint' "$in\notes.txt" 1 'damaged' 'at' { param($v) $v -eq 0 }
+    Expect-Refusal 'aux-memory' "$in\memory.bt03" 1 'aux_memory'
+    Expect-Refusal 'merges' "$in\merges.bt03" 1 'merges' 'count' { param($v) $v -eq 3 }
+    Expect-Refusal 'adapter-readout' "$in\adapter.bta" 1 'adapter'
+    Expect-Refusal 'adapter-json' "$in\adapter.json" 1 'adapter'
+    Expect-Refusal 'document-index' "$in\index.bin" 1 'document_index'
+    Expect-Refusal 'damaged-index' "$in\index-damaged.bin" 1 'damaged' 'at' { param($v) $v -ge 0 }
+    Expect-Refusal 'imported-base' "$in\imported.btp" 1 'imported_base'
+    Expect-Refusal 'paired-stub' "$in\paired.btv" 1 'visual_parts_missing'
+    # The text core next to the paired stub still converts.
+    $r = Invoke-Cli @($good, "$work\core.gguf")
+    Assert-Line $r 'text core beside the paired stub' 0 'ok' 'written' 'bytes' { param($v) $v -gt 0 }
+    if ((Get-FileHash "$work\core.gguf").Hash -ne $hash) { throw 'The text core changed' }
+    Remove-Item "$work\core.gguf"
+
+    # Memory: with a budget below the estimate the export is refused before anything is read.
+    $env6 = 6 * (Get-Item $good).Length
+    $r = Invoke-Cli @($good, "$work\small.gguf") @{ GLYPHRAFT_GGUF_MEMORY_BYTES = '1000' }
+    Assert-Line $r 'memory budget too small' 1 'refused' 'not_enough_memory' 'bytes' { param($v) $v -eq $env6 }
+    Assert-Folder $work @() 'A memory refusal'
+    $r = Invoke-Cli @($good, "$work\enough.gguf") @{ GLYPHRAFT_GGUF_MEMORY_BYTES = "$env6" }
+    Assert-Line $r 'memory budget large enough' 0 'ok' 'written' 'bytes' { param($v) $v -gt 0 }
+    Remove-Item "$work\enough.gguf"
+    Assert-Line (Invoke-Cli @($good, "$work\bad.gguf") @{ GLYPHRAFT_GGUF_MEMORY_BYTES = 'many' }) 'memory budget not a number' 2 'error' 'usage'
+    Assert-Folder $work @() 'A bad memory budget'
+
+    # Paths with characters outside ASCII work for the input and the output.
+    $name = "m$([char]0xFC)$([char]0x6F22)$([char]0x5B57)"
+    Copy-Item $good "$in\$name.bt03"
+    New-Item -ItemType Directory "$work\$name" | Out-Null
+    $r = Invoke-Cli @("$in\$name.bt03", "$work\$name\$name.gguf")
+    Assert-Line $r 'non-ASCII paths' 0 'ok' 'written' 'bytes' { param($v) $v -eq $size }
+    if ((Get-FileHash -LiteralPath "$work\$name\$name.gguf").Hash -ne $hash) { throw 'The export under a non-ASCII path differs' }
+    Assert-Line (Invoke-Cli @("$in\$name.bt03", "$work\$name\$name.gguf")) 'non-ASCII existing output' 2 'error' 'exists'
+    Assert-Line (Invoke-Cli @("$in\$name-none.bt03", "$work\$name\none.gguf")) 'non-ASCII missing input' 2 'error' 'missing_input'
+    Assert-Folder "$work\$name" @("$name.gguf") 'A non-ASCII folder'
+
+    $global:LASTEXITCODE = 0
+    'glyphraft-gguf prints one status line for every case, and no refusal leaves a file'
+} finally {
+    Pop-Location
+    $env:Path, $env:BLOOD_CC, $env:LIB = $old
+    Remove-Item -LiteralPath $dir -Recurse -Force
+}
