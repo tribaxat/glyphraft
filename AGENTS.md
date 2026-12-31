@@ -1,10 +1,11 @@
 # GlyphRaft agent guide
 
-Owner: tribaxat. GlyphRaft reads local model weights, configurations and tokenizers and turns them into validated BloodTorch models. It is a Blood library without an executable.
+Owner: tribaxat. GlyphRaft reads local model weights, configurations and tokenizers and turns them into validated BloodTorch models. It also writes byte-level BloodTorch models as GGUF files for llama.cpp. It is a Blood library with one command-line program, `glyphraft-gguf`.
 Work from the active checkout root. Before editing a directory, read its local guide.
 
 | Scope | Local rules |
 | --- | --- |
+| [Command line](cli/AGENTS.md) | The `glyphraft-gguf` program and its exit statuses |
 | [Verification](verify/AGENTS.md) | Which checks to run locally and in CI |
 
 `docs/`, `fixtures/` and `scripts/` have no rules of their own.
@@ -20,6 +21,7 @@ Run in PowerShell 7.
 | Type check and all tests | `pwsh -NoProfile -File build.ps1` |
 | Matching tests, for example merges | `.tools\bin\blood.exe test -k merges` after the session setup below |
 | Export and import in new processes | `pwsh -NoProfile -File verify/roundtrip.ps1` |
+| GGUF export against llama.cpp | `pwsh -NoProfile -File verify/gguf.ps1 -LlamaBuild runs\gguf-check` after the [llama.cpp build](docs/gguf.md#llamacpp) |
 
 `build.ps1` sets the compiler paths only for its own run. To call `blood.exe` directly, set them once per session:
 
@@ -36,7 +38,7 @@ $env:BLOOD_NO_VERDICT_CACHE = '1'
 
 ## Files and tests
 
-- Library modules sit at the root in `namespace glyphraft`, with descriptive lowercase names. `safetensors.blood` reads and writes weight files, `config.blood` maps configurations, `bpe.blood` maps tokenizers and `gpt2.blood` joins them into a model.
+- Library modules sit at the root in `namespace glyphraft`, with descriptive lowercase names. `safetensors.blood` reads and writes weight files, `config.blood` maps configurations, `bpe.blood` maps tokenizers, `gpt2.blood` joins them into a model and `gguf.blood` writes GGUF files.
 - Add tests to `<module>_tests.blood` beside the source. Name each `test "…"` for an observable behavior. Check a valid case and a counterexample.
 - After the session setup, confirm discovery with `.tools\bin\blood.exe test --list` and check that the focused run executed the intended tests.
 - Put end-to-end checks in `verify/<area>.ps1` and list them in the [verification guide](verify/AGENTS.md). Run the applicable checks after each change and resolve failures before continuing.
@@ -75,7 +77,7 @@ Review independently of the implementation. Apply both reviews when scopes overl
 
 ## Easy to miss
 
-- **Moving the BloodTorch pin.** The commit is in `package.blood`, `package.lock`, `verify/roundtrip/package.blood` and `verify/published/package.blood`. The version is also named in `README.md`, `ROADMAP.md` and `docs/gpt2.md`. A move is a dependency change, so ask first. Edit the three `package.blood` files, run `.tools\bin\blood.exe pkg lock` and commit the new `package.lock`. The command can take minutes without output. `pkg fetch`, which CI runs, refuses a pin that differs from the lock.
+- **Moving the BloodTorch pin.** The commit is in `package.blood`, `package.lock`, `verify/roundtrip/package.blood`, `verify/published/package.blood` and `verify/gguf/package.blood`. The version is also named in `README.md`, `ROADMAP.md`, `docs/gpt2.md` and `docs/gguf.md`. A move is a dependency change, so ask first. Edit the four `package.blood` files, run `.tools\bin\blood.exe pkg lock` and commit the new `package.lock`. The command can take minutes without output. `pkg fetch`, which CI runs, refuses a pin that differs from the lock.
 - **Generated fixtures.** `verify/gpt2_reference.py write` creates `fixtures/gpt2-tiny`. Never edit those files by hand. `REFERENCE` in `safetensors_tests.blood` must equal the output of `verify/reference.py`.
 - **Two token numberings.** `Bpe.encode` returns BloodTorch's IDs. Use `Bpe.to_file` before comparing with a file or another program.
 - **Two builds at once.** A second Blood build in the same checkout stops the first with `source was superseded by a newer owner`. Run checks that build one after another, or in separate worktrees.
@@ -85,6 +87,7 @@ Review independently of the implementation. Apply both reviews when scopes overl
 ## Where to look
 
 - [GPT-2 import](docs/gpt2.md) for supported settings, limits, the tokenizer and its checks.
+- [GGUF export](docs/gguf.md) for supported models, the command line, the layout and what is lost.
 - [Safetensors files](docs/safetensors.md) for the format, limits and errors.
 - [Roadmap](ROADMAP.md) for the issues and their order.
 - [BloodTorch](https://github.com/tribaxat/blood-torch) for the library this package builds on.

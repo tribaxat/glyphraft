@@ -1,0 +1,7 @@
+Package {
+    name: "ggufcheck"
+    entry: "ggufcheck.main"
+    deps: [
+        Dep { name: "bloodtorch", source: .Git { url: "https://github.com/tribaxat/blood-torch.git", rev: "694d7033dfac85b91abb4c4384dd9415a11e2520" }, caps: [.Scheduler] }
+    ]
+}

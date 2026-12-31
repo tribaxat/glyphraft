@@ -1,0 +1,384 @@
+namespace glyphraft
+
+// A reader for the tests that shares no code with the writer. It walks the
+// header, every key and every tensor, and checks the layout llama.cpp requires.
+// `value` is a number, a bool or an array length. A string is in `text`, and an
+// array's elements in `items` (strings) or `numbers`, with their type in `element`.
+priv struct Key { name: Vec<u8>, kind: u32, value: u64 = 0, text: Vec<u8> = Vec.new<u8>(), element: u32 = 99, items: Vec<Vec<u8>> = Vec.new<Vec<u8>>(), numbers: Vec<u64> = Vec.new<u64>() }
+priv struct GgufInfo { name: Vec<u8>, ne: Vec<u64>, kind: u32, offset: u64 }
+priv struct Walk { keys: Vec<Key>, infos: Vec<GgufInfo>, data: u64 }
+
+priv fn walk_text(mut r: std.bytes.Reader) -> Vec<u8> {
+    let n = r.u64_le() ?? 0
+    match r.take(n) { .Some(v) => v.to_vec(), .None => Vec.new<u8>() }
+}
+
+priv fn walk_text_of(mut r: std.bytes.Reader, n: u64) -> Vec<u8> {
+    match r.take(n) { .Some(v) => v.to_vec(), .None => Vec.new<u8>() }
+}
+
+priv fn walk_value(mut r: std.bytes.Reader, kind: u32) -> u64 {
+    if kind == 8 { let _ = walk_text(mut r); return 0 }
+    if kind == 0 || kind == 1 || kind == 7 { return (r.u8() ?? 0).to_u64() }
+    if kind == 2 || kind == 3 { return (r.u16_le() ?? 0).to_u64() }
+    if kind == 4 || kind == 5 || kind == 6 { return (r.u32_le() ?? 0).to_u64() }
+    if kind == 9 {
+        let element = r.u32_le() ?? 0
+        let n = r.u64_le() ?? 0
+        for _ in 0..n { let _ = walk_value(mut r,element) }
+        return n
+    }
+    r.u64_le() ?? 0
+}
+
+priv fn walk(bytes: [u8]) -> Walk needs { std.test.Asserts } {
+    let r = std.bytes.Reader.new(bytes)
+    assert walk_text_of(mut r,4) == std.bytes.of_str("GGUF")
+    assert r.u32_le() == .Some(3)
+    let tensors = r.u64_le() ?? 0
+    let count = r.u64_le() ?? 0
+    let keys = Vec.new<Key>()
+    for _ in 0..count {
+        let name = walk_text(mut r)
+        let kind = r.u32_le() ?? 99
+        let k = Key { name, kind }
+        if kind == 8 { k.text = walk_text(mut r) } else if kind == 9 {
+            k.element = r.u32_le() ?? 99
+            k.value = r.u64_le() ?? 0
+            for _ in 0..k.value {
+                if k.element == 8 { k.items.push(walk_text(mut r)) } else { k.numbers.push(walk_value(mut r,k.element)) }
+            }
+        } else { k.value = walk_value(mut r,kind) }
+        keys.push(k)
+    }
+    let infos = Vec.new<GgufInfo>()
+    for _ in 0..tensors {
+        let name = walk_text(mut r)
+        let ne = Vec.new<u64>()
+        for _ in 0..(r.u32_le() ?? 0) { ne.push(r.u64_le() ?? 0) }
+        infos.push(GgufInfo { name, ne, kind: r.u32_le() ?? 99, offset: r.u64_le() ?? 0 })
+    }
+    let data = (r.pos()+31)/32*32
+    assert r.remaining() > 0
+    Walk { keys, infos, data }
+}
+
+priv fn Walk.index(w: Walk, name: str) -> u64 needs { std.test.Asserts } {
+    for i in 0..w.keys.len() {
+        if w.keys[i].name.view_of() == std.bytes.of_str(name).view_of() { return i }
+    }
+    std.test.fail_msg("no key $name")
+    0
+}
+
+priv fn Walk.key(w: Walk, name: str) -> u64 needs { std.test.Asserts } { w.keys[w.index(name)].value }
+
+// A number or bool of the given GGUF type.
+priv fn Walk.typed(w: Walk, name: str, kind: u32) -> u64 needs { std.test.Asserts } {
+    let k = w.index(name)
+    if w.keys[k].kind != kind { std.test.fail_msg("$name has type ${w.keys[k].kind}") }
+    w.keys[k].value
+}
+
+priv fn Walk.text(w: Walk, name: str) -> Vec<u8> needs { std.test.Asserts } {
+    let k = w.index(name)
+    if w.keys[k].kind != 8 { std.test.fail_msg("$name is not a string") }
+    w.keys[k].text.view_of().to_vec()
+}
+
+priv fn Walk.shape(w: Walk, name: str) -> Vec<u64> needs { std.test.Asserts } {
+    for x in w.infos {
+        if x.name.view_of() == std.bytes.of_str(name).view_of() { return x.ne.view_of().to_vec() }
+    }
+    std.test.fail_msg("no tensor $name")
+    Vec.new<u64>()
+}
+
+// GPT-2's printable form of each byte, written out separately from the writer:
+// printable Latin-1 bytes stay, and the other 68 take U+0100 onward in order.
+priv fn printable_bytes() -> Vec<Vec<u8>> {
+    let codes = Vec.filled<u64>(256,0)
+    let next: u64 = 256
+    for b in 0..256u64 {
+        let keep = (b >= 33 && b <= 126) || (b >= 161 && b <= 172) || b >= 174
+        codes[b] = if keep { b } else { next }
+        if !keep { next = next+1 }
+    }
+    let out = Vec.new<Vec<u8>>()
+    for c in codes {
+        let text = Vec.new<u8>()
+        if c < 128 { text.push(c.to_u8()) } else {
+            text.push((192+(c >> 6)).to_u8())
+            text.push((128+(c & 63)).to_u8())
+        }
+        out.push(text)
+    }
+    out
+}
+
+priv fn same_bits(a: [f32], b: [f32]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if a[i].to_bits() != b[i].to_bits() { return false } }
+    true
+}
+
+priv fn state_refusal(move t: bloodtorch.TrainingState, context: u64) -> str {
+    try { let _ = gguf(t,context)?; "ok" } catch {
+        GgufError.AbsolutePositions => "AbsolutePositions", GgufError.Merges { count } => "Merges $count",
+        GgufError.Context { .. } => "Context", GgufError.Unmapped { .. } => "Unmapped", _ => "other",
+    }
+}
+
+priv fn Walk.tensor(w: Walk, bytes: [u8], name: str) -> Vec<f32> needs { std.test.Asserts } {
+    for x in w.infos {
+        if x.name.view_of() != std.bytes.of_str(name).view_of() { continue }
+        let n: u64 = 1
+        for d in x.ne { n = n*d }
+        let r = std.bytes.Reader.new(bytes[(w.data+x.offset)..(w.data+x.offset+4*n)])
+        let out = Vec.new<f32>()
+        for _ in 0..n { out.push(std.f32.from_bits(r.u32_le() ?? 0)) }
+        return out
+    }
+    std.test.fail_msg("no tensor $name")
+    Vec.new<f32>()
+}
+
+priv fn byte_model() -> bloodtorch.GPT { bloodtorch.GPT { layers: 2, width: 64 } }
+
+priv fn versioned(g: bloodtorch.GPT, p: [f32], context: u64) -> Vec<u8> {
+    let s = bloodtorch.Snapshot { g, resume: false, averaged: false, versioned: true, context }
+    let b = std.bytes.Bytes.new()
+    s.header(mut b)
+    for x in p { b.push_u32_le(x.to_bits()) }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn refusal(bytes: [u8]) -> str {
+    try { let _ = gguf_checkpoint(bytes)?; "ok" } catch {
+        GgufError.Checkpoint { .. } => "Checkpoint", GgufError.Memory => "Memory",
+        GgufError.AbsolutePositions => "AbsolutePositions", GgufError.Merges { count } => "Merges $count",
+        GgufError.Context { .. } => "Context", GgufError.Unmapped { .. } => "Unmapped",
+    }
+}
+
+test "a byte-level checkpoint becomes a GGUF file with sequential aligned tensors" {
+    let g = byte_model()
+    let p = g.init(7)
+    let file = gguf_checkpoint(versioned(g,p,256).view_of())?
+    let w = walk(file.view_of())
+    assert w.keys.len() == 23 && w.infos.len() == 4+12*g.layers
+    let seen = Map.new<str,bool>()
+    for k in w.keys {
+        let name = std.text.from_utf8_slice(k.name.view_of())?
+        assert !seen.contains(name)
+        seen.insert(name,true)
+    }
+    let at: u64 = 0
+    for x in w.infos {
+        let name = std.text.from_utf8_slice(x.name.view_of())?
+        assert !seen.contains(name) && x.kind == 0 && x.offset == at && x.name.len() < 64
+        seen.insert(name,true)
+        let n: u64 = 1
+        for d in x.ne { n = n*d }
+        at = at+(4*n+31)/32*32
+    }
+    assert w.data%32 == 0 && file.len() == w.data+at
+    // All 23 keys with their types: 4 is UINT32, 6 FLOAT32, 7 BOOL and 9 ARRAY.
+    assert w.text("general.architecture") == std.bytes.of_str("gptneox") && w.text("general.name") == std.bytes.of_str("BloodTorch 2x64")
+    assert w.typed("general.file_type",4) == 0 && w.typed("gptneox.context_length",4) == 256
+    assert w.typed("gptneox.embedding_length",4) == 64 && w.typed("gptneox.block_count",4) == 2
+    assert w.typed("gptneox.feed_forward_length",4) == 256 && w.typed("gptneox.attention.head_count",4) == 2
+    assert w.typed("gptneox.attention.head_count_kv",4) == 2 && w.typed("gptneox.rope.dimension_count",4) == 32
+    assert w.typed("gptneox.rope.freq_base",6) == 10000.0f32.to_bits().to_u64()
+    assert w.typed("gptneox.attention.layer_norm_epsilon",6) == g.epsilon.to_bits().to_u64()
+    assert w.typed("gptneox.use_parallel_residual",7) == 0 && w.text("gptneox.hidden_activation") == std.bytes.of_str("gelu")
+    assert w.text("tokenizer.ggml.model") == std.bytes.of_str("gpt2") && w.text("tokenizer.ggml.pre") == std.bytes.of_str("gpt-2")
+    assert w.typed("tokenizer.ggml.bos_token_id",4) == 256 && w.typed("tokenizer.ggml.eos_token_id",4) == 256
+    assert w.typed("tokenizer.ggml.add_bos_token",7) == 1 && w.typed("tokenizer.ggml.add_eos_token",7) == 0
+    let merges = w.keys[w.index("tokenizer.ggml.merges")]
+    assert merges.kind == 9 && merges.element == 8 && merges.value == 0
+    // Tokens in BloodTorch's order: the bytes as normal tokens (1), then a control token (3).
+    let tokens = w.keys[w.index("tokenizer.ggml.tokens")]
+    let types = w.keys[w.index("tokenizer.ggml.token_type")]
+    assert tokens.kind == 9 && tokens.element == 8 && tokens.items.len() == 257
+    assert types.kind == 9 && types.element == 5 && types.numbers.len() == 257
+    let printable = printable_bytes()
+    for b in 0..256u64 { assert tokens.items[b] == printable[b] && types.numbers[b] == 1 }
+    assert tokens.items[256] == std.bytes.of_str("<|endoftext|>") && types.numbers[256] == 3
+    // A legacy file of a preset has no context of its own and gets 128.
+    assert walk(gguf_checkpoint(bloodtorch.encode(g,p).view_of())?.view_of()).key("gptneox.context_length") == 128
+}
+
+test "tensors hold BloodTorch's weights with only query and key rows reordered" {
+    let g = byte_model()
+    // Distinct values everywhere: initial biases and norm offsets are all zero.
+    let p = g.init(11)
+    for i in 0..p.len() { p[i] = i.to_f32() }
+    let file = gguf_checkpoint(versioned(g,p,128).view_of())?
+    let w = walk(file.view_of())
+    let n = g.width
+    let checked: u64 = 0
+    let table = p[0..(g.vocab*n)]
+    for name in ["token_embd.weight","output.weight"] {
+        assert w.shape(name) == [n,g.vocab].to_vec() && same_bits(w.tensor(file.view_of(),name),table)
+        checked = checked+1
+    }
+    let last = g.start(g.layers)
+    assert same_bits(w.tensor(file.view_of(),"output_norm.weight"),p[last..(last+n)]) && w.shape("output_norm.weight") == [n].to_vec()
+    assert same_bits(w.tensor(file.view_of(),"output_norm.bias"),p[(last+n)..(last+2*n)]) && w.shape("output_norm.bias") == [n].to_vec()
+    checked = checked+2
+    for i in 0..g.layers {
+        let b = g.block(i)
+        for norm in [("attn_norm",b.n1),("ffn_norm",b.n2)] {
+            assert same_bits(w.tensor(file.view_of(),"blk.$i.${norm.0}.weight"),p[norm.1..(norm.1+n)])
+            assert same_bits(w.tensor(file.view_of(),"blk.$i.${norm.0}.bias"),p[(norm.1+n)..(norm.1+2*n)])
+            assert w.shape("blk.$i.${norm.0}.weight") == [n].to_vec() && w.shape("blk.$i.${norm.0}.bias") == [n].to_vec()
+            checked = checked+2
+        }
+        for dense in [("attn_qkv",b.qkv),("attn_output",b.out),("ffn_up",b.up),("ffn_down",b.down)] {
+            let d = dense.1
+            let weight = w.tensor(file.view_of(),"blk.$i.${dense.0}.weight")
+            let bias = w.tensor(file.view_of(),"blk.$i.${dense.0}.bias")
+            assert w.shape("blk.$i.${dense.0}.weight") == [d.inputs,d.outputs].to_vec() && w.shape("blk.$i.${dense.0}.bias") == [d.outputs].to_vec()
+            for row in 0..d.outputs {
+                // Only the query and key rows of the projection move, within each head.
+                let j = row%32
+                let from = if dense.0 != "attn_qkv" || row >= 2*n { row } else if j < 16 { row-j+2*j } else { row-j+2*(j-16)+1 }
+                assert same_bits(weight[(row*d.inputs)..((row+1)*d.inputs)],p[(d.offset+from*d.inputs)..(d.offset+(from+1)*d.inputs)])
+                assert bias[row].to_bits() == p[d.offset+d.outputs*d.inputs+from].to_bits()
+            }
+            checked = checked+2
+        }
+    }
+    assert checked == w.infos.len()
+}
+
+test "a training checkpoint exports its moving average" {
+    // BTR1 and BTR2 hold a preset shape, BTR3 another shape.
+    for g in [byte_model(),bloodtorch.GPT { layers: 1, width: 96 }] {
+        let s = bloodtorch.TrainingState.configured(g,bloodtorch.Tokenizer.restore(Vec.new<bloodtorch.Merge>().view_of())?,3)?
+        for i in 0..s.p.len() { s.p[i] = i.to_f32() }
+        let plain = bloodtorch.checkpoint(s,true)
+        s.average = Vec.filled<f32>(s.p.len(),0.0)
+        for i in 0..s.p.len() { s.average[i] = -(i.to_f32()) }
+        let averaged = bloodtorch.checkpoint(s,true)
+        let magic = if g.width == 64 { ["BTR1","BTR2"] } else { ["BTR3","BTR3"] }
+        assert plain[0..4] == std.bytes.of_str(magic[0]).view_of() && averaged[0..4] == std.bytes.of_str(magic[1]).view_of()
+        let table = g.vocab*g.width
+        let a = gguf_checkpoint(plain.view_of())?
+        assert same_bits(walk(a.view_of()).tensor(a.view_of(),"token_embd.weight"),s.p[0..table])
+        let b = gguf_checkpoint(averaged.view_of())?
+        assert same_bits(walk(b.view_of()).tensor(b.view_of(),"token_embd.weight"),s.average[0..table])
+    }
+}
+
+// Scores of one head after BloodTorch's rotation of (2j, 2j+1), and after
+// llama.cpp's NeoX rotation of (j, j+16), applied to rows taken through rotary_row.
+priv fn scores(neox: bool, reorder: bool) -> Vec<f32> {
+    let time: u64 = 9
+    let x = Vec.new<f32>()
+    let s: u64 = 12345
+    for _ in 0..(time*96) {
+        s = (s*1103515245+12345)%2147483648
+        x.push(((s >> 20)%2001).to_f32()/1000.0-1.0)
+    }
+    let qkv = Vec.filled<f32>(time*96,0.0)
+    for r in 0..time {
+        for c in 0..96u64 { qkv[r*96+c] = x[r*96+(if reorder { rotary_row(c,32) } else { c })] }
+    }
+    if neox {
+        for r in 0..time {
+            for j in 0..16u64 {
+                let angle = r.to_f32()*std.f32.pow(10000.0,-(2*j).to_f32()/32.0)
+                for base in [0u64,32] {
+                    let a = qkv[r*96+base+j]
+                    let b = qkv[r*96+base+j+16]
+                    qkv[r*96+base+j] = a*std.f32.cos(angle)-b*std.f32.sin(angle)
+                    qkv[r*96+base+j+16] = a*std.f32.sin(angle)+b*std.f32.cos(angle)
+                }
+            }
+        }
+    } else { bloodtorch.rotate(mut qkv,32,time,false) }
+    let out = Vec.new<f32>()
+    for t in 0..time {
+        for u in 0..time {
+            let d: f32 = 0.0
+            for c in 0..32u64 { d = d+qkv[t*96+c]*qkv[u*96+32+c] }
+            out.push(d)
+        }
+    }
+    out
+}
+
+test "reordered rows under llama.cpp's rotation give BloodTorch's attention scores" {
+    let want = scores(false,false)
+    let same = scores(true,true)
+    let unordered = scores(true,false)
+    let worst: f32 = 0.0
+    let apart: f32 = 0.0
+    for i in 0..want.len() {
+        worst = std.f32.max(worst,std.f32.abs(same[i]-want[i]))
+        apart = std.f32.max(apart,std.f32.abs(unordered[i]-want[i]))
+    }
+    if !(worst < 0.0001) { std.test.fail_msg("reordered: $worst") }
+    if !(apart > 0.1) { std.test.fail_msg("not reordered: $apart") }
+}
+
+test "every weight is read once and the tied table twice" {
+    let g = byte_model()
+    let all = gguf_pieces(g)
+    check_mapping(g,all)?
+    let r = try { check_mapping(g,all[1..all.len()])?; "ok" } catch { GgufError.Unmapped { .. } => "Unmapped", _ => "other" }
+    assert r == "Unmapped"
+    let twice = gguf_pieces(g)
+    twice.push(gguf_piece("again",0,1,64))
+    let r2 = try { check_mapping(g,twice)?; "ok" } catch { GgufError.Unmapped { .. } => "Unmapped", _ => "other" }
+    assert r2 == "Unmapped"
+}
+
+test "the byte tokens are GPT-2's printable bytes and all differ" {
+    let seen = Map.new<str,bool>()
+    for b in 0..256u64 {
+        let text = std.text.from_utf8_slice(byte_text(b).view_of())?
+        assert byte_text(b).len() <= 2 && !seen.contains(text) && text != END_TEXT
+        seen.insert(text,true)
+    }
+    assert byte_text(65) == std.bytes.of_str("A") && byte_text(32) == std.bytes.of_str("\u{120}")
+    assert byte_text(0) == std.bytes.of_str("\u{100}") && byte_text(173) == std.bytes.of_str("\u{143}")
+}
+
+test "unsupported models and damaged checkpoints are refused by cause" {
+    let g = byte_model()
+    let p = g.init(3)
+    let good = versioned(g,p,128)
+    assert refusal(good.view_of()) == "ok"
+    assert refusal(good[0..(good.len()-1)]) == "Checkpoint"
+    let memory = bloodtorch.GPT { layers: 2, width: 64, memory: true }
+    assert refusal(versioned(memory,memory.init(3),128).view_of()) == "Memory"
+    assert state_refusal(bloodtorch.restore_training(good.view_of(),1,false)?,128) == "ok"
+    assert state_refusal(bloodtorch.TrainingState { g: bloodtorch.GPT { absolute_head: 32, ..g }, ..bloodtorch.restore_training(good.view_of(),1,false)? },128) == "AbsolutePositions"
+    assert state_refusal(bloodtorch.TrainingState { g: bloodtorch.GPT { vocab: 258, ..g }, ..bloodtorch.restore_training(good.view_of(),1,false)? },128) == "Merges 1"
+    assert state_refusal(bloodtorch.restore_training(good.view_of(),1,false)?,0) == "Context"
+    let short = bloodtorch.restore_training(good.view_of(),1,false)?.p[0..100].to_vec()
+    assert state_refusal(bloodtorch.TrainingState { p: short, ..bloodtorch.restore_training(good.view_of(),1,false)? },128) == "Unmapped"
+}
+
+test "an export never replaces an existing file" {
+    provide { std.sys.Host } {
+    let g = byte_model()
+    let dir = std.r#test.TempDir.with_prefix("glyphraft")?.keep()
+    let checkpoint = std.path.join(dir,"model.bt03")
+    let out = std.path.join(dir,"model.gguf")
+    std.sys.Fs.write(checkpoint,versioned(g,g.init(5),128))?
+    save_gguf(checkpoint,out)?
+    let first = std.sys.Fs.read(out)?
+    let again = try { save_gguf(checkpoint,out)?; "saved" } catch { std.sys.IoError { kind: std.sys.IoKind.Exists, .. } => "exists", _ => "other" }
+    assert again == "exists" && std.sys.Fs.read(out)? == first
+    // Only the checkpoint and the export: no temporary file stays behind.
+    assert std.sys.Fs.list(dir)?.len() == 2
+    let missing = std.path.join(dir,"none.gguf")
+    let r = try { save_gguf(std.path.join(dir,"none.bt03"),missing)?; "saved" } catch { std.sys.IoError { .. } => "io", _ => "other" }
+    assert r == "io" && !std.sys.Fs.exists(missing)?
+    std.sys.Fs.remove_tree(dir)?
+    }
+}

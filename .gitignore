@@ -2,6 +2,7 @@
 .tools
 runs/
 *.safetensors
+*.gguf
 !fixtures/**/*.safetensors
 *.exe
 *.obj
