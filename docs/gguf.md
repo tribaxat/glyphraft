@@ -25,7 +25,7 @@ In Blood, `glyphraft.save_gguf(checkpoint, out)` does the same, and `glyphraft.g
 | 1 | The model is not supported or the checkpoint is damaged. The message names the cause. |
 | 2 | Wrong arguments, `OUT` exists, or a file could not be read or written. |
 
-An existing `OUT` is never replaced, also not one that another process creates during the export. No refusal or failed write leaves `OUT` or a temporary file, also not a full disk, which the tests check with a file system that fails after half of the bytes. The bytes go to a new temporary file beside `OUT`, named `OUT.<number>.<number>.tmp`, which is synced and then linked as `OUT`. The link fails if `OUT` exists. The temporary file is removed afterwards, but a process that is killed (for example with `Stop-Process`) cannot remove it, and a killed run left `OUT.<number>.<number>.tmp` behind when tried. `OUT` appears only complete, and the program does not sync its folder.
+An existing `OUT` is never replaced, also not one that another process creates during the export. No refusal or failed write leaves `OUT` or a temporary file, also not a full disk, which the tests check with a file system that fails after half of the bytes. The bytes go to a new temporary file beside `OUT`, named `OUT.<number>.<number>.tmp`, which is synced and then linked as `OUT`. The link fails if `OUT` exists. The temporary file is removed afterwards, but a process that is killed (for example with `Stop-Process`) cannot remove it, so a killed run can leave `OUT.<number>.<number>.tmp` behind. No check stops a process during the write, so this is not tested. `OUT` appears only complete, and the program does not sync its folder.
 
 ## Status line
 
@@ -54,11 +54,11 @@ Every run prints one line of JSON to standard output and ends with a line feed. 
 | 2 | `usage` | | Wrong number of arguments, or a memory budget that is not a number. |
 | 2 | `exists` | | `OUT` exists. |
 | 2 | `missing_input` | | `CHECKPOINT` does not exist. |
-| 2 | `disk_full` | | The disk had no room for `OUT`. |
+| 2 | `disk_full` | | The standard library reported ENOSPC for the write. A real full disk was not tried, so it may arrive as `file_error`. |
 | 2 | `out_of_memory` | | The operating system reported no memory for a file operation. |
 | 2 | `file_error` | | Every other file error: a folder as input, a missing output folder, no permission. |
 
-The keys, the status values and the reasons are a contract for callers in other languages, like the exit statuses. A reason never changes its meaning, and a new reason gets a new name. A damaged checkpoint that merely resembles another kind (an index with one wrong checksum word) is `damaged`. A file is told apart by its first bytes: the tags `BTP1`, `BTA1` and `BTV1`, a `{` for a JSON adapter, and for an index its first word 1 and BloodTorch's own checks. The tag `BTV1` is reserved here. BloodTorch v0.6.2 writes no paired checkpoint, so only a placeholder file has been refused with it, and the tag follows BloodTorch's format once that exists.
+The keys, the status values and the reasons are a contract for callers in other languages, like the exit statuses. A reason never changes its meaning, and a new reason gets a new name. A damaged checkpoint that merely resembles another kind (an index with one wrong checksum word) is `damaged`. A file is told apart by its first bytes: the tags `BTP1`, `BTA1` and `BTV1`, a `{` for a JSON adapter (best effort: any JSON text counts, its keys are not read), and for an index its first word 1 and BloodTorch's own checks. The tag `BTV1` is reserved here. BloodTorch v0.6.2 writes no paired checkpoint, so only a placeholder file has been refused with it, and the tag follows BloodTorch's format once that exists.
 
 ### Memory
 
@@ -76,7 +76,7 @@ A machine without enough memory stops inside the allocator (`arena_out_of_memory
 | `Merges { count }` | The tokenizer has `count` BPE merges. [GlyphRaft #8](https://github.com/tribaxat/glyphraft/issues/8) covers them. |
 | `Context { context }` | The stored context is 0 or above BloodTorch's limit of 4,096. |
 | `Unmapped { index }` | Parameter `index` would be left out or written twice, or a state built in Blood has the wrong number of parameters for its shape. A checkpoint never gives this. |
-| `Adapter`, `DocumentIndex`, `ImportedBase`, `PairedWeights` | The file is a valid BloodTorch file of another kind, which is no model to export. They give the [reasons](#status-line) of the same names, and used to be reported as `Checkpoint`. |
+| `Adapter`, `DocumentIndex`, `ImportedBase`, `PairedWeights` | The file is a valid BloodTorch file of another kind, which is no model to export. They give the [reasons](#status-line) of the same names, and used to be reported as `Checkpoint`. The four variants are new: a Blood caller with an exhaustive `match` on `GgufError` must handle them. |
 
 Files go through `std.sys.IoError`, with `IoKind.Exists` for an existing output. `glyphraft.io_reason(kind, input_gone)` turns one into the reason of the [status line](#status-line), where a full disk is `IoKind.Other` with the code `ENOSPC`. A checkpoint larger than BloodTorch's largest training file is refused as a file error, with status 2, before it is read.
 

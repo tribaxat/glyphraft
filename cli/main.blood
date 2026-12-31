@@ -36,8 +36,10 @@ pub fn main() -> u8 {
         }
         try {
             glyphraft.save_gguf(args[0],args[1])?
-            let size = std.sys.Fs.stat(args[1])?.len
-            report(0,"written",",\"bytes\":$size","")
+            // OUT is complete here, so a failed stat only drops the byte count.
+            let size = try { std.sys.Fs.stat(args[1])?.len } catch { _ => 0 }
+            let detail = if size == 0 { "" } else { ",\"bytes\":$size" }
+            report(0,"written",detail,"")
         } catch {
             glyphraft.GgufError.Checkpoint { at } => report(1,"damaged",",\"at\":$at","refused: damaged or unknown checkpoint at byte $at"),
             glyphraft.GgufError.Memory => report(1,"aux_memory","","refused: auxiliary memory has no llama.cpp equivalent"),
