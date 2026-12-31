@@ -54,6 +54,9 @@ Use these project skills from the active checkout. The linked instructions also 
 - [Setup review](.agents/skills/glyphraft-setup-review/SKILL.md) for instructions, skills, file conventions or verification policy.
 - [Code review](.agents/skills/glyphraft-code-review/SKILL.md) for implementations, build scripts and tests.
 - [Documentation](.agents/skills/glyphraft-docs/SKILL.md) for every change. Update affected guides, commands, examples and contracts in the same change or explain why they remain accurate.
+- [Format change](.agents/skills/glyphraft-format-change/SKILL.md) for a new or changed import or export of safetensors, GPT-2 or GGUF.
+- [Reference compare](.agents/skills/glyphraft-reference-compare/SKILL.md) for a comparison with llama.cpp, transformers or the Python references, here or on another machine.
+- [Failure triage](.agents/skills/glyphraft-failure-triage/SKILL.md) when a build, test or comparison fails, before changing code.
 
 Codex finds the skills in `.agents/skills/`. Claude Code does not look there, so each skill has an entry in `.claude/skills/` with the same name and description that points to the shared file. Edit the instructions only in `.agents/skills/`.
 
