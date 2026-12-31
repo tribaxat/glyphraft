@@ -489,6 +489,7 @@ fn open_index(path: str) -> Index needs { std.sys.Fs } fails { SafetensorsError,
 
 // Tensor `i` of the index, read alone: memory is one payload. The file must not
 // change between `open_index` and this call; a different size is refused.
+// `i` must be below `ix.slots.len()`; a larger index is a bounds failure, not a typed error.
 fn Index.entry(ix: Index, path: str, i: u64) -> Entry needs { std.sys.Fs } fails { SafetensorsError, std.sys.IoError } {
     let r = ix.slots[i]
     let fd = std.sys.Fs.open(path,.Read)?
