@@ -1,0 +1,30 @@
+date: 2027-01-01T07:41:08+01:00
+revision: 0a2c639b3df8bbcea39a06205eb1c4a290cf4cc5
+clean checkout: yes apart from this record folder, which was untracked when this file was written
+
+Name              : AMD Ryzen 7 5700X 8-Core Processor             
+NumberOfCores     : 8
+MaxClockSpeed     : 3401
+CurrentClockSpeed : 3401
+LoadPercentage    : 23
+
+
+Microsoft Windows 11 Pro
+processes by CPU time:
+
+Name                       CPU
+----                       ---
+NordVPN               26286.62
+python                16696.41
+logioptionsplus_agent  4623.47
+explorer               4193.41
+RustDesk               2014.34
+codex                  1580.77
+claude                 1066.88
+nvcontainer             834.36
+claude                  827.50
+RazerAppEngine          818.41
+NVIDIA Overlay          720.91
+NVIDIA Overlay          693.50
+
+

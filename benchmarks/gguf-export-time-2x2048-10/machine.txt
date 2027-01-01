@@ -1,0 +1,6 @@
+date: 2027-01-01, runs between 07:47 and about 09:10 (+01:00)
+revision: 7b7f63e833fea1168515ecd6d8455acb484ca1f1 (work/measure-10-4, protocol commit); clean checkout, record folder untracked while running
+CPU: AMD Ryzen 7 5700X 8-Core Processor, 8 cores, 3401 MHz max and current
+OS: Microsoft Windows 11 Pro
+Blood 0.0.25 (.tools), release build of glyphraft_gguf
+CPU load before each run is in load.txt. Busiest processes by CPU time before the first run (NordVPN, python, logioptionsplus_agent, explorer, RustDesk, codex, claude, nvcontainer) are background software of the machine; the process list with paths is not stored.

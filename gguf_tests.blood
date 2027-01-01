@@ -444,6 +444,22 @@ test "an export never replaces an existing file" {
     }
 }
 
+test "export_gguf returns the bytes that save_gguf writes and refuses a missing checkpoint" {
+    provide { std.sys.Host } {
+    let g = byte_model()
+    let dir = std.r#test.TempDir.with_prefix("glyphraft")?.keep()
+    let checkpoint = std.path.join(dir,"model.bt03")
+    let out = std.path.join(dir,"model.gguf")
+    std.sys.Fs.write(checkpoint,versioned(g,g.init(5),128))?
+    save_gguf(checkpoint,out)?
+    let made = export_gguf(checkpoint)?
+    assert made.0 == std.sys.Fs.read(out)? && made.1 == 0
+    let r = try { export_gguf(std.path.join(dir,"none.bt03"))?; "exported" } catch { std.sys.IoError { .. } => "io", _ => "other" }
+    assert r == "io"
+    std.sys.Fs.remove_tree(dir)?
+    }
+}
+
 test "a model with merges keeps BloodTorch's token IDs and names no pre-tokenizer rule" {
     let g = bloodtorch.GPT { layers: 2, width: 64, vocab: 260 }
     let p = g.init(7)

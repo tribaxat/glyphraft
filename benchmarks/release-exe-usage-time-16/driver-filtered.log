@@ -1,0 +1,38 @@
+two clean builds of 0a2c639b3df8bbcea39a06205eb1c4a290cf4cc5 in different folders give 9dc4d4a9f5d1a9d04c4e7c3494266561434a76e7fbcfa72e9aab61f8ed50677e
+one changed byte (1000) is refused: SHA-256 is 6b7a0047624f345ed816ff29f25f9204731b3168f9bb57ea2899ae78d459d474, the hash file says 9dc4d4a9f5d1a9d04c4e7c3494266561434a76e7fbcfa72e9aab61f8ed50677e
+one changed byte (299007) is refused: SHA-256 is ba8420682840bd7e50c2f17d9d4c681e16a9f45879192380abd742483ce69b80, the hash file says 9dc4d4a9f5d1a9d04c4e7c3494266561434a76e7fbcfa72e9aab61f8ed50677e
+valid control -> {"status":"ok","exit":0,"reason":"written","bytes":538048}
+no arguments -> {"status":"error","exit":2,"reason":"usage"}
+three arguments -> {"status":"error","exit":2,"reason":"usage"}
+existing output -> {"status":"error","exit":2,"reason":"exists"}
+missing-input -> {"status":"error","exit":2,"reason":"missing_input"}
+input-is-a-folder -> {"status":"error","exit":2,"reason":"file_error"}
+missing output folder -> {"status":"error","exit":2,"reason":"file_error"}
+damaged -> {"status":"refused","exit":1,"reason":"damaged","at":466223}
+not-a-checkpoint -> {"status":"refused","exit":1,"reason":"damaged","at":0}
+aux-memory -> {"status":"refused","exit":1,"reason":"aux_memory"}
+duplicate-token -> {"status":"refused","exit":1,"reason":"duplicate_token","first":258,"second":260}
+merges -> {"status":"ok","exit":0,"reason":"written","bytes":539712,"merges":3}
+adapter-readout -> {"status":"refused","exit":1,"reason":"adapter"}
+adapter-json -> {"status":"refused","exit":1,"reason":"adapter"}
+document-index -> {"status":"refused","exit":1,"reason":"document_index"}
+damaged-index -> {"status":"refused","exit":1,"reason":"damaged","at":0}
+imported-base -> {"status":"refused","exit":1,"reason":"imported_base"}
+paired-stub -> {"status":"refused","exit":1,"reason":"visual_parts_missing"}
+text core beside the paired stub -> {"status":"ok","exit":0,"reason":"written","bytes":538048}
+memory budget too small -> {"status":"refused","exit":1,"reason":"not_enough_memory","bytes":2797344}
+memory budget large enough -> {"status":"ok","exit":0,"reason":"written","bytes":538048}
+memory budget not a number -> {"status":"error","exit":2,"reason":"usage"}
+non-ASCII paths -> {"status":"ok","exit":0,"reason":"written","bytes":538048}
+non-ASCII existing output -> {"status":"error","exit":2,"reason":"exists"}
+non-ASCII missing input -> {"status":"error","exit":2,"reason":"missing_input"}
+glyphraft-gguf prints one status line for every case, and no refusal leaves a file
+the notice matches the build inputs: 0.1.0, BloodTorch 0.6.2 (694d7033dfac85b91abb4c4384dd9415a11e2520), Blood 0.0.25, llvm-mingw 20261215, 12 imported libraries
+  found: another BloodTorch commit -> BloodTorch is 0.6.2 (0000000000000000000000000000000000000000) in the notice but 0.6.2 (694d7033dfac85b91abb4c4384dd9415a11e2520) in package.lock
+  found: another GlyphRaft version -> GlyphRaft is 9.9.9 in the notice but 0.1.0 in package.blood
+  found: a library left out -> the exe imports api-ms-win-core-synch-l1-2-0.dll, which the notice does not list
+  found: a library the exe does not import -> the notice lists notadll.dll, which the exe does not import
+  found: an import the notice lacks -> the exe imports extra.dll, which the notice does not list
+  found: a component row removed -> no row for BloodTorch
+WARNING: Components without a verified licence: LLVM toolchain; Microsoft C runtime start-up objects (a -Release run fails)
+no Blood module with a third-party notice is linked (1502 functions scanned)
