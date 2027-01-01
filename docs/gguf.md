@@ -55,7 +55,7 @@ Every run prints one line of JSON to standard output and ends with a line feed. 
 | 2 | `usage` | | Wrong number of arguments, or a memory budget that is not a number. |
 | 2 | `exists` | | `OUT` exists. |
 | 2 | `missing_input` | | `CHECKPOINT` does not exist. |
-| 2 | `disk_full` | | The standard library reported ENOSPC for the write, or Windows reported error 112 or 39, or a write stored fewer bytes than it was given. Injected in the tests, but not tried on a real full disk, which may therefore arrive as another error code and be reported as `file_error`. |
+| 2 | `disk_full` | | The standard library reported ENOSPC for the write, or Windows reported error 112 or 39, or a write stored fewer bytes than it was given. Tested with injected faults only, not on a real full disk. |
 | 2 | `out_of_memory` | | The operating system reported no memory for a file operation. |
 | 2 | `file_error` | | Every other file error: a folder as input, a missing output folder, no permission. |
 

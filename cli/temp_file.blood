@@ -52,14 +52,10 @@ priv fn fail_with(code: u32, path: str) fails { std.sys.IoError } {
 }
 
 // Writes `file` as the new file `out`. It appears only complete and never replaces a file: the bytes
-// go to a delete-on-close file beside it, which is flushed and then hard-linked as `out`.
-fn write_new(out: str, file: [u8]) needs { Kernel, std.sys.Fs } fails { std.sys.IoError } {
-    write_faulty(out,file,0)?
-}
-
-// `write_new` with a fault for the tests in this package, never set by the program: 1 makes the
-// first WriteFile store half of its bytes and report success, 2 and 3 make it fail with
-// ERROR_DISK_FULL (112) and ERROR_HANDLE_DISK_FULL (39). The real calls are used for all else.
+// go to a delete-on-close file beside it, which is flushed and then hard-linked as `out`. `fault` is
+// for the tests in this package and is 0 in the program: 1 makes the first WriteFile store half of
+// its bytes and report success, 2 and 3 make it fail with ERROR_DISK_FULL (112) and
+// ERROR_HANDLE_DISK_FULL (39). The real calls are used for all else.
 priv fn write_faulty(out: str, file: [u8], fault: u64) needs { Kernel, std.sys.Fs } fails { std.sys.IoError } {
     if std.sys.Fs.exists(out)? { fail std.sys.io(std.sys.IoKind.Exists,out) }
     let seed = std.sys.Fs.temp_seed(out)
