@@ -1,0 +1,137 @@
+# Export a generated BloodTorch model to GGUF and compare llama.cpp's predictions with BloodTorch's under the
+# cache and attention settings that gguf.ps1 does not use (F16 caches, flash attention, llama.cpp's own defaults),
+# on the CPU or one named GPU device. Needs the llama.cpp build of verify/gguf/CMakeLists.txt, see docs/gguf.md.
+# No Python. Complements gguf.ps1, which stays the check with FP32 caches and flash attention off.
+#   -LlamaBuild  the build folder. A GPU backend needs a build made with -DGGML_CUDA=ON, -DGGML_VULKAN=ON or -DGGML_METAL=ON.
+#   -Backend     cpu (default), vulkan, cuda or metal. The build folder's CMakeCache.txt must have that backend on.
+#   -Device      a part of the ggml device name, such as Vulkan0, CUDA0 or MTL0. Required for a GPU backend.
+#   -Rows        names of the rows to run, all by default.
+param(
+    [Parameter(Mandatory)][string]$LlamaBuild,
+    [ValidateSet('cpu', 'vulkan', 'cuda', 'metal')][string]$Backend = 'cpu',
+    [string]$Device,
+    [string[]]$Rows,
+    [string]$Tools = "$PSScriptRoot\..\.tools"
+)
+$ErrorActionPreference = 'Stop'
+$Rows = @($Rows | ForEach-Object { $_ -split ',' } | Where-Object { $_ })
+$root = Split-Path -Parent $PSScriptRoot
+$Tools = (Resolve-Path -LiteralPath $Tools).Path
+if ($Backend -ne 'cpu' -and !$Device) { throw "-Device is required for -Backend $Backend" }
+if ($Backend -eq 'cpu' -and $Device) { throw '-Device is for a GPU backend' }
+$logits = Get-ChildItem -LiteralPath $LlamaBuild -Recurse -Filter llama_logits.exe | Select-Object -First 1
+if (!$logits) { throw "llama_logits.exe missing below $LlamaBuild" }
+$cache = Get-Content -LiteralPath (Join-Path $LlamaBuild 'CMakeCache.txt')
+function Cache-Value($Name) { ($cache | Where-Object { $_ -like "${Name}:*" } | Select-Object -First 1) -replace '^[^=]*=', '' }
+if ($Backend -ne 'cpu') {
+    $option = @{ vulkan = 'GGML_VULKAN'; cuda = 'GGML_CUDA'; metal = 'GGML_METAL' }[$Backend]
+    if ((Cache-Value $option) -ne 'ON') { throw "$LlamaBuild was not built with $option=ON" }
+}
+
+# Tolerances, declared before the first comparison and never loosened afterwards. A NaN or an infinity counts as
+# infinitely far. Both greedy continuations of 64 tokens must be identical and hold at least 8 different tokens.
+#  - FP32 caches: 1e-3 absolute, as gguf.ps1. Two FP32 programs sum in different orders. Flash attention adds an
+#    online softmax, which changes the order again but not the precision.
+#  - F16 caches on the CPU: 1e-2. Keys and values rounded to F16 carry a relative error of up to 2^-11 = 4.9e-4 in
+#    every element, and flash attention rounds the queries to F16 as well. The generated model's largest logit is
+#    about 16 (docs/gguf.md), and 4.9e-4 of 16 is 7.8e-3. Adding the 1e-3 of the summation order gives 8.8e-3,
+#    rounded up to 1e-2. The early run with random weights moved a first-position logit by 8.7e-4, with logits far
+#    smaller than 16.
+#  - A GPU: twice the CPU figure for the same cache type, 1e-2 with FP32 caches and 2e-2 with F16 caches. GPU matrix
+#    units may round the FP32 inputs of a product to TF32 or F16, which is the same relative error of 2^-11 in every
+#    product as the F16 caches have, and GPUs use their own exp, tanh and GELU. A device that moves logits further
+#    than this is a finding, not a reason to change the number.
+# The four rows below differ only in the settings. `defaults` sets nothing and takes llama.cpp's own: F16 caches and
+# flash attention on auto, which resolves to on when the device supports it.
+$Gpu = $Backend -ne 'cpu'
+$Fp32Tolerance = if ($Gpu) { '0.01' } else { '0.001' }
+$Fp16Tolerance = if ($Gpu) { '0.02' } else { '0.01' }
+$Rows_ = @(
+    # name, cache type, flash attention, tolerance
+    @{ Name = 'fp32-caches'; Kv = 'f32'; Flash = 'off'; Tolerance = $Fp32Tolerance }
+    @{ Name = 'f16-caches'; Kv = 'f16'; Flash = 'off'; Tolerance = $Fp16Tolerance }
+    @{ Name = 'flash-fp32-caches'; Kv = 'f32'; Flash = 'on'; Tolerance = $Fp32Tolerance }
+    @{ Name = 'flash-f16-caches'; Kv = 'f16'; Flash = 'on'; Tolerance = $Fp16Tolerance }
+    @{ Name = 'defaults'; Kv = 'default'; Flash = 'default'; Tolerance = $Fp16Tolerance }
+)
+if ($Rows) {
+    foreach ($r in $Rows) { if ($Rows_.Name -notcontains $r) { throw "Unknown row $r" } }
+    $Rows_ = @($Rows_ | Where-Object { $Rows -contains $_.Name })
+}
+
+# What to record with every result: the llama.cpp revision, the backend, the device, the driver and the build options.
+$source = Cache-Value 'LLAMA_CPP'
+$revision = if ($source -and (Test-Path -LiteralPath (Join-Path $source '.git'))) { (git -C $source rev-parse HEAD) } else { 'unknown' }
+$options = 'CMAKE_GENERATOR', 'GGML_NATIVE', 'GGML_OPENMP', 'GGML_CPU_REPACK', 'GGML_AVX2', 'GGML_CUDA', 'GGML_VULKAN', 'GGML_METAL', 'GGML_CUDA_FA', 'GGML_BLAS' |
+    ForEach-Object { "$_=$(Cache-Value $_)" }
+"llama.cpp revision $revision"
+"backend $Backend, device $(if ($Device) { $Device } else { 'cpu' })"
+"build options $($options -join ' ') (Release)"
+if ($Gpu) {
+    Get-CimInstance Win32_VideoController | ForEach-Object { "video controller $($_.Name), driver $($_.DriverVersion)" }
+} else {
+    "processor $((Get-CimInstance Win32_Processor | Select-Object -First 1).Name)"
+}
+
+. "$root\scripts\windows.ps1"
+$old = $env:Path, $env:BLOOD_CC, $env:LIB
+$dir = (New-Item -ItemType Directory -Path (Join-Path ([IO.Path]::GetTempPath()) "glyphraft-$([guid]::NewGuid())")).FullName
+$failures = @()
+Push-Location $root
+try {
+    $env:Path = "$Tools\bin;$Tools\llvm\bin;$env:Path"
+    $env:BLOOD_CC = Join-Path $Tools 'llvm\bin\clang-23.exe'
+    $env:LIB = "$msvc\lib\x64;$sdk\ucrt\x64;$sdk\um\x64;$env:LIB"
+    $export = "$dir\glyphraft-gguf.exe"
+    $check = "$dir\ggufcheck.exe"
+    blood build glyphraft_gguf.main --release -o $export
+    if ($LASTEXITCODE) { throw 'Build of glyphraft-gguf failed' }
+    blood build ggufcheck.main --release -o $check
+    if ($LASTEXITCODE) { throw 'Build of ggufcheck failed' }
+    & $check make $dir
+    if ($LASTEXITCODE) { throw 'Generating the models failed' }
+    $model = "$dir\model.gguf"
+    & $export "$dir\model.bt03" $model 2>$null | Out-Null
+    if ($LASTEXITCODE) { throw 'Export failed' }
+    foreach ($mode in 'unordered', 'parallel') {
+        & $check variant $mode $model "$dir\$mode.gguf"
+        if ($LASTEXITCODE) { throw "Writing the $mode copy failed" }
+    }
+
+    # Runs llama.cpp and BloodTorch's comparison on one file. Returns the status of the comparison and its lines, or
+    # status 3 when llama.cpp could not run the file under these settings.
+    function Compare-Model($Row, $Gguf, $Name) {
+        $id = "$($Row.Name)-$Name"
+        $where = if ($Gpu) { $Device } else { 'cpu' }
+        $out = & $logits.FullName $Gguf "$dir\ids.txt" "$dir\$id.f32" "$dir\$id-last.f32" 64 64 "$dir\$id-greedy.txt" $Row.Kv $Row.Flash $where 2>"$dir\$id.log"
+        if ($LASTEXITCODE) { return 3, @("llama.cpp could not run: $(Get-Content "$dir\$id.log" | Select-Object -Last 3)") }
+        $lines = & $check compare "$dir\model.bt03" "$dir\ids.txt" "$dir\$id.f32" "$dir\$id-last.f32" 64 64 "$dir\$id-greedy.txt" $Row.Tolerance
+        $status = $LASTEXITCODE
+        if ($status -gt 1 -or $lines.Count -ne 8) { throw "Comparison of $id could not run" }
+        $device = @($out | Where-Object { $_ -like 'device *' })
+        if ($device.Count -ne 1) { throw "llama_logits named no device for $id" }
+        $log = Get-Content -LiteralPath "$dir\$id.log"
+        $seen = @($log | Where-Object { $_ -match 'flash|KV buffer|offloaded|type_k|type_v' } | ForEach-Object { $_.Trim() })
+        $status, @($device[0]) + @($seen | ForEach-Object { "log $_" }) + @($lines)
+    }
+
+    foreach ($row in $Rows_) {
+        "== row $($row.Name): caches $($row.Kv), flash attention $($row.Flash), tolerance $($row.Tolerance)"
+        $status, $lines = Compare-Model $row $model 'export'
+        $lines | ForEach-Object { "$($row.Name) $_" }
+        if ($status -ne 0) { $failures += "$($row.Name): the export $(if ($status -eq 3) { 'was refused by llama.cpp' } else { 'differs from BloodTorch' })" }
+        foreach ($mode in 'unordered', 'parallel') {
+            $status, $lines = Compare-Model $row "$dir\$mode.gguf" $mode
+            $lines | Where-Object { $_ -notlike 'log *' } | ForEach-Object { "$($row.Name) $mode $_" }
+            if ($status -ne 1) { $failures += "$($row.Name): the $mode copy did not fail the comparison (status $status)" }
+        }
+    }
+    $failures | ForEach-Object { "FAIL: $_" }
+    if ($failures) { throw "$($failures.Count) of the checks failed" }
+    $global:LASTEXITCODE = 0
+    "Every row matches BloodTorch within its tolerance on $Backend, and both wrong copies fail"
+} finally {
+    Pop-Location
+    $env:Path, $env:BLOOD_CC, $env:LIB = $old
+    Remove-Item -LiteralPath $dir -Recurse -Force
+}

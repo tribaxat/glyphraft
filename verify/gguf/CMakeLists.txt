@@ -17,9 +17,10 @@ set(LLAMA_BUILD_TOOLS ON CACHE BOOL "" FORCE)
 set(LLAMA_CURL OFF CACHE BOOL "" FORCE)
 set(LLAMA_OPENSSL OFF CACHE BOOL "" FORCE)
 set(GGML_OPENMP OFF CACHE BOOL "" FORCE)
-set(GGML_METAL OFF CACHE BOOL "" FORCE)
+# GPU backends stay off unless the build asks for them: -DGGML_CUDA=ON, -DGGML_VULKAN=ON or -DGGML_METAL=ON.
+set(GGML_METAL OFF CACHE BOOL "")
 set(GGML_BLAS OFF CACHE BOOL "" FORCE)
-set(GGML_CUDA OFF CACHE BOOL "" FORCE)
+set(GGML_CUDA OFF CACHE BOOL "")
 add_subdirectory("${LLAMA_CPP}" llama.cpp)
 
 add_executable(llama_logits llama_logits.cpp)
