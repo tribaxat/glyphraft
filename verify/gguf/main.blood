@@ -6,7 +6,7 @@ namespace ggufcheck
 //   ggufcheck compare CHECKPOINT IDS LOGITS LAST PROMPT STEPS GREEDY [TOLERANCE [VARIED]]
 //                                            BloodTorch against llama.cpp's output
 //                                            with a TOLERANCE it also prints the largest distance of each eighth of the positions
-//   ggufcheck f16bound CHECKPOINT IDS        the error bound for F16 key and value caches, computed from the model
+//   ggufcheck f16bound CHECKPOINT IDS        heuristic estimate of the F16 key and value cache error, information only
 //                                            (docs/gguf.md#estimate-for-f16-caches)
 //   ggufcheck merges DIR                    a model with learned BPE merges, a checkpoint with
 //                                            two tokens of the same text, one where a word is
@@ -396,8 +396,8 @@ pub fn main() -> u8 {
                 std.sys.Stdio.write_out("${std.json.encode(greedy(s,input,prompt,steps))}\n")?
                 true
             } else if args.len() == 3 && args[0] == "f16bound" {
-                // Prints the error bound of docs/gguf.md#estimate-for-f16-caches: one line per layer with the measured
-                // quantities, one per length of `compare`, and the largest over all positions (the tolerance term).
+                // Prints the heuristic estimate of docs/gguf.md#estimate-for-f16-caches (information only): one line per layer with the measured
+                // quantities, one per length of `compare`, and the largest over all positions.
                 let s = bloodtorch.restore_training(std.sys.Fs.read(args[1])?.view_of(),1,false)?
                 let input = read_ids(std.sys.Fs.read_text(args[2])?)
                 if input.len() == 0 { fail Problem.Usage }

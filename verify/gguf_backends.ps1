@@ -97,14 +97,14 @@ try {
     if ($LASTEXITCODE) { throw 'Build of ggufcheck failed' }
     & $check make $dir
     if ($LASTEXITCODE) { throw 'Generating the models failed' }
-    $boundLines = @(& $check f16bound "$dir\model.bt03" "$dir\ids.txt")
-    if ($LASTEXITCODE) { throw 'The F16 bound could not be computed' }
-    $boundLines
-    $all = @($boundLines | Where-Object { $_ -match '^f16_bound all 256 (\S+)$' })
-    if ($all.Count -ne 1 -or $all[0] -notmatch '^f16_bound all 256 (\S+)$') { throw 'ggufcheck f16bound printed no bound for 256 positions' }
-    $F16Bound = [double]::Parse($Matches[1], [Globalization.CultureInfo]::InvariantCulture)
-    if (!($F16Bound -gt 0) -or [double]::IsInfinity($F16Bound)) { throw "The F16 bound $F16Bound is not a positive number" }
-    "F16 estimate $F16Bound (heuristic, information only, not a tolerance). The F16 rows use the declared tolerance $Fp16Declared"
+    $estimateLines = @(& $check f16bound "$dir\model.bt03" "$dir\ids.txt")
+    if ($LASTEXITCODE) { throw 'The F16 estimate could not be computed' }
+    $estimateLines
+    $all = @($estimateLines | Where-Object { $_ -match '^f16_bound all 256 (\S+)$' })
+    if ($all.Count -ne 1 -or $all[0] -notmatch '^f16_bound all 256 (\S+)$') { throw 'ggufcheck f16bound printed no estimate for 256 positions' }
+    $F16Estimate = [double]::Parse($Matches[1], [Globalization.CultureInfo]::InvariantCulture)
+    if (!($F16Estimate -gt 0) -or [double]::IsInfinity($F16Estimate)) { throw "The F16 estimate $F16Estimate is not a positive number" }
+    "F16 estimate $F16Estimate (heuristic, information only, not a tolerance). The F16 rows use the declared tolerance $Fp16Declared"
     $model = "$dir\model.gguf"
     & $export "$dir\model.bt03" $model 2>$null | Out-Null
     if ($LASTEXITCODE) { throw 'Export failed' }
@@ -145,7 +145,7 @@ try {
             $theirs = ($lines | Where-Object { $_ -like 'greedy llama.cpp *' }) -replace '^greedy llama.cpp ', ''
             $within = $worst -le [double]::Parse($row.Tolerance, [Globalization.CultureInfo]::InvariantCulture)
             "verdict $($row.Name): largest logit distance $worst, tolerance $($row.Tolerance), within: $within, greedy identical: $($ours -eq $theirs)"
-            if ($row.Kv -ne 'f32') { "estimate $($row.Name): $F16Bound, not a tolerance (largest logit distance $worst)" }
+            if ($row.Kv -ne 'f32') { "estimate $($row.Name): $F16Estimate, not a tolerance (largest logit distance $worst)" }
             if (!$within) { $failures += "$($row.Name): a logit moved by $worst, above the tolerance $($row.Tolerance)" }
             if ($ours -ne $theirs) { $failures += "$($row.Name): the greedy continuation differs" }
             if ($status -eq 1 -and $within -and $ours -eq $theirs) { $failures += "$($row.Name): ggufcheck reported a failure that the printed lines do not explain" }
