@@ -14,8 +14,12 @@ priv fn source() -> Source needs { std.sys.Fs } fails { SafetensorsError, std.sy
     }
 }
 
-priv fn Source.model(s: Source) -> Gpt2 fails { ConfigError, TokenizerError, SafetensorsError, WeightError } {
+priv fn parse_source(s: Source) -> Gpt2 fails { ConfigError, TokenizerError, SafetensorsError, WeightError } {
     Gpt2.parse(s.config.view_of(),s.vocab.view_of(),s.merges.view_of(),encode(s.weights)?.view_of())?
+}
+
+priv fn Source.model(s: Source) -> Gpt2 fails { ConfigError, TokenizerError, SafetensorsError, WeightError } {
+    parse_source(s)?
 }
 
 priv fn weight_outcome(s: Source) -> str {

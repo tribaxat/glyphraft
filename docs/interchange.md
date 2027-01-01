@@ -1,0 +1,81 @@
+# Interchange identity fixtures
+
+The four `interchange identity` tests in [interchange_tests.blood](../interchange_tests.blood)
+generate two CPU models in memory. Both have two layers, width 64, two heads,
+260 tokens and a context of 128. They require no model download, Python or
+PyTorch. Use `identity_parameters()` with either of these inputs.
+
+- `identity_source(p,false)` builds the [GPT-2](gpt2.md) configuration, vocabulary,
+  merges and 28 [safetensors](safetensors.md) entries. `parse_source` in
+  [gpt2_tests.blood](../gpt2_tests.blood) imports them through `Gpt2.parse`.
+  BloodTorch reads the resulting BTP1 model. A separate JSON and byte reader checks every exported
+  name, F32 shape, span and payload against the generated entries.
+- `identity_checkpoint(p)` builds a rotary BloodTorch checkpoint using the same
+  parameters up to the position table. The independent reader in
+  [gguf_tests.blood](../gguf_tests.blood) checks all 28 [GGUF](gguf.md#layout)
+  tensors, including the second copy of the tied table and the query and key
+  row permutation. `check_gguf_merged_tokens` checks the token texts, types,
+  ranked merges, boundary IDs and BloodTorch pre-split metadata.
+
+## Expected fingerprints
+
+CRC32 covers little-endian 32-bit words. The tokenizer fingerprint identifies
+the native byte alphabet's extension. The tests check file numbering and
+segmentation separately. The weight fingerprints use native F32 bits before
+any file permutation. All IDs, shapes, parameter bits and greedy choices must
+match exactly. Nonfinite logits fail a continuation probe.
+
+| Input | Words in order | Expected CRC32 |
+| --- | --- | --- |
+| Tokenizer | Vocabulary size, boundary ID, then left and right IDs in merge order, `260 256 97 98 257 99 32 258` | `aeec6f05` |
+| Shared weights | 116,736 parameters through the final norm | `fb7fad42` |
+| GPT-2 weights | Shared weights followed by 128 rows of 64 learned positions | `5faa6784` |
+
+The byte IDs are 0 through 255. The control token is 256. Merges give
+`ab`, `abc` and ` abc` IDs 257, 258 and 259. In the GPT-2 files the control
+token is 259 and the three merges are 256 through 258. The text cases include
+empty input, composed and combining accents, an emoji, repeated spaces, a tab,
+CRLF, trailing space and literal `<|endoftext|>`. The literal yields 13 ordinary
+IDs. For [GGUF with merges](gguf.md#bpe-merges), pass native IDs. The tests
+run inference on the two native states and inspect the GGUF bytes independently.
+They make no claim about llama.cpp tokenizing typed text.
+
+## Positions and continuations
+
+Parameter `i` starts with bits `0x30000000 + i`. Four distinct values make
+the next token predictable. In channel zero the embeddings of 97 and 259
+are −1 and +1, the final norm gain is −2 and learned position 127 adds +2.
+Start with the indicated number of copies of ID 259, then append each greedy
+choice before predicting the next.
+
+| Prompt length | Zero-based prediction rows | Rotary IDs | Learned-position IDs |
+| --- | --- | --- | --- |
+| 1 | 0, 1 | 97, 259 | 97, 259 |
+| 127 | 126, 127 | 97, 259 | 97, 97 |
+| 128 | 127 | 97 | 97 |
+
+The full prompt ends with 259 at row 127. The two-step probe reaches that
+row with 97 instead, exposing the effect of the learned position.
+
+The controls require `Unmapped` for two norm tensors reading the same range,
+`TokenId` for a repeated file ID and `Checkpoint` for a one-byte truncation.
+Skipping a square transpose must change the weight fingerprint and move a
+known element. Replacing the third merge must change the tokenizer fingerprint
+and the IDs for ` abc`. Empty prompts, 129-token prompts, zero steps and
+continuations that would read past row 127 must stop before inference.
+
+## CPU verification
+
+Run from the checkout root after the [Blood session setup](../AGENTS.md#commands).
+
+```powershell
+pwsh -NoProfile -File build.ps1
+.tools\bin\blood.exe test --list
+.tools\bin\blood.exe test -k "interchange identity"
+```
+
+The first coordinator run of `pwsh -NoProfile -File build.ps1` exited 1
+during type checking. Three tests called private methods on `Source` or
+`Walk` from a different file. The tests now use shared functions in the
+files that define those types. The run supplied no revision or test counts.
+The fingerprints and IDs above are expectations pending a fresh CPU run.
