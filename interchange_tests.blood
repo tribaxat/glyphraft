@@ -1,0 +1,240 @@
+namespace glyphraft
+
+// Two 2x64 models share the same native parameter prefix. Only GPT-2 has
+// position rows. The rotary checkpoint has no imported state or tokenizer.
+priv const SHARED_COUNT: u64 = 116736
+priv const IDENTITY_MERGES: [str; 3] = ["a b","ab c","\u{120} abc"]
+
+priv fn identity_graph() -> bloodtorch.GPT { bloodtorch.GPT { layers: 2, width: 64, vocab: 260 } }
+
+priv fn identity_parameters() -> Vec<f32> {
+    let p = Vec.new<f32>()
+    for i in 0..(SHARED_COUNT+128*64) { p.push(std.f32.from_bits((0x30000000+i).to_u32())) }
+    // Unique, tiny weights expose permutations bit for bit. Only channel
+    // zero drives greedy output. The final norm reverses its sign.
+    p[97*64] = -1.0
+    p[259*64] = 1.0
+    p[SHARED_COUNT-128] = -2.0
+    p[SHARED_COUNT+127*64] = 2.0
+    p
+}
+
+priv fn parameter_crc(p: [f32]) -> u32 {
+    let bytes = std.bytes.Bytes.new()
+    for x in p { bytes.push_u32_le(x.to_bits()) }
+    std.hash.crc32(bytes.view_of())
+}
+
+// Fixed byte alphabet, vocabulary size, boundary ID and ranked pairs.
+// File numbering and pre-split policy are checked separately.
+priv fn tokenizer_crc(tok: bloodtorch.Tokenizer) -> u32 {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_u32_le(tok.vocab().to_u32())
+    bytes.push_u32_le(256)
+    for m in tok.merges {
+        bytes.push_u32_le(m.left.to_u32())
+        bytes.push_u32_le(m.right.to_u32())
+    }
+    std.hash.crc32(bytes.view_of())
+}
+
+// File ID -> native ID, independently of Bpe and the alphabet generator.
+priv fn identity_order() -> Vec<u64> {
+    let ids = Vec.new<u64>()
+    for printable in [true,false] {
+        for b in 0..256u64 {
+            let keep = (b >= 33 && b <= 126) || (b >= 161 && b <= 172) || b >= 174
+            if keep == printable { ids.push(b) }
+        }
+    }
+    for id in [257u64,258,259,256] { ids.push(id) }
+    ids
+}
+
+priv fn identity_entry(name: str, shape: [u64], values: [f32]) -> Entry {
+    let data = std.bytes.Bytes.new()
+    for x in values { data.push_u32_le(x.to_bits()) }
+    Entry { name: "transformer.$name", dtype: .F32, shape: shape.to_vec(), data: std.bytes.Bytes.into_vec(move data) }
+}
+
+// Build the safetensors inputs from the native offsets without using the
+// package's weight list, swap flags or export. The square fault keeps its shape.
+priv fn identity_source(p: [f32], wrong_square: bool) -> Source {
+    let g = identity_graph()
+    let entries = Vec.new<Entry>()
+    let table = Vec.new<f32>()
+    for id in identity_order() {
+        for k in 0..64u64 { table.push(p[id*64+k]) }
+    }
+    entries.push(identity_entry("wte.weight",[260,64],table))
+    entries.push(identity_entry("wpe.weight",[128,64],p[SHARED_COUNT..p.len()]))
+    for i in 0..g.layers {
+        let b = g.block(i)
+        for norm in [("ln_1",b.n1),("ln_2",b.n2)] {
+            let at = norm.1
+            entries.push(identity_entry("h.$i.${norm.0}.weight",[64],p[at..(at+64)]))
+            entries.push(identity_entry("h.$i.${norm.0}.bias",[64],p[(at+64)..(at+128)]))
+        }
+        for dense in [("attn.c_attn",b.qkv),("attn.c_proj",b.out),("mlp.c_fc",b.up),("mlp.c_proj",b.down)] {
+            let d = dense.1
+            let matrix = Vec.new<f32>()
+            for input in 0..d.inputs {
+                for output in 0..d.outputs {
+                    let k = if wrong_square && i == 1 && dense.0 == "attn.c_proj" {
+                        input*d.outputs+output
+                    } else { output*d.inputs+input }
+                    matrix.push(p[d.offset+k])
+                }
+            }
+            let bias = d.offset+d.inputs*d.outputs
+            entries.push(identity_entry("h.$i.${dense.0}.weight",[d.inputs,d.outputs],matrix))
+            entries.push(identity_entry("h.$i.${dense.0}.bias",[d.outputs],p[bias..(bias+d.outputs)]))
+        }
+    }
+    entries.push(identity_entry("ln_f.weight",[64],p[(SHARED_COUNT-128)..(SHARED_COUNT-64)]))
+    entries.push(identity_entry("ln_f.bias",[64],p[(SHARED_COUNT-64)..SHARED_COUNT]))
+    let f = bpe_files(IDENTITY_MERGES,false)
+    Source {
+        config: std.bytes.of_str("{\"model_type\":\"gpt2\",\"n_layer\":2,\"n_embd\":64,\"n_head\":2,\"n_positions\":128,\"vocab_size\":260,\"bos_token_id\":259,\"eos_token_id\":259}")
+        vocab: std.bytes.of_str(f.vocab)
+        merges: std.bytes.of_str(f.merges)
+        weights: Safetensors { entries, metadata: Vec.new<Pair>() }
+    }
+}
+
+priv fn identity_checkpoint(p: [f32]) -> Vec<u8> {
+    let ranks = pairs([(97,98),(257,99),(32,258)])
+    merged(identity_graph(),ranks.view_of(),p[0..SHARED_COUNT],128)
+}
+
+priv fn identity_text(tok: bloodtorch.Tokenizer, text: str, ids: [u64]) needs { std.test.Asserts } {
+    let got = tok.encode(text)
+    if got.view_of() != ids { std.test.fail_msg("unexpected IDs for ${std.json.encode(text)}") }
+}
+
+priv fn check_identity_tokens(tok: bloodtorch.Tokenizer) needs { std.test.Asserts } {
+    assert tokenizer_crc(tok) == 0xaeec6f05u32
+    assert tok.encode("") == Vec.new<u64>()
+    identity_text(tok,"ab abc",[257,259])
+    identity_text(tok,"  abc\tabc\r\n ",[32,259,9,258,13,10,32])
+    identity_text(tok,"\u{e9} e\u{301} \u{1f600}",[195,169,32,101,204,129,32,240,159,152,128])
+    identity_text(tok,"<|endoftext|>",[60,124,101,110,100,111,102,116,101,120,116,124,62])
+}
+
+// The prompt ends in " abc". Predict at zero-based positions 0, 1 and
+// 126, 127. Only the learned row 127 changes -1 to +1 before the final norm.
+priv fn identity_continuation(s: bloodtorch.TrainingState, length: u64, steps: u64) -> Option<Vec<u64>> {
+    if length == 0 || length > 128 || steps == 0 || steps > 129-length { return .None }
+    let ids = Vec.filled<u64>(length,259)
+    let got = Vec.new<u64>()
+    for _ in 0..steps {
+        let n = ids.len()
+        let out = s.g.forward(s.p,ids,n)
+        for score in out.logits { if !std.f32.is_finite(score) { return .None } }
+        let rng = bloodtorch.Random { state: 1 }
+        let next = bloodtorch.draw_token(mut out.logits,(n-1)*260,260,0.0,mut rng)
+        ids.push(next)
+        got.push(next)
+    }
+    .Some(got)
+}
+
+priv fn check_identity_probes(s: bloodtorch.TrainingState, last: u64) needs { std.test.Asserts } {
+    check_identity_tokens(s.tok)
+    assert (identity_continuation(s,1,2) ?? Vec.new<u64>()) == [97u64,259].to_vec()
+    assert (identity_continuation(s,127,2) ?? Vec.new<u64>()) == [97u64,last].to_vec()
+    assert !identity_continuation(s,0,1).is_some()
+    assert !identity_continuation(s,127,3).is_some()
+}
+
+// Walk the exported header directly. No decode, layout or weight mapping
+// from the package is used to locate the expected tensor bytes.
+test "interchange identity covers safetensors and frozen native weights" {
+    let p = identity_parameters()
+    let src = identity_source(p,false)
+    let m = src.model()?
+    let state = bloodtorch.frozen_model(m.btp1().view_of(),7)?
+    assert state.tok.external && state.g.absolute_head == 32
+    assert state.p.len() == 124928 && parameter_crc(state.p) == 0x5faa6784u32
+    assert same_bits(state.p,p)
+    assert m.tokenizer.from_file() == identity_order()
+    assert m.tokenizer.to_file(m.tokenizer.encode("ab abc")) == [256u64,258].to_vec()
+    assert m.tokenizer.file_ids[256] == 259
+    check_identity_probes(state,97)
+
+    let bytes = encode(m.tensors())?
+    let reader = std.bytes.Reader.new(bytes.view_of())
+    let size = reader.u64_le() ?? 0
+    assert size > 0 && size <= reader.remaining()
+    let base = 8+size
+    let doc = std.json.Doc.parse_bytes(bytes[8..base])?
+    let root = doc.root()
+    assert src.weights.entries.len() == 28 && root.len() == 29 && root.get("__metadata__").is_some()
+    assert bytes.len() == base+4*p.len()
+    for e in src.weights.entries {
+        let .Some(item) = root.get(e.name) else { std.test.fail_msg("missing ${e.name}"); continue }
+        let .Some(dtype) = item.get("dtype") else { std.test.fail_msg("no type for ${e.name}"); continue }
+        assert (dtype.as_str() ?? "") == "F32" && numbers(item,"shape") == e.shape
+        let span = numbers(item,"data_offsets")
+        assert span.len() == 2 && span[0] <= span[1] && span[1] <= bytes.len()-base
+        assert bytes[(base+span[0])..(base+span[1])] == e.data.view_of()
+    }
+}
+
+test "interchange identity covers the rotary checkpoint and GGUF token and tensor tables" {
+    let p = identity_parameters()
+    let checkpoint = identity_checkpoint(p)
+    let state = bloodtorch.restore_training(checkpoint.view_of(),7,false)?
+    assert !state.tok.external && state.g.absolute_head == 0
+    assert state.p.len() == SHARED_COUNT && parameter_crc(state.p) == 0xfb7fad42u32
+    assert same_bits(state.p,p[0..SHARED_COUNT])
+    check_identity_probes(state,259)
+
+    let file = gguf_checkpoint(checkpoint.view_of())?
+    let w = walk(file.view_of())
+    check_gguf_tensors(identity_graph(),p[0..SHARED_COUNT],file,w,128)
+    assert w.infos.len() == 28
+    assert w.typed("tokenizer.ggml.bos_token_id",4) == 256 && w.typed("tokenizer.ggml.eos_token_id",4) == 256
+    assert !w.has("tokenizer.ggml.pre") && w.typed("glyphraft.tokenizer.typed_text",7) == 0
+    let tokens = w.keys[w.index("tokenizer.ggml.tokens")]
+    let types = w.keys[w.index("tokenizer.ggml.token_type")]
+    let ranks = w.keys[w.index("tokenizer.ggml.merges")]
+    let want = printable_bytes()
+    for name in ["<|endoftext|>","ab","abc","\u{120}abc"] { want.push(std.bytes.of_str(name)) }
+    assert tokens.kind == 9 && tokens.element == 8 && tokens.items == want
+    assert types.kind == 9 && types.element == 5 && types.numbers.len() == 260
+    for i in 0..260u64 { assert types.numbers[i] == (if i == 256 { 3u64 } else { 1u64 }) }
+    assert ranks.kind == 9 && ranks.element == 8 && ranks.items.len() == 3
+    for i in 0..3u64 { assert ranks.items[i] == std.bytes.of_str(IDENTITY_MERGES[i]) }
+}
+
+test "interchange identity detects a duplicate mapping and a missed square transpose" {
+    let g = identity_graph()
+    let all = gguf_pieces(g)
+    check_mapping(g,all)?
+    // Two norm vectors of equal length now read the same parameters.
+    all[2].at = all[1].at
+    let first = try { check_mapping(g,all)?; std.u64.MAX } catch {
+        GgufError.Unmapped { index } => index, _ => std.u64.MAX,
+    }
+    assert first == g.vocab*g.width
+
+    let p = identity_parameters()
+    assert same_bits(identity_source(p,false).model()?.state.p,p)
+    let bad = identity_source(p,true).model()?
+    assert bad.state.p.len() == p.len() && parameter_crc(bad.state.p) != parameter_crc(p)
+    let at = g.block(1).out.offset
+    assert bad.state.p[at+1].to_bits() == p[at+64].to_bits() && !same_bits(bad.state.p,p)
+}
+
+test "interchange identity detects a changed tokenizer and invalid checkpoint length" {
+    let files = bpe_files(IDENTITY_MERGES,false)
+    let original = read_files(files,259)?
+    bpe_case("duplicate file ID",Files { vocab: files.vocab.replace("\"abc\":257","\"abc\":256"), ..files.clone() },"TokenId abc")
+    let changed = read_files(bpe_files(["a b","ab c","a a"],false),259)?
+    assert original.file_ids == changed.file_ids && tokenizer_crc(original.native) != tokenizer_crc(changed.native)
+    assert original.encode(" abc") == [259u64].to_vec() && changed.encode(" abc") == [32u64,258].to_vec()
+    let good = identity_checkpoint(identity_parameters())
+    assert refusal(good.view_of()) == "ok"
+    assert refusal(good[0..(good.len()-1)]) == "Checkpoint"
+}
