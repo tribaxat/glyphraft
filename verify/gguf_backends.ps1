@@ -111,7 +111,7 @@ try {
         $device = @($out | Where-Object { $_ -like 'device *' })
         if ($device.Count -ne 1) { throw "llama_logits named no device for $id" }
         $log = Get-Content -LiteralPath "$dir\$id.log"
-        $seen = @($log | Where-Object { $_ -match 'flash|KV buffer|offloaded|type_k|type_v' } | ForEach-Object { $_.Trim() })
+        $seen = @($log | Where-Object { $_ -match 'flash_attn +=|Flash Attention|KV buffer size|offloaded' } | ForEach-Object { $_.Trim() -replace ' +',' ' } | Select-Object -Unique)
         $status, @($device[0]) + @($seen | ForEach-Object { "log $_" }) + @($lines)
     }
 
@@ -119,8 +119,17 @@ try {
         "== row $($row.Name): caches $($row.Kv), flash attention $($row.Flash), tolerance $($row.Tolerance)"
         $status, $lines = Compare-Model $row $model 'export'
         $lines | ForEach-Object { "$($row.Name) $_" }
-        if ($status -ne 0) { $failures += "$($row.Name): the export $(if ($status -eq 3) { 'was refused by llama.cpp' } else { 'differs from BloodTorch' })" }
-        foreach ($mode in 'unordered', 'parallel') {
+        if ($status -eq 3) { $failures += "$($row.Name): llama.cpp refused the export under these settings" }
+        else {
+            # The verdict in two parts: every logit within the tolerance, and the same greedy continuation.
+            $worst = ($lines | ForEach-Object { if ($_ -match 'max_logit_diff (\S+)') { [double]$Matches[1] } } | Measure-Object -Maximum).Maximum
+            $ours = ($lines | Where-Object { $_ -like 'greedy bloodtorch *' }) -replace '^greedy bloodtorch ', ''
+            $theirs = ($lines | Where-Object { $_ -like 'greedy llama.cpp *' }) -replace '^greedy llama.cpp ', ''
+            $within = $worst -le [double]$row.Tolerance
+            "verdict $($row.Name): largest logit distance $worst, tolerance $($row.Tolerance), within: $within, greedy identical: $($ours -eq $theirs)"
+            if (!$within) { $failures += "$($row.Name): a logit moved by $worst, above the tolerance $($row.Tolerance)" }
+            if ($ours -ne $theirs) { $failures += "$($row.Name): the greedy continuation differs" }
+        }        foreach ($mode in 'unordered', 'parallel') {
             $status, $lines = Compare-Model $row "$dir\$mode.gguf" $mode
             $lines | Where-Object { $_ -notlike 'log *' } | ForEach-Object { "$($row.Name) $mode $_" }
             if ($status -ne 1) { $failures += "$($row.Name): the $mode copy did not fail the comparison (status $status)" }
