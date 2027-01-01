@@ -43,7 +43,7 @@ Each step needs the owner's yes. Nothing here is automatic.
 1. Merge the work to `main` and wait for CI.
 2. Run `verify/release_exe.ps1 -Release` on the release commit. It fails until every component of the notice is verified. Its IR scan sees only function names of Blood modules with a notice, not data tables or other code, so also read Blood's own notice list for the pinned version before the yes.
 3. Tag the commit: `git tag -a vX.Y.Z -m "glyphraft-gguf vX.Y.Z"` and `git push origin vX.Y.Z`.
-4. Build from the tag: `verify/release_exe.ps1 -Ref vX.Y.Z -Release -Time`. Use the files and `release-notes.md` from `-Out`. A run without `-Time` writes "not measured" as the usage-line time; only this run gives the final value.
+4. Build from the tag: `verify/release_exe.ps1 -Ref vX.Y.Z -Release -Time`. A preliminary run on an untagged commit gave 10 ms (11 starts, [record](../benchmarks/release-exe-usage-time-16/README.md)). Use the files and `release-notes.md` from `-Out`. A run without `-Time` writes "not measured" as the usage-line time; only this run gives the final value.
 5. `gh release create vX.Y.Z runs\release\glyphraft-gguf.exe runs\release\glyphraft-gguf.exe.sha256 runs\release\THIRD-PARTY-NOTICES.md --title "glyphraft-gguf vX.Y.Z" --notes-file runs\release\release-notes.md`.
 
 A host checks a download with `(Get-FileHash -Algorithm SHA256 glyphraft-gguf.exe).Hash` against the `.sha256` file.
