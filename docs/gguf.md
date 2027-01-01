@@ -47,7 +47,7 @@ Every run prints one line of JSON to standard output and ends with a line feed. 
 | 1 | `duplicate_token` | `first`, `second`, the token numbers | Two tokens have the same text, which llama.cpp does not accept. |
 | 1 | `context` | `context` | The stored context is 0 or above 4,096. |
 | 1 | `unmapped` | `index` | A parameter has no tensor. |
-| 1 | `adapter` | | The file is an adapter: a translation readout (`BTA1` with at least one payload byte) or a rank-four adapter in JSON text (a valid object with `rank` 4, and with a non-empty `model_type` other than `"unknown"` when that key is present). Other JSON text is `damaged`. |
+| 1 | `adapter` | | The file is an adapter: a translation readout (`BTA1` with at least one payload byte) or a rank-four adapter in JSON text (a valid object with `rank` 4, and with a `model_type` value from the supported list `bloodtorch-adapter` when that key is present). Other JSON text, including an unrecognized `model_type`, is `damaged`. |
 | 1 | `document_index` | | The file is a BloodTorch external document index that passes its own checks. |
 | 1 | `imported_base` | | The file is a frozen imported base (`BTP1`), which has absolute positions and a GPT-2 vocabulary. |
 | 1 | `visual_parts_missing` | | The file is a paired text and visual checkpoint (tag `BTV1`). Only its text core could be exported, and that is a separate file. |
@@ -59,7 +59,7 @@ Every run prints one line of JSON to standard output and ends with a line feed. 
 | 2 | `out_of_memory` | | The operating system reported no memory for a file operation. |
 | 2 | `file_error` | | Every other file error: a folder as input, a missing output folder, no permission. |
 
-The keys, the status values and the reasons are a contract for callers in other languages, like the exit statuses. A reason never changes its meaning, and a new reason gets a new name. A damaged checkpoint that merely resembles another kind (an index with one wrong checksum word) is `damaged`. A file is told apart by the tags `BTP1`, `BTA1` and `BTV1` in its first bytes, for a JSON adapter by its metadata, and for an index by its first word 1 and BloodTorch's own checks. `BTA1` requires at least one byte of payload past the tag: a file that is only the four tag bytes is not a confirmed adapter and inspects as `damaged`. JSON text is an adapter only when it starts with `{`, is at most 64 MiB, parses completely as one object of at most 16 levels, has exactly one top-level `rank` that is the number 4, and, when a top-level `model_type` is present, has exactly one such key whose value is a non-empty string other than the sentinel `"unknown"`. Malformed or unrelated JSON, such as `{"model_type":"unknown"}` with or without a `rank`, is `damaged`. Other keys are not checked, so an unrelated object with `rank` 4 and no `model_type` still counts as an adapter. The rule was written without BloodTorch's adapter writer at hand and tested on generated text only, not on a file BloodTorch wrote. The tag `BTV1` is reserved here. BloodTorch v0.6.2 writes no paired checkpoint, so only a placeholder file has been refused with it, and the tag follows BloodTorch's format once that exists.
+The keys, the status values and the reasons are a contract for callers in other languages, like the exit statuses. A reason never changes its meaning, and a new reason gets a new name. A damaged checkpoint that merely resembles another kind (an index with one wrong checksum word) is `damaged`. A file is told apart by the tags `BTP1`, `BTA1` and `BTV1` in its first bytes, for a JSON adapter by its metadata, and for an index by its first word 1 and BloodTorch's own checks. `BTA1` requires at least one byte of payload past the tag: a file that is only the four tag bytes is not a confirmed adapter and inspects as `damaged`. JSON text is an adapter only when it starts with `{`, is at most 64 MiB, parses completely as one object of at most 16 levels, has exactly one top-level `rank` that is the number 4, and, when a top-level `model_type` is present, has exactly one such key whose value matches one of the supported adapter identities (currently only `"bloodtorch-adapter"`, case sensitive). Malformed or unrelated JSON, such as `{"model_type":"unknown"}` with or without a `rank`, `{"model_type":"unrecognized-arch","rank":4}` or any other identity outside the list, is `damaged`: a new identity is data, not a silent `separate_adapter`. Other keys are not checked, so an unrelated object with `rank` 4 and no `model_type` still counts as an adapter. The rule was written without BloodTorch's adapter writer at hand and tested on generated text only, not on a file BloodTorch wrote. The tag `BTV1` is reserved here. BloodTorch v0.6.2 writes no paired checkpoint, so only a placeholder file has been refused with it, and the tag follows BloodTorch's format once that exists.
 
 ### Memory
 
@@ -97,16 +97,16 @@ The tests beside the source build a manifest, then walk the GGUF bytes with an i
 
 Every manifest test has `inspect` in its name. After the session setup in the [root guide](../AGENTS.md), `.tools\bin\blood.exe test -k inspect` runs these eight tests alone.
 
-**Recorded run.** GlyphRaft `4295dd17592d4fa1473749b12189bb995499837c`, BloodTorch v0.6.2:
+**Recorded run.** GlyphRaft `a8436e797358dc0a9dc0cbef4fcb352b2264cedd`, BloodTorch v0.6.2:
 
-- `pwsh -NoProfile -File build.ps1`, exit 0: `ok listed=0 picked=105 executed=105 passed=105 failed=0 skipped=0 refused=0`.
-- The focused tests, run by the coordinator's own script (`focused-tests.ps1 inspect consent companion stored_context`, not in this repository), exit 0: `ok listed=0 picked=7 executed=7 passed=7 failed=0 skipped=0 refused=0`.
+- `pwsh -NoProfile -File build.ps1`, exit 0: `ok listed=0 picked=106 executed=106 passed=106 failed=0 skipped=0 refused=0`.
+- The focused tests, run by the coordinator's own script (`focused-tests.ps1 inspect consent companion stored_context`, not in this repository), exit 0: `ok listed=0 picked=8 executed=8 passed=8 failed=0 skipped=0 refused=0`.
 
 What the run covers:
 
 - **Fixtures.** Generated in `gguf_tests.blood`, no files: models of 2 layers and width 64 with the fixed seeds 3, 5, 7 and 9, vocabulary 257, 260 (3 merges) and 261 (4 merges, two with the same text), an external index without rows, and stubs with the tags `BTP1`, `BTA1` and `BTV1`.
 - **Tolerances.** None. Every manifest check is an exact comparison.
-- **Failures.** None in this run. A later review found that this revision took any file of at least four bytes that starts with `{` for an adapter, also `{"model_type":"unknown"}`. The metadata check and its test, the eighth, were added after the run, so it does not cover them. A second review on top of that found that a bare `rank` of 4 still matched even next to `"model_type":"unknown"`, and that the four tag bytes of `BTA1` without a payload were treated as a translation readout; both now inspect as `damaged`, with counterexamples in `gguf_tests.blood` and no recorded run yet.
+- **Failures.** None in this run. A later review found that this revision took any nonempty `model_type` other than `"unknown"` for a confirmed adapter, so `{"model_type":"unrecognized-arch","rank":4}` inspected as `separate_adapter`. The JSON adapter rule now whitelists the supported identities (currently `bloodtorch-adapter`); every other identity inspects and refuses as `damaged`, with counterexamples in `gguf_tests.blood` and a new CLI refusal test in `cli/write_tests.blood`. No recorded run yet covers these changes.
 
 ## Layout
 

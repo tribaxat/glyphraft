@@ -599,6 +599,10 @@ test "files that are not a model are refused by kind, and a damaged model is sti
     // A BTA1 tag with no payload and the "unknown" JSON sentinel are not adapters.
     assert refusal(tagged("BTA1",0).view_of()) == "Checkpoint"
     assert refusal(std.bytes.of_str("{\"model_type\":\"unknown\",\"rank\":4}").view_of()) == "Checkpoint"
+    // An unrecognized adapter identity is not confirmed: no silent "separate_adapter".
+    assert refusal(std.bytes.of_str("{\"model_type\":\"unrecognized-arch\",\"rank\":4}").view_of()) == "Checkpoint"
+    // The one supported identity still reads as an adapter.
+    assert refusal(std.bytes.of_str("{\"model_type\":\"bloodtorch-adapter\",\"rank\":4}").view_of()) == "Adapter"
 }
 
 test "a full disk leaves no export and no temporary file, and has its own reason" {
@@ -872,9 +876,10 @@ test "JSON text inspects as an adapter only with valid rank-four metadata" {
         assert m.component("separate_adapter").present && !m.component("separate_adapter").exported
         assert refusal(bytes.view_of()) == "Adapter"
     }
-    // Unrelated objects, the "unknown" sentinel or an empty model_type next to a valid rank, a wrong-typed
-    // model_type, another or repeated rank, a rank of the wrong type or place, and malformed text.
-    for text in ["{\"model_type\":\"unknown\"}","{\"model_type\":\"unknown\",\"rank\":4}","{\"model_type\":\"\",\"rank\":4}","{\"model_type\":4,\"rank\":4}","{\"model_type\":\"bloodtorch-adapter\",\"model_type\":\"bloodtorch-adapter\",\"rank\":4}","{\"a\":1}","{\"rank\":8}","{\"rank\":\"4\"}","{\"rank\":null}","{\"rank\":4,\"rank\":4}","{\"adapter\":{\"rank\":4}}","{\"rank\":4","{\"rank\":4}{","{rank:4}","{{{{"] {
+    // Unrelated objects, the "unknown" sentinel or an empty model_type next to a valid rank, an
+    // unrecognized identity (the counterexample from the prior review), a wrong-typed model_type,
+    // another or repeated rank, a rank of the wrong type or place, and malformed text.
+    for text in ["{\"model_type\":\"unknown\"}","{\"model_type\":\"unknown\",\"rank\":4}","{\"model_type\":\"\",\"rank\":4}","{\"model_type\":\"unrecognized-arch\",\"rank\":4}","{\"model_type\":\"gpt2\",\"rank\":4}","{\"model_type\":\"BLOODTORCH-ADAPTER\",\"rank\":4}","{\"model_type\":4,\"rank\":4}","{\"model_type\":\"bloodtorch-adapter\",\"model_type\":\"bloodtorch-adapter\",\"rank\":4}","{\"a\":1}","{\"rank\":8}","{\"rank\":\"4\"}","{\"rank\":null}","{\"rank\":4,\"rank\":4}","{\"adapter\":{\"rank\":4}}","{\"rank\":4","{\"rank\":4}{","{rank:4}","{{{{"] {
         let bytes = std.bytes.of_str(text)
         let m = compatibility(bytes.view_of(),no_request())
         assert_components_complete(m)
@@ -929,4 +934,14 @@ test "corrupted metadata and an unknown architecture inspect as damaged and list
     assert unknown_json.source_kind == "damaged" && unknown_json.reason == "damaged"
     assert !unknown_json.component("separate_adapter").present
     assert_components_complete(unknown_json)
+    // An unrecognized adapter identity next to a valid rank also inspects as damaged, never as a
+    // silent separate_adapter. A host-declared companion stays listed, not silently dropped.
+    let bogus = std.bytes.of_str("{\"model_type\":\"unrecognized-arch\",\"rank\":4}")
+    let bogus_m = compatibility(bogus.view_of(),no_request())
+    assert bogus_m.source_kind == "damaged" && bogus_m.reason == "damaged" && bogus_m.verdict == Verdict.Unsupported
+    assert !bogus_m.component("separate_adapter").present && !bogus_m.component("separate_adapter").exported
+    assert_components_complete(bogus_m)
+    let bogus_declared = compatibility(bogus.view_of(),CompatibilityRequest { accept_base_only: true, separate_adapter: true })
+    assert bogus_declared.source_kind == "damaged" && bogus_declared.verdict == Verdict.Unsupported
+    assert bogus_declared.component("separate_adapter").present && !bogus_declared.component("separate_adapter").exported
 }

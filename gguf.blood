@@ -285,10 +285,22 @@ priv fn is_bta1(bytes: [u8]) -> bool {
 // The longest JSON text that is parsed to recognize an adapter.
 priv const MAX_ADAPTER_JSON: u64 = 67108864
 
+// Adapter identities the converter recognizes in the `model_type` key of a rank-four JSON
+// adapter. A text outside this list is data, not a confirmed adapter: the file inspects
+// and refuses as `damaged`, so a new identity never silently becomes "separate_adapter".
+// Grow this list alongside BloodTorch's adapter writer; never drop an entry.
+priv const SUPPORTED_ADAPTER_IDENTITIES: [str; 1] = ["bloodtorch-adapter"]
+
+priv fn is_supported_adapter_identity(text: str) -> bool {
+    for name in SUPPORTED_ADAPTER_IDENTITIES { if text == name { return true } }
+    false
+}
+
 // True for the JSON text of a rank-four adapter: one valid object with exactly one top-level
-// `rank` that is the number 4 and, when a `model_type` key is present, a non-empty string
-// value that is not the sentinel "unknown". The sentinel and a missing identity are not
-// confirmed as an adapter; they are damaged. Other keys are not checked.
+// `rank` that is the number 4 and, when a `model_type` key is present, a string value from
+// `SUPPORTED_ADAPTER_IDENTITIES`. The "unknown" sentinel, an empty string, an unrecognized
+// identity or a missing identity are not confirmed as an adapter; they are damaged. Other
+// keys are not checked.
 priv fn is_json_adapter(bytes: [u8]) -> bool {
     if bytes.len() == 0 || bytes.len() > MAX_ADAPTER_JSON || bytes[0] != 0x7b { return false }
     let doc = try { std.json.Doc.parse_bytes_with(bytes,std.json.ParseOptions { max_depth: 16, surrogates: .Reject })? } catch { _ => return false }
@@ -307,7 +319,7 @@ priv fn is_json_adapter(bytes: [u8]) -> bool {
         } else if key == "model_type" {
             model_types = model_types+1
             let text = f.value.as_str() ?? ""
-            identified = !text.is_empty() && text != "unknown"
+            identified = is_supported_adapter_identity(text)
         }
     }
     ranks == 1 && four && (model_types == 0 || (model_types == 1 && identified))

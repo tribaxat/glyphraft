@@ -18,6 +18,65 @@ priv fn outcome_of(checkpoint: str, out: str, fault: u64) -> (u8, str) needs { K
     (r.0, r.1)
 }
 
+// A BTA1 file with at least one payload byte is a translation readout adapter.
+priv fn adapter_bta1() -> Vec<u8> {
+    let b = Vec.new<u8>()
+    for k in 0..4 { b.push(std.bytes.of_str("BTA1")[k]) }
+    for _ in 0..8 { b.push(0u8) }
+    b
+}
+
+test "the CLI refuses a BTA1 readout and a supported JSON adapter as adapter, and refuses an unrecognized or unknown JSON identity as damaged" {
+    provide { std.sys.Host, Kernel } {
+        let dir = std.r#test.TempDir.with_prefix("glyphraft")?.keep()
+        let out = std.path.join(dir,"out.gguf")
+        // The valid checkpoint still writes, as a control for the refusal paths below.
+        let ok_checkpoint = std.path.join(dir,"model.bt03")
+        std.sys.Fs.write(ok_checkpoint,zero_checkpoint())?
+        let ok = outcome_of(ok_checkpoint,out,0)
+        assert ok.0 == 0
+        std.sys.Fs.remove(out)?
+
+        // BTA1 with payload: refused as "adapter".
+        let bta = std.path.join(dir,"readout.bta")
+        std.sys.Fs.write(bta,adapter_bta1())?
+        let r_bta = outcome_of(bta,out,0)
+        assert r_bta.0 == 1 && r_bta.1 == "{\"status\":\"refused\",\"exit\":1,\"reason\":\"adapter\"}\n"
+        assert !std.sys.Fs.exists(out)?
+
+        // JSON with only a valid rank-four object: refused as "adapter".
+        let json_bare = std.path.join(dir,"bare.json")
+        std.sys.Fs.write(json_bare,std.bytes.of_str("{\"rank\":4}"))?
+        let r_bare = outcome_of(json_bare,out,0)
+        assert r_bare.0 == 1 && r_bare.1 == "{\"status\":\"refused\",\"exit\":1,\"reason\":\"adapter\"}\n"
+        assert !std.sys.Fs.exists(out)?
+
+        // JSON with the one supported identity: refused as "adapter".
+        let json_named = std.path.join(dir,"named.json")
+        std.sys.Fs.write(json_named,std.bytes.of_str("{\"model_type\":\"bloodtorch-adapter\",\"rank\":4}"))?
+        let r_named = outcome_of(json_named,out,0)
+        assert r_named.0 == 1 && r_named.1 == "{\"status\":\"refused\",\"exit\":1,\"reason\":\"adapter\"}\n"
+        assert !std.sys.Fs.exists(out)?
+
+        // Counterexample from the prior review: an unrecognized identity is never silently
+        // an adapter. The CLI refuses it as "damaged", with status 1 and exit 1.
+        let bogus = std.path.join(dir,"bogus.json")
+        std.sys.Fs.write(bogus,std.bytes.of_str("{\"model_type\":\"unrecognized-arch\",\"rank\":4}"))?
+        let r_bogus = outcome_of(bogus,out,0)
+        assert r_bogus.0 == 1 && r_bogus.1 == "{\"status\":\"refused\",\"exit\":1,\"reason\":\"damaged\",\"at\":0}\n"
+        assert !std.sys.Fs.exists(out)?
+
+        // The "unknown" sentinel next to a valid rank is also damaged, not an adapter.
+        let unknown = std.path.join(dir,"unknown.json")
+        std.sys.Fs.write(unknown,std.bytes.of_str("{\"model_type\":\"unknown\",\"rank\":4}"))?
+        let r_unknown = outcome_of(unknown,out,0)
+        assert r_unknown.0 == 1 && r_unknown.1 == "{\"status\":\"refused\",\"exit\":1,\"reason\":\"damaged\",\"at\":0}\n"
+        assert !std.sys.Fs.exists(out)?
+
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
 test "a full disk or a short write in the program's write gives the disk_full status line and leaves no output" {
     provide { std.sys.Host, Kernel } {
         let dir = std.r#test.TempDir.with_prefix("glyphraft")?.keep()
