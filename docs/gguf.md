@@ -258,11 +258,13 @@ GPU backends, status on 1 January 2027:
 | Backend | Planned device | Status | What is needed |
 | --- | --- | --- | --- |
 | CPU | AMD Ryzen 7 5700X | Compared, see above | |
-| Vulkan | NVIDIA GeForce RTX 3090 (driver 32.0.16.2114) | Blocked, not run | The Vulkan SDK (headers and `glslc`), which this machine lacks, then the build with `-DGGML_VULKAN=ON` and `-Device Vulkan0` |
+| Vulkan | NVIDIA GeForce RTX 3090 (driver 32.0.16.2114) | Run on 1 January 2027: all five rows fail the GPU tolerances by 1.6 to 3.5 times, greedy output identical, see below | The Radeon 780M (on the laptop) was not run |
 | CUDA | NVIDIA GeForce RTX 3090 | Blocked, not run | The CUDA Toolkit with `nvcc`, which this machine lacks, then the build with `-DGGML_CUDA=ON` and `-Device CUDA0` |
 | Metal | Apple M1 | Deferred, not run | A Mac, and a build with `-DGGML_METAL=ON`. The owner deferred it behind the other work |
 
-The devices are the ones planned. Record the device name that llama.cpp prints when a row first runs. The GPU tolerances above were declared before any GPU run. The script refuses a GPU backend whose build folder was not configured for it and a CPU-only build given `-Backend vulkan`, `cuda` or `metal`, but the GPU paths of `llama_logits` (the device selection) have not run. Each GPU row must also be read for its log lines, because llama.cpp may refuse a combination such as FP32 caches with flash attention on a given device.
+Result of 1 January 2027 on Vulkan0, the RTX 3090 (Windows driver 32.0.16.2114), llama.cpp `08b5e678` built with `-DGGML_VULKAN=ON`, GlyphRaft `57901f4`, three identical runs: the largest distance over all 256 positions was 3.21e-2 for `fp32-caches` and `f16-caches` (tolerances 1e-2 and 2e-2) and 3.46e-2 for the three rows with flash attention (1e-2, 2e-2, 2e-2), so all five rows fail and the script exits with status 1. The distances at each single length stay at 8.2e-3 or less, the greedy continuation is identical in every row, flash attention with FP32 caches was not refused, and both wrong copies failed. The tolerances stay as declared. Record, protocol and raw output: [benchmarks/gguf-vulkan-rtx3090-9](../benchmarks/gguf-vulkan-rtx3090-9/README.md).
+
+The devices are the ones planned. Record the device name that llama.cpp prints when a row first runs. The GPU tolerances above were declared before any GPU run. The script refuses a GPU backend whose build folder was not configured for it and a CPU-only build given `-Backend vulkan`, `cuda` or `metal`, and the device selection of `llama_logits` ran on Vulkan0 only. CUDA and Metal have not run. Each GPU row must also be read for its log lines, because llama.cpp may refuse a combination such as FP32 caches with flash attention on a given device.
 
 ### BPE merges check
 
