@@ -1,0 +1,226 @@
+namespace quantcheck
+
+// Steps of verify/quantized.ps1, each its own process. Shares no code with the GGUF writer.
+//   quantcheck make DIR                      three generated checkpoints and the token IDs
+//   quantcheck logits CHECKPOINT IDS LOGITS GREEDY PROMPT STEPS
+//                                            BloodTorch's own output, in the format of llama_logits
+//   quantcheck compare CHECKPOINT IDS LOGITS GREEDY PROMPT STEPS TOP1 RELATIVE
+//                                            BloodTorch against a quantized copy in llama.cpp
+@derive(Show)
+enum Problem { Usage }
+
+const CONTEXT: u64 = 256
+const RATE: f32 = 0.003
+const TEXT: str = "The quick brown fox jumps over the lazy dog. Caf\u{e9} na\u{ef}ve \u{3c0} \u{2014} 2026!\n"
+
+// Byte-level models trained briefly on TEXT, so that their predictions are confident
+// and every bias and norm has left its starting value.
+fn model(layers: u64, width: u64, steps: u64) -> (bloodtorch.GPT, Vec<f32>, f32, f32) {
+    let g = bloodtorch.GPT { layers, width }
+    let p = g.init(42)
+    let all = stream(CONTEXT+1)
+    let x = all[0..CONTEXT]
+    let y = all[1..(CONTEXT+1)]
+    let opt = bloodtorch.AdamW.new(g.count())
+    let first: f32 = 0.0
+    let loss: f32 = 0.0
+    for step in 0..steps {
+        let grad = bloodtorch.gradient(g,p,x,y,CONTEXT)
+        if step == 0 { first = grad.loss }
+        loss = grad.loss
+        let _ = opt.update(mut p,grad.values,RATE)
+    }
+    (g,p,first,loss)
+}
+
+fn checkpoint(g: bloodtorch.GPT, p: [f32]) -> Vec<u8> {
+    let s = bloodtorch.Snapshot { g, resume: false, averaged: false, versioned: true, context: CONTEXT }
+    let b = std.bytes.Bytes.new()
+    s.header(mut b)
+    for x in p { b.push_u32_le(x.to_bits()) }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+// Token 256 and the first n-1 bytes of repeated TEXT.
+fn stream(n: u64) -> Vec<u64> {
+    let text = std.bytes.of_str(TEXT)
+    let out = Vec.new<u64>()
+    out.push(256)
+    while out.len() < n { out.push(text[(out.len()-1)%text.len()].to_u64()) }
+    out
+}
+
+fn lines(xs: [u64]) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    for x in xs { b.push_str("$x\n") }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+fn read_ids(text: str) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    for line in text.split("\n") {
+        let t = line.trim()
+        if !t.is_empty() { out.push(std.num.parse_u64(t) ?? 999999) }
+    }
+    out
+}
+
+fn floats(bytes: [u8]) -> Vec<f32> {
+    let r = std.bytes.Reader.new(bytes)
+    let out = Vec.new<f32>()
+    for _ in 0..(bytes.len()/4) { out.push(std.f32.from_bits(r.u32_le() ?? 0)) }
+    out
+}
+
+fn best(row: [f32]) -> u64 {
+    let b: u64 = 0
+    for i in 1..row.len() { if row[i] > row[b] { b = i } }
+    b
+}
+
+// The greedy continuation of a prompt, the lowest ID winning a tie.
+fn continuation(s: bloodtorch.TrainingState, prompt: [u64], steps: u64) -> Vec<u64> {
+    let text = prompt.to_vec()
+    let out = Vec.new<u64>()
+    let v = s.g.vocab
+    for _ in 0..steps {
+        let k = text.len()
+        let row = s.g.forward(s.p,text,k).logits
+        let b = best(row[((k-1)*v)..(k*v)])
+        out.push(b)
+        text.push(b)
+    }
+    out
+}
+
+// The share of positions where both rows choose the same best token, the lowest ID
+// winning a tie. Rows have v values each.
+fn agreement(a: [f32], b: [f32], v: u64) -> f32 {
+    let n = a.len()/v
+    let same: u64 = 0
+    for t in 0..n {
+        if best(a[(t*v)..((t+1)*v)]) == best(b[(t*v)..((t+1)*v)]) { same = same+1 }
+    }
+    same.to_f32()/n.to_f32()
+}
+
+// The largest distance between two lists, where a NaN or an infinity is infinitely far.
+fn distance(a: [f32], b: [f32]) -> f32 {
+    let d: f32 = 0.0
+    for i in 0..a.len() {
+        let e = std.f32.abs(a[i]-b[i])
+        if !std.f32.is_finite(e) { return 1.0f32/0.0 }
+        d = std.f32.max(d,e)
+    }
+    d
+}
+
+fn largest(a: [f32]) -> f32 {
+    let top: f32 = 0.0
+    for x in a { top = std.f32.max(top,std.f32.abs(x)) }
+    top
+}
+
+// The measures of a comparison pass when the best token matches at least `top1` of the
+// positions and the largest logit distance is at most `relative` of the largest logit.
+// A NaN fails both, and so does a distance that is not finite.
+fn passes(top1: f32, relative: f32, want_top1: f32, want_relative: f32) -> bool {
+    top1 >= want_top1 && relative <= want_relative
+}
+
+// How many of the first tokens of two continuations agree.
+fn common_prefix(a: [u64], b: [u64]) -> u64 {
+    let k: u64 = 0
+    while k < a.len() && k < b.len() && a[k] == b[k] { k = k+1 }
+    k
+}
+
+test "the best token is counted per position" {
+    let a = [0.0f32, 1.0, 0.0, 2.0, 0.0, 1.0]
+    assert agreement(a,a,3) == 1.0
+    let b = [0.0f32, 1.0, 0.0, 0.0, 2.0, 1.0]
+    assert agreement(a,b,3) == 0.5
+    // A tie goes to the lowest ID in both.
+    assert agreement([1.0f32,1.0,0.0],[1.0f32,0.0,1.0],3) == 1.0
+}
+
+test "the largest logit distance is infinite for a NaN or an infinity" {
+    assert distance([1.0f32,2.0],[1.5f32,2.0]) == 0.5
+    assert distance([1.0f32,2.0],[1.0f32,2.0]) == 0.0
+    assert !(distance([1.0f32,2.0],[1.0f32,1.0f32/0.0]) < 1000000.0)
+    let nan = 0.0f32/0.0
+    assert !(distance([1.0f32,nan],[1.0f32,1.0]) < 1000000.0)
+    assert largest([-3.0f32,2.0]) == 3.0
+}
+
+test "thresholds accept a close copy and refuse a far or invalid one" {
+    assert passes(1.0,0.0,0.99,0.02)
+    assert passes(0.99,0.02,0.99,0.02)
+    assert !passes(0.98,0.0,0.99,0.02)
+    assert !passes(1.0,0.03,0.99,0.02)
+    let nan = 0.0f32/0.0
+    assert !passes(1.0,nan,0.99,0.02)
+    assert !passes(nan,0.0,0.99,0.02)
+}
+
+test "greedy continuations agree up to the first difference" {
+    assert common_prefix([1u64,2,3],[1u64,2,3]) == 3
+    assert common_prefix([1u64,2,3],[1u64,9,3]) == 1
+    assert common_prefix([9u64,2,3],[1u64,2,3]) == 0
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let ok = try {
+            if args.len() == 2 && args[0] == "make" {
+                let dir = args[1]
+                let small = model(2,64,300)
+                std.sys.Stdio.write_out("small 2x64 trained 300 steps, loss ${small.2} to ${small.3}\n")?
+                std.sys.Fs.write(std.path.join(dir,"small.bt03"),checkpoint(small.0,small.1))?
+                let large = model(4,256,200)
+                std.sys.Stdio.write_out("large 4x256 trained 200 steps, loss ${large.2} to ${large.3}\n")?
+                std.sys.Fs.write(std.path.join(dir,"large.bt03"),checkpoint(large.0,large.1))?
+                // Untrained and only quantized, to see which types fit width 32.
+                let tiny = bloodtorch.GPT { layers: 1, width: 32 }
+                std.sys.Fs.write(std.path.join(dir,"tiny.bt03"),checkpoint(tiny,tiny.init(1)))?
+                std.sys.Fs.write(std.path.join(dir,"ids.txt"),lines(stream(CONTEXT)))?
+                true
+            } else if args.len() == 7 && args[0] == "logits" {
+                let s = bloodtorch.restore_training(std.sys.Fs.read(args[1])?.view_of(),1,false)?
+                let input = read_ids(std.sys.Fs.read_text(args[2])?)
+                let prompt = std.num.parse_u64(args[5]) ?? 0
+                let steps = std.num.parse_u64(args[6]) ?? 0
+                if input.len() == 0 || prompt == 0 || prompt > input.len() { fail Problem.Usage }
+                let b = std.bytes.Bytes.new()
+                for x in s.g.forward(s.p,input,input.len()).logits { b.push_u32_le(x.to_bits()) }
+                std.sys.Fs.write(args[3],std.bytes.Bytes.into_vec(move b))?
+                std.sys.Fs.write(args[4],lines(continuation(s,input[0..prompt],steps)))?
+                true
+            } else if args.len() == 9 && args[0] == "compare" {
+                let s = bloodtorch.restore_training(std.sys.Fs.read(args[1])?.view_of(),1,false)?
+                let input = read_ids(std.sys.Fs.read_text(args[2])?)
+                let got = floats(std.sys.Fs.read(args[3])?.view_of())
+                let theirs = read_ids(std.sys.Fs.read_text(args[4])?)
+                let prompt = std.num.parse_u64(args[5]) ?? 0
+                let steps = std.num.parse_u64(args[6]) ?? 0
+                let want_top1 = std.num.parse_f32(args[7]) ?? 2.0
+                let want_relative = std.num.parse_f32(args[8]) ?? -1.0
+                let v = s.g.vocab
+                let n = input.len()
+                if n == 0 || got.len() != n*v || prompt == 0 || prompt > n || theirs.len() != steps { fail Problem.Usage }
+                let want = s.g.forward(s.p,input,n).logits
+                let top1 = agreement(got,want,v)
+                let diff = distance(got,want)
+                let top = largest(want)
+                let relative = diff/top
+                let ours = continuation(s,input[0..prompt],steps)
+                let same = common_prefix(ours,theirs)
+                let pass = passes(top1,relative,want_top1,want_relative)
+                std.sys.Stdio.write_out("positions $n top1 $top1 max_logit_diff $diff largest_logit $top relative $relative greedy_same_prefix $same of $steps thresholds top1 $want_top1 relative $want_relative ${if pass { "pass" } else { "FAIL" }}\n")?
+                pass
+            } else { fail Problem.Usage }
+        } catch { _ => { std.sys.Stdio.eprintln("quantcheck: failed"); return 2 } }
+        if ok { 0 } else { 1 }
+    }
+}

@@ -109,7 +109,7 @@ try {
         if ($LASTEXITCODE) { return 3, @("llama.cpp could not run: $(Get-Content "$dir\$id.log" | Select-Object -Last 3)") }
         $lines = & $check compare "$dir\model.bt03" "$dir\ids.txt" "$dir\$id.f32" "$dir\$id-last.f32" 64 64 "$dir\$id-greedy.txt" $Row.Tolerance
         $status = $LASTEXITCODE
-        if ($status -gt 1 -or $lines.Count -ne 8) { return 4, @("comparison could not run (status $status, $($lines.Count) lines)") }
+        if ($status -gt 1 -or $lines.Count -ne 9) { return 4, @("comparison could not run (status $status, $($lines.Count) lines)") }
         $named = @($out | Where-Object { $_ -like 'device *' })
         if ($named.Count -ne 1) { throw "llama_logits named no device for $id" }
         $log = Get-Content -LiteralPath "$dir\$id.log"
@@ -127,7 +127,7 @@ try {
             # The verdict in two parts: every logit within the tolerance, and the same greedy continuation.
             # A value that does not parse, a NaN or an infinity counts as infinitely far. Measure-Object would drop a NaN.
             $worst = 0.0
-            foreach ($l in $lines) { if ($l -match 'max_logit_diff (\S+)') { $v = 0.0; if (![double]::TryParse($Matches[1], [Globalization.NumberStyles]::Float, [Globalization.CultureInfo]::InvariantCulture, [ref]$v) -or [double]::IsNaN($v)) { $v = [double]::PositiveInfinity }; if ([math]::Abs($v) -gt $worst) { $worst = [math]::Abs($v) } } }
+            foreach ($l in $lines) { if ($l -notlike 'profile *' -and $l -match 'max_logit_diff (\S+)') { $v = 0.0; if (![double]::TryParse($Matches[1], [Globalization.NumberStyles]::Float, [Globalization.CultureInfo]::InvariantCulture, [ref]$v) -or [double]::IsNaN($v)) { $v = [double]::PositiveInfinity }; if ([math]::Abs($v) -gt $worst) { $worst = [math]::Abs($v) } } }
             $ours = ($lines | Where-Object { $_ -like 'greedy bloodtorch *' }) -replace '^greedy bloodtorch ', ''
             $theirs = ($lines | Where-Object { $_ -like 'greedy llama.cpp *' }) -replace '^greedy llama.cpp ', ''
             $within = $worst -le [double]::Parse($row.Tolerance, [Globalization.CultureInfo]::InvariantCulture)
