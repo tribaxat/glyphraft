@@ -25,6 +25,7 @@ Run in PowerShell 7.
 | GGUF predictions with F16 caches, flash attention or on a GPU | `pwsh -NoProfile -File verify/gguf_backends.ps1 -LlamaBuild runs\gguf-check`, with `-Backend vulkan -Device Vulkan0` (or `cuda`, `metal`) for a GPU. It exits 1 on the CPU and on the RTX 3090 (Vulkan0 and CUDA0) while a row is outside its declared tolerance, see the [GGUF guide](docs/gguf.md#default-caches-flash-attention-and-gpus) |
 | Release exe built twice, its hash and notice | `pwsh -NoProfile -File verify/release_exe.ps1` (`-Release` for a release, see the [release guide](docs/release.md)) |
 | Larger and longer GGUF exports, training files, export memory | `pwsh -NoProfile -File verify/gguf_large.ps1 -LlamaBuild runs\gguf-check`, or `-ExportOnly` without llama.cpp |
+| Float64 reference for a batch distance to llama.cpp | `pwsh -NoProfile -File verify/gguf_float64.ps1 -LlamaBuild runs\gguf-check` (`-Rows 2x64,4x128` for the quick checks of the reference) |
 | Quantized copies of a GGUF export against BloodTorch | `pwsh -NoProfile -File verify/quantized.ps1 -LlamaBuild runs\gguf-check` after the [llama.cpp build](docs/gguf.md#llamacpp) with the `llama-quantize` target |
 
 `build.ps1` sets the compiler paths only for its own run. To call `blood.exe` directly, set them once per session:
