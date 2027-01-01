@@ -674,6 +674,35 @@ test "a byte-level checkpoint with no companions inspects as FullFidelity and th
     }
     let file = gguf_checkpoint(bytes.view_of())?
     assert_reader_matches(m,file.view_of())
+    // A versioned checkpoint stores its own context; stored_context has no detail.
+    let sc = m.component("stored_context")
+    assert sc.present && sc.exported && sc.detail.is_empty()
+}
+
+test "a legacy checkpoint reports stored_context as absent and names the 128 default" {
+    let g = byte_model()
+    let p = g.init(5)
+    let bytes = bloodtorch.encode(g,p)
+    let m = compatibility(bytes.view_of(),no_request())
+    assert_components_complete(m)
+    // A legacy file converts at full fidelity; only the context survives as a target default.
+    assert m.source_kind == "byte_level_checkpoint" && m.verdict == Verdict.FullFidelity && m.reason == ""
+    assert m.context == 128
+    let sc = m.component("stored_context")
+    assert !sc.present && !sc.exported && !sc.detail.is_empty()
+    // Every other byte-level component remains present and exported.
+    for name in ["weights","byte_tokens","end_token","rotary_positions","typed_text_input"] {
+        let c = m.component(name)
+        assert c.present && c.exported
+    }
+    // The exported bytes carry the 128 default as the context key.
+    let file = gguf_checkpoint(bytes.view_of())?
+    assert walk(file.view_of()).key("gptneox.context_length") == 128
+    // A truncated legacy file is damaged, not silently promoted to a versioned checkpoint.
+    let cut = compatibility(bytes[0..(bytes.len()-1)],no_request())
+    assert cut.source_kind == "damaged" && cut.verdict == Verdict.Unsupported && cut.reason == "damaged"
+    let cut_sc = cut.component("stored_context")
+    assert !cut_sc.present && !cut_sc.exported
 }
 
 test "a checkpoint with BPE merges needs explicit consent and reports typed text as lost" {

@@ -413,7 +413,20 @@ priv fn refused_kind(kind: str, reason: str, request: CompatibilityRequest) -> C
 // request: GGUF has no target for them, so declaring one forces a base-only outcome.
 priv const COMPONENT_NAMES: [str; 11] = ["weights","byte_tokens","end_token","bpe_merges","rotary_positions","absolute_positions","auxiliary_memory","stored_context","typed_text_input","external_index","separate_adapter"]
 
-priv fn describe(g: bloodtorch.GPT, s: bloodtorch.TrainingState, context: u64, refusal: str, request: CompatibilityRequest) -> Compatibility {
+// Legacy inference (BT01, BT02) and training (BTR1, BTR2) checkpoints do not record the
+// context, and `snapshot_header` returns the default 128 for them. A host seeing the
+// default as if it came from the file would be silently misled, so the manifest marks
+// `stored_context` absent with a `detail` that names the default.
+priv fn is_legacy_checkpoint(bytes: [u8]) -> bool {
+    if bytes.len() < 4 { return false }
+    let b0 = bytes[0]
+    let b1 = bytes[1]
+    let b2 = bytes[2]
+    let b3 = bytes[3]
+    b0 == 0x42 && b1 == 0x54 && (b2 == 0x30 || b2 == 0x52) && (b3 == 0x31 || b3 == 0x32)
+}
+
+priv fn describe(g: bloodtorch.GPT, s: bloodtorch.TrainingState, context: u64, context_stored: bool, refusal: str, request: CompatibilityRequest) -> Compatibility {
     let merges = s.tok.merges.len()
     let rotary = g.absolute_head == 0
     let converts = refusal.is_empty()
@@ -431,7 +444,8 @@ priv fn describe(g: bloodtorch.GPT, s: bloodtorch.TrainingState, context: u64, r
     c.push(Component { name: "rotary_positions", present: rotary, exported: rotary && writes, detail: if rotary { "32-channel heads, base 10000" } else { "" } })
     c.push(Component { name: "absolute_positions", present: !rotary, exported: false, detail: if rotary { "" } else { "no llama.cpp target" } })
     c.push(Component { name: "auxiliary_memory", present: g.memory, exported: false, detail: if g.memory { "no llama.cpp target" } else { "" } })
-    c.push(Component { name: "stored_context", present: true, exported: writes, detail: "" })
+    let stored_detail = if context_stored { "" } else { "legacy checkpoint with no stored context; target uses the 128 default" }
+    c.push(Component { name: "stored_context", present: context_stored, exported: context_stored && writes, detail: stored_detail })
     // Typed-text input is present in the source iff the tokenizer is not imported, and exports
     // as plain bytes only when merges are absent. With merges the host passes BloodTorch's IDs.
     let typed_present = !s.tok.external
@@ -481,6 +495,7 @@ priv fn describe_bytes(bytes: [u8], request: CompatibilityRequest) -> Compatibil
     let s = bloodtorch.restore_training(bytes,1,false)?
     let g = header.g
     let context = header.context
+    let context_stored = !is_legacy_checkpoint(bytes)
     // Determine the refusal in the order gguf() applies it, without losing `s`.
     let refusal: str = ""
     if g.memory { refusal = "aux_memory" }
@@ -498,7 +513,7 @@ priv fn describe_bytes(bytes: [u8], request: CompatibilityRequest) -> Compatibil
             if !mapped { refusal = "unmapped" }
         }
     }
-    describe(g,s,context,refusal,request)
+    describe(g,s,context,context_stored,refusal,request)
 }
 
 // Also exposed so a host can cross-check the manifest version it was built against.
