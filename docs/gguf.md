@@ -123,7 +123,7 @@ BloodTorch splits a text into pieces before it applies merges: an optional ASCII
 - **Typed text with merges.** The IDs of a text differ between BloodTorch and llama.cpp for a model with merges, see [BPE merges](#bpe-merges).
 - **Text that is not UTF-8.** BloodTorch takes any bytes. llama.cpp replaces invalid UTF-8 with U+FFFD before tokenizing, which gives other IDs.
 - **The text of token 256.** BloodTorch reads `<|endoftext|>` in a text as 13 bytes. llama.cpp may read it as token 256 when it parses special tokens.
-- **Precision at run time.** The file is FP32. llama.cpp's default F16 caches for keys and values round them, so its predictions differ slightly from BloodTorch's. The check below uses FP32 caches. [GlyphRaft #9](https://github.com/tribaxat/glyphraft/issues/9) measures the defaults and GPUs, and [GlyphRaft #12](https://github.com/tribaxat/glyphraft/issues/12) quantized copies.
+- **Precision at run time.** The file is FP32. llama.cpp's default F16 caches for keys and values round them, so its predictions differ slightly from BloodTorch's. The check below uses FP32 caches, and [default caches, flash attention and GPUs](#default-caches-flash-attention-and-gpus) measures the rest: on the CPU the logits of the generated model moved by up to 1.25e-2 with llama.cpp's defaults and the greedy continuation stayed the same. [GlyphRaft #12](https://github.com/tribaxat/glyphraft/issues/12) quantized copies.
 
 ## Limits
 
@@ -139,6 +139,7 @@ BloodTorch splits a text into pieces before it applies merges: an optional ASCII
 pwsh -NoProfile -File build.ps1    # all tests, no Python
 pwsh -NoProfile -File verify/gguf_cli.ps1   # status line, reasons and leftovers of the built program, no llama.cpp
 pwsh -NoProfile -File verify/gguf.ps1 -LlamaBuild runs\gguf-check   # needs the llama.cpp build below
+pwsh -NoProfile -File verify/gguf_backends.ps1 -LlamaBuild runs\gguf-check   # F16 caches, flash attention and llama.cpp's defaults
 ```
 
 The tests beside the source read every file with their own GGUF reader. They check the header, sequential aligned offsets, the type and value of every key, the text and type of every token, that each parameter is read once (the token table twice), the shape and values of every tensor with a distinct value in every parameter, the average of the training files BTR1, BTR2 and BTR3, every refusal, the files that are valid but no model (an adapter, an index, a frozen base and a paired stub, each next to a damaged copy), the reason of every file error, a full disk that leaves nothing behind, and that an existing file is kept and no temporary file stays. For a model with merges they also check the 24 keys without `tokenizer.ggml.pre`, each token and merge text, the token table's 260 rows, the refusal of two tokens with the same text by both numbers with a valid control, an imported tokenizer and that a refused export leaves nothing. One test applies BloodTorch's rotation and llama.cpp's rotation to reordered rows and gets the same attention scores within 1e-4. Without the reordering they differ by more than 0.1.
@@ -171,7 +172,7 @@ On 31 December 2026 the check passed on one Windows 11 laptop with GlyphRaft at 
 - **Greedy output.** Both continued the sentence with the same 64 tokens.
 - **Sensitivity.** Without the reordering the logits moved by up to 18.8, and with parallel residuals by up to 13.8. Both continuations differed from the first token.
 
-Not checked, each with its own issue: llama.cpp's default F16 caches, flash attention and GPU backends ([#9](https://github.com/tribaxat/glyphraft/issues/9)), larger models, longer contexts and training files in llama.cpp ([#10](https://github.com/tribaxat/glyphraft/issues/10), see below), Linux, macOS and CI ([#11](https://github.com/tribaxat/glyphraft/issues/11)), and quantized copies ([#12](https://github.com/tribaxat/glyphraft/issues/12)).
+Checked apart in [default caches, flash attention and GPUs](#default-caches-flash-attention-and-gpus): llama.cpp's default F16 caches and flash attention on the CPU. Not checked, each with its own issue: GPU backends ([#9](https://github.com/tribaxat/glyphraft/issues/9), blocked or deferred there), larger models, longer contexts and training files in llama.cpp ([#10](https://github.com/tribaxat/glyphraft/issues/10), see below), Linux, macOS and CI ([#11](https://github.com/tribaxat/glyphraft/issues/11)), and quantized copies ([#12](https://github.com/tribaxat/glyphraft/issues/12)).
 
 ### Larger and longer models
 
@@ -208,6 +209,60 @@ Status on 1 January 2027, with GlyphRaft at `dbde0b5` plus this change, BloodTor
 - **Open before closing the issue.** The average row's final-weights counterexample needs at least 8 different tokens in the continuation of the final weights, or `compare` exits 2 instead of 1. That count is not confirmed and must be read in the first real run. The first run also needs the owner's approval to build the pinned llama.cpp.
 - **Export only.** `gguf_large.ps1 -ExportOnly` generated and exported every row with exit status 0. The export of the widest row peaked at 2,063 MiB, see [Limits](#limits).
 - **Tests.** `every head of wider models is reordered in the same way` checks the tensors of 16 and 64 heads, and `unsupported models and damaged checkpoints are refused by cause` checks the contexts 4,096 and 4,097.
+
+### Default caches, flash attention and GPUs
+
+```powershell
+pwsh -NoProfile -File verify/gguf_backends.ps1 -LlamaBuild runs\gguf-check                       # the CPU, five rows
+pwsh -NoProfile -File verify/gguf_backends.ps1 -LlamaBuild runs\gguf-vulkan -Backend vulkan -Device Vulkan0
+pwsh -NoProfile -File verify/gguf_backends.ps1 -LlamaBuild runs\gguf-cuda -Backend cuda -Device CUDA0
+pwsh -NoProfile -File verify/gguf_backends.ps1 -LlamaBuild runs\gguf-metal -Backend metal -Device MTL0
+```
+
+`gguf.ps1` runs llama.cpp with FP32 caches and flash attention off. `verify/gguf_backends.ps1` exports the same generated model and compares it with BloodTorch at the same lengths (1, 2, 127, 128 and the full context of 256, every position of one batch, and 64 tokens of greedy continuation after 64 of prompt) under the settings a user gets without asking for anything. `-Rows` picks rows by name.
+
+| Row | Caches | Flash attention | Tolerance on the CPU | On a GPU |
+| --- | --- | --- | --- | --- |
+| `fp32-caches` | FP32 | off | 1e-3 | 1e-2 |
+| `f16-caches` | F16 | off | 1e-2 | 2e-2 |
+| `flash-fp32-caches` | FP32 | on | 1e-3 | 1e-2 |
+| `flash-f16-caches` | F16 | on | 1e-2 | 2e-2 |
+| `defaults` | llama.cpp's own (F16) | llama.cpp's own (auto) | 1e-2 | 2e-2 |
+
+- **Tolerances.** They were written into the script and committed before the first comparison, and are never loosened. FP32 caches keep the 1e-3 of `gguf.ps1`, because two FP32 programs sum in different orders. F16 caches round every cached key and value with a relative error of up to 2^-11 = 4.9e-4. The model's largest logit is 16.0, and 4.9e-4 of 16 is 7.8e-3, so 7.8e-3 plus 1e-3 for the order, rounded up, gave 1e-2. A GPU gets twice that, because its matrix units may round the FP32 inputs of a product to TF32 or F16, which is the same relative error again, and it has its own `exp` and GELU. A NaN or an infinity counts as infinitely far, and the greedy continuations must be identical and hold at least 8 different tokens.
+- **Settings.** `llama_logits` takes the optional arguments `KV`, `FLASH` and `DEVICE`. `defaults` leaves both settings to llama.cpp, which resolves flash attention on its own. The script prints the lines of llama.cpp's log that say what it resolved: `flash_attn`, the size of the KV buffer and, on a GPU, the offloaded layers. A GPU row runs every layer on the named device, and `llama_logits` fails when no device matches.
+- **Wrong copies.** Every row runs the copy with the query and key rows in BloodTorch's order and the copy with `use_parallel_residual`. Both must fail the comparison, on every backend.
+- **Verdict.** Each row prints whether every logit is within its tolerance and whether the greedy continuation is identical, as two answers, and the script fails when either is no. A file that llama.cpp refuses to run under a setting is a failure of its own kind.
+- **Record.** The script prints the llama.cpp revision, the backend, the device, the processor or the video controllers with their drivers, and the build options from `CMakeCache.txt` before the first row. Copy them with the result.
+- **Build.** The GPU backends are off in `verify/gguf/CMakeLists.txt` unless the build asks for them with `-DGGML_CUDA=ON`, `-DGGML_VULKAN=ON` or `-DGGML_METAL=ON`. CUDA needs the CUDA Toolkit (`nvcc`), Vulkan needs the Vulkan SDK (headers and `glslc`), and Metal needs macOS.
+
+Result of 1 January 2027 on the CPU, with GlyphRaft at `f94616a` plus this change, BloodTorch v0.6.2 (`694d7033`), llama.cpp `08b5e678f21599aaee453a555ee0007fb18d773e` built with Visual Studio 2022 in Release, `GGML_NATIVE=ON`, `GGML_OPENMP=OFF`, `GGML_CPU_REPACK=ON`, no GPU backend, an AMD Ryzen 7 5700X with 4 threads:
+
+| Row | Length 1 | 2 | 127 | 128 | 256 | All 256 positions | Tolerance | Within | Greedy |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `fp32-caches` | 9.5e-7 | 1.9e-6 | 9.5e-7 | 1.9e-6 | 4.6e-5 | 1.1e-4 | 1e-3 | yes | identical |
+| `f16-caches` | 1.0e-3 | 2.1e-4 | 1.3e-4 | 7.4e-5 | 7.1e-4 | 1.25e-2 | 1e-2 | **no** | identical |
+| `flash-fp32-caches` | 1.0e-3 | 2.1e-4 | 1.3e-4 | 7.4e-5 | 7.1e-4 | 1.25e-2 | 1e-3 | **no** | identical |
+| `flash-f16-caches` | 1.0e-3 | 2.1e-4 | 1.3e-4 | 7.4e-5 | 7.1e-4 | 1.25e-2 | 1e-2 | **no** | identical |
+| `defaults` | 1.0e-3 | 2.1e-4 | 1.3e-4 | 7.4e-5 | 7.1e-4 | 1.25e-2 | 1e-2 | **no** | identical |
+
+- **What it means.** The export passes with FP32 caches and fails the declared tolerance with F16 caches and with flash attention, by 1.25e-2 against 1e-2 and 1e-3. The failing figure is the largest distance over all 256 positions of one batch, for logits up to 16.0. The separate runs at the last position stay at 1.0e-3 or less at every length. The tolerances stay as declared, so the script exits with status 1 on the CPU, and the numbers are the finding. The F16 bound above was too small by 25%, and the reasoning that flash attention with FP32 caches keeps FP32 precision was wrong. Whether to declare new tolerances from these figures is the owner's decision, see [GlyphRaft #9](https://github.com/tribaxat/glyphraft/issues/9).
+- **Flash attention.** On the CPU it moves the logits exactly as F16 caches do, with FP32 caches as well: the distances are the same to the printed digits at every length (the runs of 2, 127, 128 and 256 tokens differ from the row `f16-caches` only from the third significant digit on, and the all-positions figure is identical). The first position is off by 1.0e-3 in every row but `fp32-caches`, and with one position the attention output is the value vector itself. The cause was not investigated in llama.cpp's source.
+- **`defaults`.** llama.cpp resolved flash attention to enabled on this CPU (`Flash Attention enabled` in its log) and kept F16 caches (a KV buffer of 0.12 MiB, half of the 0.25 MiB with FP32). The row gives the same figures as `flash-f16-caches`.
+- **Greedy output.** All five rows continued the sentence with the same 64 tokens as BloodTorch. The settings keep the greedy output on this model, whose continuation has large margins between tokens (it was trained to repeat one sentence). The check does not show the same for a model with closer top logits.
+- **Sensitivity.** In every row both wrong copies failed. Without the reordering the logits moved by up to 18.8 and the continuation differed from the first token, with parallel residuals by up to 13.8, the same in every row to three digits.
+- **Time.** The script records no timing.
+
+GPU backends, status on 1 January 2027:
+
+| Backend | Device | Status | What is needed |
+| --- | --- | --- | --- |
+| CPU | AMD Ryzen 7 5700X | Compared, see above | |
+| Vulkan | NVIDIA GeForce RTX 3090 (driver 32.0.16.2114) | Blocked, not run | The Vulkan SDK (headers and `glslc`), which this machine lacks, then the build with `-DGGML_VULKAN=ON` and `-Device Vulkan0` |
+| CUDA | NVIDIA GeForce RTX 3090 | Blocked, not run | The CUDA Toolkit with `nvcc`, which this machine lacks, then the build with `-DGGML_CUDA=ON` and `-Device CUDA0` |
+| Metal | Apple M1 | Deferred, not run | A Mac, and a build with `-DGGML_METAL=ON`. The owner deferred it behind the other work |
+
+The GPU tolerances above were declared before any GPU run. The script refuses a GPU backend whose build folder was not configured for it and a CPU-only build given `-Backend vulkan`, `cuda` or `metal`, but the GPU paths of `llama_logits` (the device selection) have not run. Each GPU row must also be read for its log lines, because llama.cpp may refuse a combination such as FP32 caches with flash attention on a given device.
 
 ### BPE merges check
 
