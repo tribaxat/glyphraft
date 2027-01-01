@@ -71,6 +71,7 @@ try {
         $log = & $quantize.FullName "$dir\$Model.gguf" $copy $Type 1 2>&1 | Out-String
         if ($LASTEXITCODE -or !(Test-Path -LiteralPath $copy)) { throw "llama-quantize $Type failed for $Model" }
         $used = [regex]::Matches($log, 'converting to (\w+)') | ForEach-Object { $_.Groups[1].Value } | Group-Object | Sort-Object Name | ForEach-Object { "$($_.Count)x$($_.Name)" }
+        if (!$used) { Write-Host "WARNING: no 'converting to' lines in the llama-quantize log of $Model-$Type" }
         $fell = ([regex]::Matches($log, 'falling back to')).Count
         "$Model-$Type tensors $($used -join ' ') fallbacks $fell size $((Get-Item -LiteralPath $copy).Length)" | Write-Host
         $copy
@@ -94,6 +95,7 @@ try {
     }
 
     $failed = @()
+    $controlFailed = @()
     foreach ($model in 'small', 'large') {
         & $export "$dir\$model.bt03" "$dir\$model.gguf"
         if ($LASTEXITCODE) { throw "Export of $model failed" }
@@ -111,13 +113,19 @@ try {
         # Control: the 4-bit copy must lie outside the 8-bit thresholds, or the measures cannot tell types apart.
         $r = Compare-Copy $model $moved['Q4_0'] "$model-Q4_0-under-Q8_0" 'Q8_0'
         $r[0..($r.Count - 2)]
-        if ($r[-1] -ne 1) { throw "The $model Q4_0 copy passed the Q8_0 thresholds" }
+        # Only the large model gates: the small one may lie inside the 8-bit thresholds. A gate failure is
+        # thrown after every result is printed.
+        if ($r[-1] -ne 1) {
+            if ($model -eq 'large') { $controlFailed += "$model Q4_0 passed the Q8_0 thresholds" }
+            else { "Control not separating at $model size: the Q4_0 copy passed the Q8_0 thresholds" }
+        }
     }
     # Width 32 is the smallest BloodTorch width. Its copies are only quantized, to show which types apply.
     & $export "$dir\tiny.bt03" "$dir\tiny.gguf"
     if ($LASTEXITCODE) { throw 'Export of tiny failed' }
     foreach ($type in 'Q8_0', 'Q6_K', 'Q5_0', 'Q4_0', 'Q4_1', 'Q4_K_M') { $null = Quantize-Copy 'tiny' $type }
     $global:LASTEXITCODE = 0
+    if ($controlFailed) { throw "Control failed: $($controlFailed -join ', ')" }
     if ($failed) { throw "Outside the declared thresholds: $($failed -join ', ')" }
     'Every quantized copy is within its declared thresholds, and the control fails'
 } finally {

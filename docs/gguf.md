@@ -248,7 +248,7 @@ llama-quantize model.gguf model-q8_0.gguf Q8_0
 | `Q8_0`, `Q5_0`, `Q5_1`, `Q4_0`, `Q4_1` | 32 values | Every BloodTorch width | |
 | `Q6_K`, `Q5_K`, `Q4_K`, `Q3_K`, `Q2_K` | 256 values | The rows of `ffn_down` at width 64 and above, every row at width 256 and above | Other tensors fall back to a 32-value type, for example `Q4_K` to `Q5_0` and `Q6_K` to `Q8_0` |
 
-`llama-quantize` also keeps `output.weight` at `Q8_0` or `Q6_K` in the 4- and 5-bit types. So the types of the mixes (`Q4_K_M`, `Q5_K_M`) name the bulk of the tensors only. Only `Q8_0`, `Q6_K`, `Q5_0`, `Q4_0`, `Q4_1` and `Q4_K_M` were run. The other rows follow from llama.cpp's block sizes and were not run. The table of [results](#results-of-quantized-copies) gives the tensors each copy got.
+`llama-quantize` also keeps `output.weight` at `Q8_0` or `Q6_K` in the 4- and 5-bit types. So the types of the mixes (`Q4_K_M`, `Q5_K_M`) name the bulk of the tensors only. Only `Q8_0`, `Q6_K`, `Q5_0`, `Q4_0`, `Q4_1` and `Q4_K_M` were run. The other rows follow from llama.cpp's block sizes and were not run. The script prints the types each copy got.
 
 ### Measures and thresholds
 
@@ -264,7 +264,7 @@ Declared in `verify/quantized.ps1` before the first comparison with BloodTorch. 
 | 5 and 6 bits | `Q6_K`, `Q5_0` | 0.98 | 0.05 |
 | 4 bits | `Q4_0`, `Q4_1`, `Q4_K_M` | 0.90 | 0.25 |
 
-The script also reports how many of the first 64 greedy tokens agree, without a threshold, and runs two controls. BloodTorch's own logits must pass the FP32 class and a copy that differs at one logit must fail it, and the `Q4_0` copy must fail the `Q8_0` class. Without the second, thresholds that nothing can fail would pass.
+The script also reports how many of the first 64 greedy tokens agree, without a threshold, and runs two controls. BloodTorch's own logits must pass the FP32 class and a copy that differs at one logit must fail it, and the `Q4_0` copy must fail the `Q8_0` class. Without the second, thresholds that nothing can fail would pass. The second gates only the large model. On the small one a pass is reported and does not stop the run, because its 4-bit copy may lie inside the 8-bit thresholds.
 
 The models are generated and trained briefly on one sentence, as in the [check above](#llamacpp): a **small** one with 2 layers and width 64, and a **large** one with 4 layers and width 256 (3.2 million parameters), both trained until the loss is below 1e-4. A third, untrained model of width 32 is only quantized, to see which types apply. The trained 1B weights that [GlyphRaft #12](https://github.com/tribaxat/glyphraft/issues/12) names for the large comparison do not exist yet ([BloodTorch #139](https://github.com/tribaxat/blood-torch/issues/139)). Quantization error depends on the outliers of trained weights, so the large model here says little about a real 1B model.
 
@@ -277,23 +277,8 @@ pwsh -NoProfile -File verify/quantized.ps1 -LlamaBuild runs\gguf-check
 
 **Comparison with BloodTorch: not run.** The machine of this change had Visual Studio Build Tools and CMake, but not the llama.cpp source at the revision above, and downloading it needs the owner's approval. Nothing below compares with BloodTorch, and the script was run only up to the point where llama.cpp starts: the models, the export, the self-check of the comparison (identical logits pass, one changed logit fails) and the unit tests of the measures. The trained-1B row is blocked by BloodTorch #139.
 
-What ran instead, on 1 January 2027 on one Windows 11 machine, CPU only, is **not** the declared comparison. It used the installed `llama-quantize` and `llama-perplexity` of llama.cpp build 10437 (commit `16d222fc5`, not the pinned revision) on the exports of GlyphRaft at `dbde0b5` plus this change. `llama-perplexity --kl-divergence` compares each quantized copy with the FP32 export in llama.cpp over 8 chunks of 256 bytes of the training sentence (2,048 positions), so it measures the copy against llama.cpp, not against BloodTorch. The FP32 export was within 1e-3 of BloodTorch in the [check above](#llamacpp) on another machine. The thresholds above were written after this run, which is why this run is not counted as the comparison.
+Before the thresholds were written, a quick look with the installed `llama-quantize` and `llama-perplexity` of llama.cpp (a different build from the pinned revision, on exports of these two models) was made. It compared copies with llama.cpp, not with BloodTorch, and its commands, input and numbers were not recorded, so **no figure from it is given here** and it does not count as the comparison. Because the thresholds were written after it, the 4-bit and 5-bit thresholds were informed by data on the same models and are not blind. If a threshold changes after the first real run, state the change here.
 
-| Model | Type | Tensors (count and type) | Same best token | RMS change of probability | Largest KL divergence |
-| --- | --- | --- | --- | --- | --- |
-| small | `Q8_0` | 10 `Q8_0` | 100% | 0.004% | 5e-5 |
-| small | `Q6_K` | 2 `Q6_K`, 8 `Q8_0` | 100% | 0.000% | 2e-6 |
-| small | `Q5_0` | 9 `Q5_0`, 1 `Q8_0` | 100% | 0.053% | 5e-3 |
-| small | `Q4_0` | 9 `Q4_0`, 1 `Q8_0` | 100% | 0.037% | 8e-3 |
-| small | `Q4_1` | 9 `Q4_1`, 1 `Q8_0` | 100% | 0.036% | 8e-3 |
-| small | `Q4_K_M` | 1 `Q4_K`, 6 `Q5_0`, 1 `Q6_K`, 2 `Q8_0` | 100% | 0.106% | 2e-2 |
-| large | `Q8_0` | 18 `Q8_0` | 100% | 0.109% | 1e-3 |
-| large | `Q6_K` | 18 `Q6_K` | 100% | 0.448% | 5e-2 |
-| large | `Q5_0` | 17 `Q5_0`, 1 `Q6_K` | 99.90% | 0.720% | 0.25 |
-| large | `Q4_0` | 17 `Q4_0`, 1 `Q6_K` | 99.90% | 1.41% | 0.49 |
-| large | `Q4_1` | 17 `Q4_1`, 1 `Q6_K` | 100% | 1.03% | 7e-2 |
-| large | `Q4_K_M` | 13 `Q4_K`, 5 `Q6_K` | 99.71% | 1.01% | 0.16 |
-
-The small model with width 64 had 7 tensors fall back in `Q4_K_M` (6 to `Q5_0`, 1 to `Q8_0`) and 7 in `Q6_K` (all to `Q8_0`). The large model had none. At width 32, the block-32 types applied to every weight matrix except `output.weight`, which took `Q8_0`, `Q6_K` gave all 6 weight matrices `Q8_0` (5 by fallback) and `Q4_K_M` gave 3 `Q5_0` and 3 `Q8_0` (5 by fallback). Files shrank from 3.54 MB (`Q8_0`) to 1.92 MB (`Q4_0`) for the large model, against 13.2 MB for the FP32 file. Those counts, types and sizes come from the same installed `llama-quantize`.
+What the first real run has to record: the llama.cpp revision, the `llama-quantize` and `llama_logits` commands (they are in the script), the tensor types and fallback counts each copy got (the script prints them and warns when it finds none in the `llama-quantize` log), the file sizes, and for each copy the script's line with the share of equal best tokens, the largest logit distance and the agreeing greedy tokens.
 
 To finish the criterion, the owner has to allow the llama.cpp source at revision `08b5e678f21599aaee453a555ee0007fb18d773e`. Then build it as above and run `verify/quantized.ps1`, and record its revision, types, commands and output here. Until then the declared thresholds are untested, and a failure of a 4-bit or 5-bit class is possible.

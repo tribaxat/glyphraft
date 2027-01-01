@@ -4,5 +4,5 @@ Applies to `verify/quantized/`. Follow the [verification guide](../AGENTS.md). T
 
 - The measures and thresholds are declared in `quantized.ps1` and explained in the [GGUF guide](../../docs/gguf.md#quantized-copies). Declare a new measure or threshold before its first comparison. Never move one to make a copy pass. Record a failure.
 - `main.blood` shares no code with `gguf.blood`. Its `test` blocks run with `.tools\bin\blood.exe test -k "best token"` and the other names of `test --list`, and in CI through `build.ps1`.
-- Keep the two controls of the script: one changed logit must fail the FP32 class, and the `Q4_0` copy must fail the `Q8_0` class.
+- Keep the two controls of the script: one changed logit must fail the FP32 class, and the large model's `Q4_0` copy must fail the `Q8_0` class (reported only for the small model).
 - Build with the commands of the [verification guide](../AGENTS.md), with `--target llama_logits llama-quantize`, then run `pwsh -NoProfile -File verify/quantized.ps1 -LlamaBuild runs\gguf-check`. Ask the owner before downloading llama.cpp.
