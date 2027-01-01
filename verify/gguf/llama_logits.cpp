@@ -1,8 +1,9 @@
 // Comparison program for verify/gguf.ps1. It links llama.cpp and is not part of GlyphRaft.
 //
-//   llama_logits MODEL IDS LOGITS LAST PROMPT STEPS GREEDY [KV [FLASH [DEVICE]]]
+//   llama_logits MODEL IDS LOGITS LAST PROMPT STEPS GREEDY [KV [FLASH [DEVICE [UBATCH]]]]
 //
-// Reads token IDs, one per line, from IDS and processes them in one batch. Writes the
+// Reads token IDs, one per line, from IDS and processes them in one batch, split into micro-batches of
+// UBATCH tokens when given (default: one), to show whether the micro-batch size moves the logits. Writes the
 // logits of every position to LOGITS as little-endian float32, position by position.
 // For each of the lengths 1, 2, 127, 128 and all IDs that fits and is longer than the
 // one before, processes that many IDs in a new context and writes the logits of its
@@ -14,8 +15,9 @@
 // values. The optional arguments change that:
 //   KV      f32, f16, or default (leave llama.cpp's own choice)
 //   FLASH   off, on, auto, or default (leave llama.cpp's own choice)
-//   DEVICE  cpu (no GPU, no offload), or a part of a GPU device name such as Vulkan0, CUDA0 or MTL0:
+//   DEVICE  default (no device is chosen), cpu (no GPU, no offload), or a part of a GPU device name such as Vulkan0, CUDA0 or MTL0:
 //           every layer runs on the first device that matches, and the program fails if none does.
+// UBATCH is the micro-batch size of the batch of all positions.
 // With DEVICE it prints device NAME | DESCRIPTION for the device that runs the model.
 #include "llama.h"
 
@@ -33,11 +35,11 @@ static int fail(const char * message) {
 static std::string kv = "f32";
 static std::string flash = "off";
 
-static llama_context * make_context(llama_model * model, int n) {
+static llama_context * make_context(llama_model * model, int n, int ubatch = 0) {
     llama_context_params p = llama_context_default_params();
     p.n_ctx = n;
     p.n_batch = n;
-    p.n_ubatch = n;
+    p.n_ubatch = ubatch > 0 && ubatch < n ? ubatch : n;
     p.n_threads = 4;
     p.n_threads_batch = 4;
     if (flash != "default") {
@@ -72,10 +74,11 @@ static std::vector<int32_t> process(llama_context * ctx, const std::vector<llama
 }
 
 int main(int argc, char ** argv) {
-    if (argc < 8 || argc > 11) { return fail("usage: llama_logits MODEL IDS LOGITS LAST PROMPT STEPS GREEDY [KV [FLASH [DEVICE]]]"); }
+    if (argc < 8 || argc > 12) { return fail("usage: llama_logits MODEL IDS LOGITS LAST PROMPT STEPS GREEDY [KV [FLASH [DEVICE [UBATCH]]]]"); }
     if (argc > 8) { kv = argv[8]; }
     if (argc > 9) { flash = argv[9]; }
-    const std::string where = argc > 10 ? argv[10] : "";
+    const std::string where = argc > 10 && std::string(argv[10]) != "default" ? argv[10] : "";
+    const int ubatch = argc > 11 ? (int) std::strtol(argv[11], nullptr, 10) : 0;
     if ((kv != "f32" && kv != "f16" && kv != "default") || (flash != "off" && flash != "on" && flash != "auto" && flash != "default")) { return fail("bad KV or FLASH"); }
     std::vector<llama_token> ids;
     {
@@ -108,7 +111,7 @@ int main(int argc, char ** argv) {
     if (!model) { return fail("model refused"); }
     const int32_t vocab = llama_vocab_n_tokens(llama_model_get_vocab(model));
 
-    llama_context * ctx = make_context(model, (int) ids.size());
+    llama_context * ctx = make_context(model, (int) ids.size(), ubatch);
     if (!ctx) { return fail("context refused"); }
     const std::vector<int32_t> at = process(ctx, ids, 0, ids.size());
     if (at.size() != ids.size()) { return fail("batch refused"); }

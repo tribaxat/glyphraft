@@ -1,0 +1,80 @@
+namespace glyphraft_gguf
+
+// Windows only. The temporary file is opened delete-on-close, so the system removes it when the
+// process dies during the write, and the normal path closes it after OUT is linked.
+extern service Kernel {
+    fn memory_status(@ptr mut status: [u64]) -> i32 = "GlobalMemoryStatusEx"
+    fn create(@ptr name: [u16], access: u32, share: u32, security: u64, disposition: u32, flags: u32, template: u64) -> u64 = "CreateFileW"
+    fn write(handle: u64, @ptr bytes: [u8], count: u32, @ptr mut written: [u32], overlapped: u64) -> i32 = "WriteFile"
+    fn flush(handle: u64) -> i32 = "FlushFileBuffers"
+    fn link(@ptr name: [u16], @ptr existing: [u16], security: u64) -> i32 = "CreateHardLinkW"
+    fn close(handle: u64) -> i32 = "CloseHandle"
+    fn last_error() -> u32 = "GetLastError"
+}
+
+// Bytes of memory available now, or 0 when the system does not say: the larger of the free physical
+// memory and what the commit limit still allows (free memory plus the page file).
+priv fn available_memory() -> u64 needs { Kernel } {
+    let status = Vec.filled<u64>(8,0)
+    status[0] = 64
+    if Kernel.memory_status(mut status) == 0 { 0 } else if status[4] > status[2] { status[4] } else { status[2] }
+}
+
+// UTF-16 with a terminating zero, for the wide Windows calls.
+priv fn wide(text: str) -> Vec<u16> {
+    let b = std.bytes.of_str(text)
+    let out = Vec.new<u16>()
+    let i = 0u64
+    while i < b.len() {
+        let c = b[i].to_u64()
+        let n = if c < 128 { 0u64 } else if c < 224 { 1 } else if c < 240 { 2 } else { 3 }
+        let cp = if n == 0 { c } else if n == 1 { c & 31 } else if n == 2 { c & 15 } else { c & 7 }
+        for k in 0..n { cp = cp << 6 | (b[i+1+k].to_u64() & 63) }
+        i = i+1+n
+        if cp >= 65536 {
+            let v = cp-65536
+            out.push((55296+(v >> 10)).to_u16())
+            out.push((56320+(v & 1023)).to_u16())
+        } else {
+            out.push(cp.to_u16())
+        }
+    }
+    out.push(0)
+    out
+}
+
+priv fn fail_with(code: u32, path: str) fails { std.sys.IoError } {
+    let kind = if code == 2 || code == 3 { std.sys.IoKind.NotFound }
+        else if code == 80 || code == 183 { std.sys.IoKind.Exists }
+        else if code == 112 || code == 39 { std.sys.IoKind.Other { code: std.os.ENOSPC } }
+        else { std.sys.IoKind.Other { code: code.to_i32() } }
+    fail std.sys.io(kind,path)
+}
+
+// Writes `file` as the new file `out`. It appears only complete and never replaces a file: the bytes
+// go to a delete-on-close file beside it, which is flushed and then hard-linked as `out`. `fault` is
+// for the tests in this package and is 0 in the program: 1 makes the first WriteFile store half of
+// its bytes and report success, 2 and 3 make it fail with ERROR_DISK_FULL (112) and
+// ERROR_HANDLE_DISK_FULL (39). The real calls are used for all else.
+priv fn write_faulty(out: str, file: [u8], fault: u64) needs { Kernel, std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.exists(out)? { fail std.sys.io(std.sys.IoKind.Exists,out) }
+    let seed = std.sys.Fs.temp_seed(out)
+    let temp = "$out.${seed.0}.${seed.1}.tmp"
+    // GENERIC_WRITE and DELETE, shared with every other access, CREATE_NEW, FILE_FLAG_DELETE_ON_CLOSE.
+    let handle = Kernel.create(wide(temp).view_of(),1073807360,7,0,1,67108864,0)
+    if handle == 18446744073709551615 { fail_with(Kernel.last_error(),temp)? }
+    defer Kernel.close(handle)
+    // WriteFile takes a 32-bit count, so the bytes go in pieces of at most 1 GiB.
+    let written = Vec.filled<u32>(1,0)
+    let at = 0u64
+    while at < file.len() {
+        let end = if file.len() - at > 1073741824 { at + 1073741824 } else { file.len() }
+        let count = if fault == 1 { (end-at)/2 } else { end-at }
+        let failed = fault > 1 || Kernel.write(handle,file[at..at+count],count.to_u32(),mut written,0) == 0
+        if failed { fail_with(if fault == 2 { 112 } else if fault == 3 { 39 } else { Kernel.last_error() },temp)? }
+        if written[0].to_u64() != end-at { fail std.sys.io(std.sys.IoKind.Other { code: std.os.ENOSPC },temp) }
+        at = end
+    }
+    if Kernel.flush(handle) == 0 { fail_with(Kernel.last_error(),temp)? }
+    if Kernel.link(wide(out).view_of(),wide(temp).view_of(),0) == 0 { fail_with(Kernel.last_error(),out)? }
+}

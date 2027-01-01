@@ -23,7 +23,9 @@ Run in PowerShell 7.
 | Export and import in new processes | `pwsh -NoProfile -File verify/roundtrip.ps1` |
 | GGUF export against llama.cpp | `pwsh -NoProfile -File verify/gguf.ps1 -LlamaBuild runs\gguf-check` after the [llama.cpp build](docs/gguf.md#llamacpp) |
 | GGUF predictions with F16 caches, flash attention or on a GPU | `pwsh -NoProfile -File verify/gguf_backends.ps1 -LlamaBuild runs\gguf-check`, with `-Backend vulkan -Device Vulkan0` (or `cuda`, `metal`) for a GPU. It exits 1 on the CPU and on the RTX 3090 (Vulkan0) while a row is outside its declared tolerance, see the [GGUF guide](docs/gguf.md#default-caches-flash-attention-and-gpus) |
+| Release exe built twice, its hash and notice | `pwsh -NoProfile -File verify/release_exe.ps1` (`-Release` for a release, see the [release guide](docs/release.md)) |
 | Larger and longer GGUF exports, training files, export memory | `pwsh -NoProfile -File verify/gguf_large.ps1 -LlamaBuild runs\gguf-check`, or `-ExportOnly` without llama.cpp |
+| Quantized copies of a GGUF export against BloodTorch | `pwsh -NoProfile -File verify/quantized.ps1 -LlamaBuild runs\gguf-check` after the [llama.cpp build](docs/gguf.md#llamacpp) with the `llama-quantize` target |
 
 `build.ps1` sets the compiler paths only for its own run. To call `blood.exe` directly, set them once per session:
 
@@ -93,6 +95,7 @@ Review independently of the implementation. Apply both reviews when scopes overl
 
 - [GPT-2 import](docs/gpt2.md) for supported settings, limits, the tokenizer and its checks.
 - [GGUF export](docs/gguf.md) for supported models, the command line, the layout and what is lost.
+- [Release executable](docs/release.md) for the hash, the notice and the tag and release steps.
 - [Safetensors files](docs/safetensors.md) for the format, limits and errors.
 - [Roadmap](ROADMAP.md) for the issues and their order.
 - [BloodTorch](https://github.com/tribaxat/blood-torch) for the library this package builds on.
