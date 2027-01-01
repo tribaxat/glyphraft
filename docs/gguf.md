@@ -172,7 +172,7 @@ On 31 December 2026 the check passed on one Windows 11 laptop with GlyphRaft at 
 - **Greedy output.** Both continued the sentence with the same 64 tokens.
 - **Sensitivity.** Without the reordering the logits moved by up to 18.8, and with parallel residuals by up to 13.8. Both continuations differed from the first token.
 
-Checked apart in [default caches, flash attention and GPUs](#default-caches-flash-attention-and-gpus): llama.cpp's default F16 caches and flash attention on the CPU. Not checked, each with its own issue: GPU backends ([#9](https://github.com/tribaxat/glyphraft/issues/9), blocked or deferred there), larger models, longer contexts and training files in llama.cpp ([#10](https://github.com/tribaxat/glyphraft/issues/10), see below), Linux, macOS and CI ([#11](https://github.com/tribaxat/glyphraft/issues/11)), and quantized copies ([#12](https://github.com/tribaxat/glyphraft/issues/12)).
+Checked apart in [default caches, flash attention and GPUs](#default-caches-flash-attention-and-gpus): llama.cpp's default F16 caches and flash attention on the CPU. Not checked, each with its own issue: GPU backends other than CUDA ([#9](https://github.com/tribaxat/glyphraft/issues/9), blocked or deferred there; CUDA is compared, see the [record](../benchmarks/gguf-cuda-rtx3090-9/README.md)), larger models, longer contexts and training files in llama.cpp ([#10](https://github.com/tribaxat/glyphraft/issues/10), see below), Linux, macOS and CI ([#11](https://github.com/tribaxat/glyphraft/issues/11)), and quantized copies ([#12](https://github.com/tribaxat/glyphraft/issues/12)).
 
 ### Larger and longer models
 
@@ -259,10 +259,12 @@ GPU backends, status on 1 January 2027:
 | --- | --- | --- | --- |
 | CPU | AMD Ryzen 7 5700X | Compared, see above | |
 | Vulkan | NVIDIA GeForce RTX 3090 (driver 32.0.16.2114) | Blocked, not run | The Vulkan SDK (headers and `glslc`), which this machine lacks, then the build with `-DGGML_VULKAN=ON` and `-Device Vulkan0` |
-| CUDA | NVIDIA GeForce RTX 3090 | Blocked, not run | The CUDA Toolkit with `nvcc`, which this machine lacks, then the build with `-DGGML_CUDA=ON` and `-Device CUDA0` |
+| CUDA | NVIDIA GeForce RTX 3090 (driver 32.0.16.2114, CUDA Toolkit 13.5.79) | Compared, 4 of 5 rows outside their tolerance, see the [record](../benchmarks/gguf-cuda-rtx3090-9/README.md) | |
 | Metal | Apple M1 | Deferred, not run | A Mac, and a build with `-DGGML_METAL=ON`. The owner deferred it behind the other work |
 
-The devices are the ones planned. Record the device name that llama.cpp prints when a row first runs. The GPU tolerances above were declared before any GPU run. The script refuses a GPU backend whose build folder was not configured for it and a CPU-only build given `-Backend vulkan`, `cuda` or `metal`, but the GPU paths of `llama_logits` (the device selection) have not run. Each GPU row must also be read for its log lines, because llama.cpp may refuse a combination such as FP32 caches with flash attention on a given device.
+CUDA result: `fp32-caches` 1.80e-2 (bound 1e-2), `f16-caches` 1.27e-1 (2e-2), `flash-fp32-caches` 1.72e-2 (1e-2), `flash-f16-caches` 1.72e-2 (2e-2, within) and `defaults` 1.27e-1 (2e-2), all greedy continuations identical. The figures are the largest distance over all 256 positions of one batch. On CUDA `defaults` resolves flash attention to disabled. The script exits 1 and the tolerances are unchanged, for the owner to decide. Three runs gave identical figures.
+
+The devices are the ones planned. Record the device name that llama.cpp prints when a row first runs. The GPU tolerances above were declared before any GPU run. The script refuses a GPU backend whose build folder was not configured for it and a CPU-only build given `-Backend vulkan`, `cuda` or `metal`, but the GPU paths of `llama_logits` have run on CUDA0 only. Each GPU row must also be read for its log lines, because llama.cpp may refuse a combination such as FP32 caches with flash attention on a given device.
 
 ### BPE merges check
 
