@@ -1,0 +1,24 @@
+namespace glyphraft_gguf
+
+// The reason write_faulty leads to in the status line, or "written" when it succeeds. The faults are
+// described at write_faulty. A real full disk needs a small volume and an administrator.
+priv fn reason_of(fault: u64, out: str, bytes: [u8]) -> str needs { Kernel, std.sys.Fs } {
+    try { write_faulty(out,bytes,fault)?; "written" } catch { std.sys.IoError { kind, path } => glyphraft.io_reason(kind,false) }
+}
+
+test "a full disk or a short write in the program's write leaves no output and no temporary file" {
+    provide { std.sys.Host, Kernel } {
+        let dir = std.r#test.TempDir.with_prefix("glyphraft")?.keep()
+        let out = std.path.join(dir,"model.gguf")
+        let bytes = Vec.filled<u8>(4096,7)
+        // Fault 0 is the valid control: it writes and leaves only OUT.
+        assert reason_of(0,out,bytes.view_of()) == "written"
+        assert std.sys.Fs.read(out)? == bytes && std.sys.Fs.list(dir)?.len() == 1
+        std.sys.Fs.remove(out)?
+        for fault in 1..4 {
+            assert reason_of(fault,out,bytes.view_of()) == "disk_full"
+            assert std.sys.Fs.list(dir)?.len() == 0
+        }
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
