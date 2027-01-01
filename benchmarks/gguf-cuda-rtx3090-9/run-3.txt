@@ -1,0 +1,172 @@
+llama.cpp revision 08b5e678f21599aaee453a555ee0007fb18d773e
+backend cuda, device CUDA0
+build options CMAKE_GENERATOR=Visual Studio 17 2022 GGML_NATIVE=ON GGML_OPENMP=OFF GGML_CPU_REPACK=ON GGML_CUDA=ON GGML_VULKAN=OFF GGML_METAL=OFF GGML_CUDA_FA=ON GGML_BLAS=OFF (Release)
+video controller NVIDIA GeForce RTX 3090, driver 32.0.16.2114
+trained 300 steps, loss 5.571241 to 2.7094036e-5
+== row fp32-caches: caches f32, flash attention off, tolerance 0.01
+fp32-caches device CUDA0 | NVIDIA GeForce RTX 3090
+fp32-caches log load_tensors: offloaded 3/3 layers to GPU
+fp32-caches log llama_context: flash_attn = disabled
+fp32-caches log llama_kv_cache: CUDA0 KV buffer size = 0.25 MiB
+fp32-caches length 1 max_logit_diff 1.1324883e-6
+fp32-caches length 2 max_logit_diff 9.536743e-7
+fp32-caches length 127 max_logit_diff 0.00023114681
+fp32-caches length 128 max_logit_diff 0.0007921457
+fp32-caches length 256 max_logit_diff 0.0027813613
+fp32-caches all 256 positions max_logit_diff 0.018015146 largest_logit 15.974219 tolerance 0.01
+fp32-caches greedy bloodtorch [148,32,50,48,50,54,33,10,84,104,101,32,113,117,105,99,107,32,98,114,111,119,110,32,102,111,120,32,106,117,109,112,115,32,111,118,101,114,32,116,104,101,32,108,97,122,121,32,100,111,103,46,32,67,97,102,195,169,32,110,97,195,175,118]
+fp32-caches greedy llama.cpp [148,32,50,48,50,54,33,10,84,104,101,32,113,117,105,99,107,32,98,114,111,119,110,32,102,111,120,32,106,117,109,112,115,32,111,118,101,114,32,116,104,101,32,108,97,122,121,32,100,111,103,46,32,67,97,102,195,169,32,110,97,195,175,118]
+verdict fp32-caches: largest logit distance 0.018015146, tolerance 0.01, within: False, greedy identical: True
+fp32-caches unordered device CUDA0 | NVIDIA GeForce RTX 3090
+fp32-caches unordered length 1 max_logit_diff 1.1324883e-6
+fp32-caches unordered length 2 max_logit_diff 0.13502431
+fp32-caches unordered length 127 max_logit_diff 0.36867332
+fp32-caches unordered length 128 max_logit_diff 0.6273744
+fp32-caches unordered length 256 max_logit_diff 8.739844
+fp32-caches unordered all 256 positions max_logit_diff 18.807894 largest_logit 15.974219 tolerance 0.01
+fp32-caches unordered greedy bloodtorch [148,32,50,48,50,54,33,10,84,104,101,32,113,117,105,99,107,32,98,114,111,119,110,32,102,111,120,32,106,117,109,112,115,32,111,118,101,114,32,116,104,101,32,108,97,122,121,32,100,111,103,46,32,67,97,102,195,169,32,110,97,195,175,118]
+fp32-caches unordered greedy llama.cpp [32,111,103,46,32,98,114,111,103,46,32,207,128,32,102,111,118,101,32,102,111,103,46,32,98,114,32,113,117,105,99,107,32,98,114,32,98,114,111,119,110,32,98,114,32,98,114,32,98,114,111,119,110,32,110,32,98,114,32,108,97,122,121,32]
+fp32-caches parallel device CUDA0 | NVIDIA GeForce RTX 3090
+fp32-caches parallel length 1 max_logit_diff 7.1256995
+fp32-caches parallel length 2 max_logit_diff 0.7509192
+fp32-caches parallel length 127 max_logit_diff 1.1183395
+fp32-caches parallel length 128 max_logit_diff 1.2090533
+fp32-caches parallel length 256 max_logit_diff 6.38974
+fp32-caches parallel all 256 positions max_logit_diff 13.828161 largest_logit 15.974219 tolerance 0.01
+fp32-caches parallel greedy bloodtorch [148,32,50,48,50,54,33,10,84,104,101,32,113,117,105,99,107,32,98,114,111,119,110,32,102,111,120,32,106,117,109,112,115,32,111,118,101,114,32,116,104,101,32,108,97,122,121,32,100,111,103,46,32,67,97,102,195,169,32,110,97,195,175,118]
+fp32-caches parallel greedy llama.cpp [32,50,54,33,10,84,104,101,32,50,54,33,10,84,104,101,32,113,117,105,99,107,32,98,114,111,120,32,102,111,120,32,106,117,109,112,115,32,102,111,118,101,32,116,104,101,32,108,97,122,121,32,100,111,103,46,32,67,97,102,111,120,32,102]
+== row f16-caches: caches f16, flash attention off, tolerance 0.02
+f16-caches device CUDA0 | NVIDIA GeForce RTX 3090
+f16-caches log load_tensors: offloaded 3/3 layers to GPU
+f16-caches log llama_context: flash_attn = disabled
+f16-caches log llama_kv_cache: CUDA0 KV buffer size = 0.12 MiB
+f16-caches length 1 max_logit_diff 0.0010023117
+f16-caches length 2 max_logit_diff 0.00030589104
+f16-caches length 127 max_logit_diff 0.0010886788
+f16-caches length 128 max_logit_diff 0.00068569183
+f16-caches length 256 max_logit_diff 0.009736061
+f16-caches all 256 positions max_logit_diff 0.12716365 largest_logit 15.974219 tolerance 0.02
+f16-caches greedy bloodtorch [148,32,50,48,50,54,33,10,84,104,101,32,113,117,105,99,107,32,98,114,111,119,110,32,102,111,120,32,106,117,109,112,115,32,111,118,101,114,32,116,104,101,32,108,97,122,121,32,100,111,103,46,32,67,97,102,195,169,32,110,97,195,175,118]
+f16-caches greedy llama.cpp [148,32,50,48,50,54,33,10,84,104,101,32,113,117,105,99,107,32,98,114,111,119,110,32,102,111,120,32,106,117,109,112,115,32,111,118,101,114,32,116,104,101,32,108,97,122,121,32,100,111,103,46,32,67,97,102,195,169,32,110,97,195,175,118]
+verdict f16-caches: largest logit distance 0.12716365, tolerance 0.02, within: False, greedy identical: True
+f16-caches unordered device CUDA0 | NVIDIA GeForce RTX 3090
+f16-caches unordered length 1 max_logit_diff 0.0010023117
+f16-caches unordered length 2 max_logit_diff 0.13505626
+f16-caches unordered length 127 max_logit_diff 0.36847818
+f16-caches unordered length 128 max_logit_diff 0.6271107
+f16-caches unordered length 256 max_logit_diff 8.740976
+f16-caches unordered all 256 positions max_logit_diff 18.80936 largest_logit 15.974219 tolerance 0.02
+f16-caches unordered greedy bloodtorch [148,32,50,48,50,54,33,10,84,104,101,32,113,117,105,99,107,32,98,114,111,119,110,32,102,111,120,32,106,117,109,112,115,32,111,118,101,114,32,116,104,101,32,108,97,122,121,32,100,111,103,46,32,67,97,102,195,169,32,110,97,195,175,118]
+f16-caches unordered greedy llama.cpp [32,111,103,46,32,98,114,111,103,46,32,207,128,32,102,111,118,101,32,102,111,103,46,32,98,114,32,113,117,105,99,107,32,98,114,32,98,114,111,119,110,32,98,114,32,98,114,32,98,114,111,119,110,32,110,32,98,114,32,108,97,122,121,32]
+f16-caches parallel device CUDA0 | NVIDIA GeForce RTX 3090
+f16-caches parallel length 1 max_logit_diff 7.1256013
+f16-caches parallel length 2 max_logit_diff 0.7507707
+f16-caches parallel length 127 max_logit_diff 1.1185153
+f16-caches parallel length 128 max_logit_diff 1.2093273
+f16-caches parallel length 256 max_logit_diff 6.388627
+f16-caches parallel all 256 positions max_logit_diff 13.826772 largest_logit 15.974219 tolerance 0.02
+f16-caches parallel greedy bloodtorch [148,32,50,48,50,54,33,10,84,104,101,32,113,117,105,99,107,32,98,114,111,119,110,32,102,111,120,32,106,117,109,112,115,32,111,118,101,114,32,116,104,101,32,108,97,122,121,32,100,111,103,46,32,67,97,102,195,169,32,110,97,195,175,118]
+f16-caches parallel greedy llama.cpp [32,50,54,33,10,84,104,101,32,50,54,33,10,84,104,101,32,113,117,105,99,107,32,98,114,111,120,32,102,111,120,32,106,117,109,112,115,32,102,111,118,101,32,116,104,101,32,108,97,122,121,32,100,111,103,46,32,67,97,102,111,120,32,102]
+== row flash-fp32-caches: caches f32, flash attention on, tolerance 0.01
+flash-fp32-caches device CUDA0 | NVIDIA GeForce RTX 3090
+flash-fp32-caches log load_tensors: offloaded 3/3 layers to GPU
+flash-fp32-caches log llama_context: flash_attn = enabled
+flash-fp32-caches log llama_kv_cache: CUDA0 KV buffer size = 0.25 MiB
+flash-fp32-caches length 1 max_logit_diff 0.0010023117
+flash-fp32-caches length 2 max_logit_diff 0.00021016598
+flash-fp32-caches length 127 max_logit_diff 0.00013136864
+flash-fp32-caches length 128 max_logit_diff 0.0006753206
+flash-fp32-caches length 256 max_logit_diff 0.0013431311
+flash-fp32-caches all 256 positions max_logit_diff 0.017211199 largest_logit 15.974219 tolerance 0.01
+flash-fp32-caches greedy bloodtorch [148,32,50,48,50,54,33,10,84,104,101,32,113,117,105,99,107,32,98,114,111,119,110,32,102,111,120,32,106,117,109,112,115,32,111,118,101,114,32,116,104,101,32,108,97,122,121,32,100,111,103,46,32,67,97,102,195,169,32,110,97,195,175,118]
+flash-fp32-caches greedy llama.cpp [148,32,50,48,50,54,33,10,84,104,101,32,113,117,105,99,107,32,98,114,111,119,110,32,102,111,120,32,106,117,109,112,115,32,111,118,101,114,32,116,104,101,32,108,97,122,121,32,100,111,103,46,32,67,97,102,195,169,32,110,97,195,175,118]
+verdict flash-fp32-caches: largest logit distance 0.017211199, tolerance 0.01, within: False, greedy identical: True
+flash-fp32-caches unordered device CUDA0 | NVIDIA GeForce RTX 3090
+flash-fp32-caches unordered length 1 max_logit_diff 0.0010023117
+flash-fp32-caches unordered length 2 max_logit_diff 0.13504004
+flash-fp32-caches unordered length 127 max_logit_diff 0.36873126
+flash-fp32-caches unordered length 128 max_logit_diff 0.62735796
+flash-fp32-caches unordered length 256 max_logit_diff 8.740332
+flash-fp32-caches unordered all 256 positions max_logit_diff 18.808535 largest_logit 15.974219 tolerance 0.01
+flash-fp32-caches unordered greedy bloodtorch [148,32,50,48,50,54,33,10,84,104,101,32,113,117,105,99,107,32,98,114,111,119,110,32,102,111,120,32,106,117,109,112,115,32,111,118,101,114,32,116,104,101,32,108,97,122,121,32,100,111,103,46,32,67,97,102,195,169,32,110,97,195,175,118]
+flash-fp32-caches unordered greedy llama.cpp [32,111,103,46,32,98,114,111,103,46,32,207,128,32,102,111,118,101,32,102,111,103,46,32,98,114,32,113,117,105,99,107,32,98,114,32,98,114,111,119,110,32,98,114,32,98,114,32,98,114,111,119,110,32,110,32,98,114,32,108,97,122,121,32]
+flash-fp32-caches parallel device CUDA0 | NVIDIA GeForce RTX 3090
+flash-fp32-caches parallel length 1 max_logit_diff 7.1256013
+flash-fp32-caches parallel length 2 max_logit_diff 0.75090337
+flash-fp32-caches parallel length 127 max_logit_diff 1.1183424
+flash-fp32-caches parallel length 128 max_logit_diff 1.2090702
+flash-fp32-caches parallel length 256 max_logit_diff 6.3898115
+flash-fp32-caches parallel all 256 positions max_logit_diff 13.828546 largest_logit 15.974219 tolerance 0.01
+flash-fp32-caches parallel greedy bloodtorch [148,32,50,48,50,54,33,10,84,104,101,32,113,117,105,99,107,32,98,114,111,119,110,32,102,111,120,32,106,117,109,112,115,32,111,118,101,114,32,116,104,101,32,108,97,122,121,32,100,111,103,46,32,67,97,102,195,169,32,110,97,195,175,118]
+flash-fp32-caches parallel greedy llama.cpp [32,50,54,33,10,84,104,101,32,50,54,33,10,84,104,101,32,113,117,105,99,107,32,98,114,111,120,32,102,111,120,32,106,117,109,112,115,32,102,111,118,101,32,116,104,101,32,108,97,122,121,32,100,111,103,46,32,67,97,102,111,120,32,102]
+== row flash-f16-caches: caches f16, flash attention on, tolerance 0.02
+flash-f16-caches device CUDA0 | NVIDIA GeForce RTX 3090
+flash-f16-caches log load_tensors: offloaded 3/3 layers to GPU
+flash-f16-caches log llama_context: flash_attn = enabled
+flash-f16-caches log llama_kv_cache: CUDA0 KV buffer size = 0.12 MiB
+flash-f16-caches length 1 max_logit_diff 0.0010023117
+flash-f16-caches length 2 max_logit_diff 0.00021016598
+flash-f16-caches length 127 max_logit_diff 0.00013136864
+flash-f16-caches length 128 max_logit_diff 0.0006753206
+flash-f16-caches length 256 max_logit_diff 0.0013431311
+flash-f16-caches all 256 positions max_logit_diff 0.017211199 largest_logit 15.974219 tolerance 0.02
+flash-f16-caches greedy bloodtorch [148,32,50,48,50,54,33,10,84,104,101,32,113,117,105,99,107,32,98,114,111,119,110,32,102,111,120,32,106,117,109,112,115,32,111,118,101,114,32,116,104,101,32,108,97,122,121,32,100,111,103,46,32,67,97,102,195,169,32,110,97,195,175,118]
+flash-f16-caches greedy llama.cpp [148,32,50,48,50,54,33,10,84,104,101,32,113,117,105,99,107,32,98,114,111,119,110,32,102,111,120,32,106,117,109,112,115,32,111,118,101,114,32,116,104,101,32,108,97,122,121,32,100,111,103,46,32,67,97,102,195,169,32,110,97,195,175,118]
+verdict flash-f16-caches: largest logit distance 0.017211199, tolerance 0.02, within: True, greedy identical: True
+flash-f16-caches unordered device CUDA0 | NVIDIA GeForce RTX 3090
+flash-f16-caches unordered length 1 max_logit_diff 0.0010023117
+flash-f16-caches unordered length 2 max_logit_diff 0.13504004
+flash-f16-caches unordered length 127 max_logit_diff 0.36873126
+flash-f16-caches unordered length 128 max_logit_diff 0.62735796
+flash-f16-caches unordered length 256 max_logit_diff 8.740332
+flash-f16-caches unordered all 256 positions max_logit_diff 18.808535 largest_logit 15.974219 tolerance 0.02
+flash-f16-caches unordered greedy bloodtorch [148,32,50,48,50,54,33,10,84,104,101,32,113,117,105,99,107,32,98,114,111,119,110,32,102,111,120,32,106,117,109,112,115,32,111,118,101,114,32,116,104,101,32,108,97,122,121,32,100,111,103,46,32,67,97,102,195,169,32,110,97,195,175,118]
+flash-f16-caches unordered greedy llama.cpp [32,111,103,46,32,98,114,111,103,46,32,207,128,32,102,111,118,101,32,102,111,103,46,32,98,114,32,113,117,105,99,107,32,98,114,32,98,114,111,119,110,32,98,114,32,98,114,32,98,114,111,119,110,32,110,32,98,114,32,108,97,122,121,32]
+flash-f16-caches parallel device CUDA0 | NVIDIA GeForce RTX 3090
+flash-f16-caches parallel length 1 max_logit_diff 7.1256013
+flash-f16-caches parallel length 2 max_logit_diff 0.75090337
+flash-f16-caches parallel length 127 max_logit_diff 1.1183424
+flash-f16-caches parallel length 128 max_logit_diff 1.2090702
+flash-f16-caches parallel length 256 max_logit_diff 6.3898115
+flash-f16-caches parallel all 256 positions max_logit_diff 13.828546 largest_logit 15.974219 tolerance 0.02
+flash-f16-caches parallel greedy bloodtorch [148,32,50,48,50,54,33,10,84,104,101,32,113,117,105,99,107,32,98,114,111,119,110,32,102,111,120,32,106,117,109,112,115,32,111,118,101,114,32,116,104,101,32,108,97,122,121,32,100,111,103,46,32,67,97,102,195,169,32,110,97,195,175,118]
+flash-f16-caches parallel greedy llama.cpp [32,50,54,33,10,84,104,101,32,50,54,33,10,84,104,101,32,113,117,105,99,107,32,98,114,111,120,32,102,111,120,32,106,117,109,112,115,32,102,111,118,101,32,116,104,101,32,108,97,122,121,32,100,111,103,46,32,67,97,102,111,120,32,102]
+== row defaults: caches default, flash attention default, tolerance 0.02
+defaults device CUDA0 | NVIDIA GeForce RTX 3090
+defaults log load_tensors: offloaded 3/3 layers to GPU
+defaults log llama_context: flash_attn = auto
+defaults log llama_kv_cache: CUDA0 KV buffer size = 0.12 MiB
+defaults log resolve_fused_ops: layer 0 is assigned to device CUDA0 but Flash Attention is assigned to device CPU (usually due to missing support)
+defaults log resolve_fused_ops: Flash Attention not supported, set to disabled
+defaults log sched_reserve: flash attention disabled, recreating the memory with transposed V
+defaults length 1 max_logit_diff 0.0010023117
+defaults length 2 max_logit_diff 0.00030589104
+defaults length 127 max_logit_diff 0.0010886788
+defaults length 128 max_logit_diff 0.00068569183
+defaults length 256 max_logit_diff 0.009736061
+defaults all 256 positions max_logit_diff 0.12716365 largest_logit 15.974219 tolerance 0.02
+defaults greedy bloodtorch [148,32,50,48,50,54,33,10,84,104,101,32,113,117,105,99,107,32,98,114,111,119,110,32,102,111,120,32,106,117,109,112,115,32,111,118,101,114,32,116,104,101,32,108,97,122,121,32,100,111,103,46,32,67,97,102,195,169,32,110,97,195,175,118]
+defaults greedy llama.cpp [148,32,50,48,50,54,33,10,84,104,101,32,113,117,105,99,107,32,98,114,111,119,110,32,102,111,120,32,106,117,109,112,115,32,111,118,101,114,32,116,104,101,32,108,97,122,121,32,100,111,103,46,32,67,97,102,195,169,32,110,97,195,175,118]
+verdict defaults: largest logit distance 0.12716365, tolerance 0.02, within: False, greedy identical: True
+defaults unordered device CUDA0 | NVIDIA GeForce RTX 3090
+defaults unordered length 1 max_logit_diff 0.0010023117
+defaults unordered length 2 max_logit_diff 0.13505626
+defaults unordered length 127 max_logit_diff 0.36847818
+defaults unordered length 128 max_logit_diff 0.6271107
+defaults unordered length 256 max_logit_diff 8.740976
+defaults unordered all 256 positions max_logit_diff 18.80936 largest_logit 15.974219 tolerance 0.02
+defaults unordered greedy bloodtorch [148,32,50,48,50,54,33,10,84,104,101,32,113,117,105,99,107,32,98,114,111,119,110,32,102,111,120,32,106,117,109,112,115,32,111,118,101,114,32,116,104,101,32,108,97,122,121,32,100,111,103,46,32,67,97,102,195,169,32,110,97,195,175,118]
+defaults unordered greedy llama.cpp [32,111,103,46,32,98,114,111,103,46,32,207,128,32,102,111,118,101,32,102,111,103,46,32,98,114,32,113,117,105,99,107,32,98,114,32,98,114,111,119,110,32,98,114,32,98,114,32,98,114,111,119,110,32,110,32,98,114,32,108,97,122,121,32]
+defaults parallel device CUDA0 | NVIDIA GeForce RTX 3090
+defaults parallel length 1 max_logit_diff 7.1256013
+defaults parallel length 2 max_logit_diff 0.7507707
+defaults parallel length 127 max_logit_diff 1.1185153
+defaults parallel length 128 max_logit_diff 1.2093273
+defaults parallel length 256 max_logit_diff 6.388627
+defaults parallel all 256 positions max_logit_diff 13.826772 largest_logit 15.974219 tolerance 0.02
+defaults parallel greedy bloodtorch [148,32,50,48,50,54,33,10,84,104,101,32,113,117,105,99,107,32,98,114,111,119,110,32,102,111,120,32,106,117,109,112,115,32,111,118,101,114,32,116,104,101,32,108,97,122,121,32,100,111,103,46,32,67,97,102,195,169,32,110,97,195,175,118]
+defaults parallel greedy llama.cpp [32,50,54,33,10,84,104,101,32,50,54,33,10,84,104,101,32,113,117,105,99,107,32,98,114,111,120,32,102,111,120,32,106,117,109,112,115,32,102,111,118,101,32,116,104,101,32,108,97,122,121,32,100,111,103,46,32,67,97,102,111,120,32,102]
+FAIL: fp32-caches: a logit moved by 0.018015146, above the tolerance 0.01
+FAIL: f16-caches: a logit moved by 0.12716365, above the tolerance 0.02
+FAIL: flash-fp32-caches: a logit moved by 0.017211199, above the tolerance 0.01
+FAIL: defaults: a logit moved by 0.12716365, above the tolerance 0.02

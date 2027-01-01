@@ -1,1 +1,1 @@
-Workspace { members: [".", "cli", "verify/roundtrip", "verify/stream", "verify/published", "verify/gguf"] }
+Workspace { members: [".", "cli", "verify/roundtrip", "verify/stream", "verify/published", "verify/gguf", "verify/quantized"] }

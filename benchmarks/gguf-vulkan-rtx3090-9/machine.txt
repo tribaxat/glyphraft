@@ -1,0 +1,21 @@
+=== before run 1 2027-01-01T09:13:55+01:00
+name, driver_version, clocks.current.sm [MHz], clocks.current.memory [MHz], utilization.gpu [%], memory.used [MiB], temperature.gpu, power.draw [W]
+NVIDIA GeForce RTX 3090, 621.14, 210 MHz, 405 MHz, 3 %, 1198 MiB, 45.94, 40.24 W
+18
+=== after run 1
+clocks.current.sm [MHz], clocks.current.memory [MHz], utilization.gpu [%], temperature.gpu, power.draw [W]
+1725 MHz, 9751 MHz, 0 %, 52.94, 130.06 W
+=== before run 2 2027-01-01T09:15:07+01:00
+name, driver_version, clocks.current.sm [MHz], clocks.current.memory [MHz], utilization.gpu [%], memory.used [MiB], temperature.gpu, power.draw [W]
+NVIDIA GeForce RTX 3090, 621.14, 1725 MHz, 9751 MHz, 0 %, 1201 MiB, 53.03, 129.95 W
+19
+=== after run 2
+clocks.current.sm [MHz], clocks.current.memory [MHz], utilization.gpu [%], temperature.gpu, power.draw [W]
+1725 MHz, 9751 MHz, 0 %, 54.75, 131.02 W
+=== before run 3 2027-01-01T09:16:08+01:00
+name, driver_version, clocks.current.sm [MHz], clocks.current.memory [MHz], utilization.gpu [%], memory.used [MiB], temperature.gpu, power.draw [W]
+NVIDIA GeForce RTX 3090, 621.14, 1725 MHz, 9751 MHz, 0 %, 1201 MiB, 54.75, 131.02 W
+2
+=== after run 3
+clocks.current.sm [MHz], clocks.current.memory [MHz], utilization.gpu [%], temperature.gpu, power.draw [W]
+1725 MHz, 9751 MHz, 0 %, 56.25, 131.94 W

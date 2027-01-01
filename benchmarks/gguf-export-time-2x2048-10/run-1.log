@@ -1,0 +1,5 @@
+== 2x2048-64-heads
+2x2048 101246976 parameters, trained 80 steps, loss 6.0684843 to 0.23659408
+{"status":"ok","exit":0,"reason":"written","bytes":407099328}
+export checkpoint 404,987,952 bytes, GGUF 407,099,328 bytes, peak working set 2,063 MiB (5.34 x checkpoint), peak commit 2,066 MiB, 1.5 s (not a result)
+every row exported

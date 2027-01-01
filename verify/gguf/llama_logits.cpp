@@ -1,16 +1,24 @@
 // Comparison program for verify/gguf.ps1. It links llama.cpp and is not part of GlyphRaft.
 //
-//   llama_logits MODEL IDS LOGITS LAST PROMPT STEPS GREEDY
+//   llama_logits MODEL IDS LOGITS LAST PROMPT STEPS GREEDY [KV [FLASH [DEVICE [UBATCH]]]]
 //
-// Reads token IDs, one per line, from IDS and processes them in one batch. Writes the
+// Reads token IDs, one per line, from IDS and processes them in one batch, split into micro-batches of
+// UBATCH tokens when given (default: one), to show whether the micro-batch size moves the logits. Writes the
 // logits of every position to LOGITS as little-endian float32, position by position.
 // For each of the lengths 1, 2, 127, 128 and all IDs that fits and is longer than the
 // one before, processes that many IDs in a new context and writes the logits of its
 // last position to LAST, in that order.
 // Then processes the first PROMPT IDs again in a new context, continues them greedily
 // for STEPS tokens, the lowest ID winning a tie, and writes the chosen IDs to GREEDY.
-// Flash attention is off, so attention takes the plain softmax path, and the K and V
-// caches hold FP32. llama.cpp's default F16 caches round keys, queries and values.
+// Without the optional arguments flash attention is off, so attention takes the plain softmax
+// path, and the K and V caches hold FP32. llama.cpp's default F16 caches round keys, queries and
+// values. The optional arguments change that:
+//   KV      f32, f16, or default (leave llama.cpp's own choice)
+//   FLASH   off, on, auto, or default (leave llama.cpp's own choice)
+//   DEVICE  default (no device is chosen), cpu (no GPU, no offload), or a part of a GPU device name such as Vulkan0, CUDA0 or MTL0:
+//           every layer runs on the first device that matches, and the program fails if none does.
+// UBATCH is the micro-batch size of the batch of all positions.
+// With DEVICE it prints device NAME | DESCRIPTION for the device that runs the model.
 #include "llama.h"
 
 #include <cstdio>
@@ -24,16 +32,23 @@ static int fail(const char * message) {
     return 1;
 }
 
-static llama_context * make_context(llama_model * model, int n) {
+static std::string kv = "f32";
+static std::string flash = "off";
+
+static llama_context * make_context(llama_model * model, int n, int ubatch = 0) {
     llama_context_params p = llama_context_default_params();
     p.n_ctx = n;
     p.n_batch = n;
-    p.n_ubatch = n;
+    p.n_ubatch = ubatch > 0 && ubatch < n ? ubatch : n;
     p.n_threads = 4;
     p.n_threads_batch = 4;
-    p.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED;
-    p.type_k = GGML_TYPE_F32;
-    p.type_v = GGML_TYPE_F32;
+    if (flash != "default") {
+        p.flash_attn_type = flash == "on" ? LLAMA_FLASH_ATTN_TYPE_ENABLED : flash == "auto" ? LLAMA_FLASH_ATTN_TYPE_AUTO : LLAMA_FLASH_ATTN_TYPE_DISABLED;
+    }
+    if (kv != "default") {
+        p.type_k = kv == "f16" ? GGML_TYPE_F16 : GGML_TYPE_F32;
+        p.type_v = p.type_k;
+    }
     p.no_perf = true;
     return llama_init_from_model(model, p);
 }
@@ -59,7 +74,12 @@ static std::vector<int32_t> process(llama_context * ctx, const std::vector<llama
 }
 
 int main(int argc, char ** argv) {
-    if (argc != 8) { return fail("usage: llama_logits MODEL IDS LOGITS LAST PROMPT STEPS GREEDY"); }
+    if (argc < 8 || argc > 12) { return fail("usage: llama_logits MODEL IDS LOGITS LAST PROMPT STEPS GREEDY [KV [FLASH [DEVICE [UBATCH]]]]"); }
+    if (argc > 8) { kv = argv[8]; }
+    if (argc > 9) { flash = argv[9]; }
+    const std::string where = argc > 10 && std::string(argv[10]) != "default" ? argv[10] : "";
+    const int ubatch = argc > 11 ? (int) std::strtol(argv[11], nullptr, 10) : 0;
+    if ((kv != "f32" && kv != "f16" && kv != "default") || (flash != "off" && flash != "on" && flash != "auto" && flash != "default")) { return fail("bad KV or FLASH"); }
     std::vector<llama_token> ids;
     {
         std::ifstream in(argv[2]);
@@ -71,11 +91,27 @@ int main(int argc, char ** argv) {
     if (ids.empty() || prompt < 1 || prompt > (long) ids.size() || steps < 1) { return fail("bad IDS, PROMPT or STEPS"); }
 
     llama_backend_init();
-    llama_model * model = llama_model_load_from_file(argv[1], llama_model_default_params());
+    llama_model_params mp = llama_model_default_params();
+    ggml_backend_dev_t chosen[2] = {nullptr, nullptr};
+    if (!where.empty()) {
+        for (size_t i = 0; i < ggml_backend_dev_count(); i++) {
+            ggml_backend_dev_t d = ggml_backend_dev_get(i);
+            const bool gpu = ggml_backend_dev_type(d) == GGML_BACKEND_DEVICE_TYPE_GPU || ggml_backend_dev_type(d) == GGML_BACKEND_DEVICE_TYPE_IGPU;
+            const bool cpu = ggml_backend_dev_type(d) == GGML_BACKEND_DEVICE_TYPE_CPU;
+            if (where == "cpu" ? cpu : (gpu && std::string(ggml_backend_dev_name(d)).find(where) != std::string::npos)) { chosen[0] = d; break; }
+        }
+        if (!chosen[0]) { return fail("no device matches DEVICE"); }
+        mp.devices = chosen;
+        mp.n_gpu_layers = where == "cpu" ? 0 : 999;
+        mp.main_gpu = 0;
+        std::printf("device %s | %s\n", ggml_backend_dev_name(chosen[0]), ggml_backend_dev_description(chosen[0]));
+        std::fflush(stdout);
+    }
+    llama_model * model = llama_model_load_from_file(argv[1], mp);
     if (!model) { return fail("model refused"); }
     const int32_t vocab = llama_vocab_n_tokens(llama_model_get_vocab(model));
 
-    llama_context * ctx = make_context(model, (int) ids.size());
+    llama_context * ctx = make_context(model, (int) ids.size(), ubatch);
     if (!ctx) { return fail("context refused"); }
     const std::vector<int32_t> at = process(ctx, ids, 0, ids.size());
     if (at.size() != ids.size()) { return fail("batch refused"); }
