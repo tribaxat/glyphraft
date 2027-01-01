@@ -2,17 +2,17 @@ namespace ggufcheck
 
 // A bound on how far llama.cpp's default F16 key and value caches can move the logits, computed from the
 // BloodTorch model itself and never from llama.cpp's output. The derivation and every assumption are in
-// docs/gguf.md#error-bound-for-f16-caches. It is a first-order probabilistic bound: every rounding error is an
-// independent variable bounded by the unit roundoff (a sub-Gaussian with that scale), the gains are the model's own
-// Jacobians on a direction independent of the weights, and the result is F16_TAIL standard deviations.
+// docs/gguf.md#error-bound-for-f16-caches. It is a first-order heuristic estimate, not a proven bound and with no
+// stated failure probability: the rounding errors enter as norm bounds, the gains are RMS gains of the model's own
+// Jacobians (they assume the error has no preferred direction against the weights), and F16_TAIL scales the result.
 
 // Unit roundoff of F16: 2^-11. A stored element below 2^-14 in magnitude is a subnormal, whose absolute error is at
 // most 2^-25 instead.
 const F16_U: f64 = 0.00048828125
 const F16_TINY: f64 = 0.0000000298023223876953125
-// Tail of the bound. A sum of independent errors e_i bounded by u_i stays within t*sqrt(sum u_i^2) except with
-// probability 2 exp(-t^2/2) (Hoeffding). 256 positions times 257 logits are checked, so 7.5 keeps the chance of
-// any one of them beyond it under 1e-7.
+// Tail factor, applied once at the end. Hoeffding (a sum of independent errors e_i bounded by u_i stays within
+// t*sqrt(sum u_i^2) except with probability 2 exp(-t^2/2)) motivates it for the last step only. It is not a failure
+// probability for the whole chain.
 const F16_TAIL: f64 = 7.5
 
 fn f16_max(a: f64, b: f64) -> f64 { if a > b { a } else { b } }
