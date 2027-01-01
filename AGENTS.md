@@ -24,6 +24,7 @@ Run in PowerShell 7.
 | GGUF export against llama.cpp | `pwsh -NoProfile -File verify/gguf.ps1 -LlamaBuild runs\gguf-check` after the [llama.cpp build](docs/gguf.md#llamacpp) |
 | Release exe built twice, its hash and notice | `pwsh -NoProfile -File verify/release_exe.ps1` (`-Release` for a release, see the [release guide](docs/release.md)) |
 | Larger and longer GGUF exports, training files, export memory | `pwsh -NoProfile -File verify/gguf_large.ps1 -LlamaBuild runs\gguf-check`, or `-ExportOnly` without llama.cpp |
+| Quantized copies of a GGUF export against BloodTorch | `pwsh -NoProfile -File verify/quantized.ps1 -LlamaBuild runs\gguf-check` after the [llama.cpp build](docs/gguf.md#llamacpp) with the `llama-quantize` target |
 
 `build.ps1` sets the compiler paths only for its own run. To call `blood.exe` directly, set them once per session:
 
