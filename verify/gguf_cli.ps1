@@ -23,8 +23,8 @@ try {
 
     # A BT03 file of 2 layers and width 64 with zero weights, which GlyphRaft accepts as a model.
     # $Pairs are the merges as left and right token numbers in rank order, one pair of 32-bit words each.
-    function New-Checkpoint([string]$Path, [int[]]$Pairs = @(), [bool]$Memory = $false) {
-        $w = 64; $layers = 2; $Merges = $Pairs.Count / 2
+    function New-Checkpoint([string]$Path, [int[]]$Pairs = @(), [bool]$Memory = $false, [int]$w = 64, [int]$layers = 2) {
+        $Merges = $Pairs.Count / 2
         $p = (257 + $Merges) * $w + $layers * (12 * $w * $w + 13 * $w) + 2 * $w + $(if ($Memory) { 17 * $w } else { 0 })
         $stream = [IO.File]::Create($Path)
         $b = New-Object IO.BinaryWriter($stream)
@@ -170,6 +170,40 @@ try {
     Remove-Item "$work\enough.gguf"
     Assert-Line (Invoke-Cli @($good, "$work\bad.gguf") @{ GLYPHRAFT_GGUF_MEMORY_BYTES = 'many' }) 'memory budget not a number' 2 'error' 'usage'
     Assert-Folder $work @() 'A bad memory budget'
+
+    # Memory without the variable: the system's own figure for available memory. A file whose estimate
+    # (6 times its size) is twice that figure is refused before it is read, and the valid control above
+    # (the good model without the variable) is written. The file only has a length, it holds no data.
+    $free = [uint64](Get-CimInstance Win32_OperatingSystem).FreePhysicalMemory * 1024
+    $huge = [IO.File]::Create("$in\huge.bt03")
+    $huge.Write([Text.Encoding]::ASCII.GetBytes('BT03'), 0, 4)
+    $huge.SetLength([long]($free / 3))
+    $huge.Close()
+    $r = Invoke-Cli @("$in\huge.bt03", "$work\huge.gguf")
+    Assert-Line $r 'declared size above available memory' 1 'refused' 'not_enough_memory' 'bytes' { param($v) $v -eq 6 * (Get-Item "$in\huge.bt03").Length }
+    Assert-Folder $work @() 'The refusal for the size of the file'
+    Remove-Item "$in\huge.bt03"
+
+    # A process stopped during the write leaves neither OUT nor a temporary file. The model is large so
+    # the write and the flush take long enough to see the temporary file, then the process is stopped.
+    New-Checkpoint "$in\large.bt03" -w 1024 -layers 8
+    $large = Invoke-Cli @("$in\large.bt03", "$work\large-control.gguf")
+    Assert-Line $large 'large control' 0 'ok' 'written' 'bytes' { param($v) $v -gt 100000000 }
+    Assert-Folder $work @('large-control.gguf') 'The large control'
+    Remove-Item "$work\large-control.gguf"
+    $psi = New-Object Diagnostics.ProcessStartInfo $exe
+    $psi.ArgumentList.Add("$in\large.bt03"); $psi.ArgumentList.Add("$work\killed.gguf")
+    $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true; $psi.UseShellExecute = $false
+    $proc = [Diagnostics.Process]::Start($psi)
+    $seen = $false
+    while (!$proc.HasExited) {
+        if (Get-ChildItem -LiteralPath $work -Filter 'killed.gguf.*.tmp' -Force) { $seen = $true; $proc.Kill(); break }
+    }
+    $proc.WaitForExit()
+    if (!$seen) { throw "The temporary file was never seen during the write (exit $($proc.ExitCode)), so the stop was not tested" }
+    for ($i = 0; $i -lt 50 -and (Get-ChildItem -LiteralPath $work -Force); $i++) { Start-Sleep -Milliseconds 100 }
+    Assert-Folder $work @() 'A process stopped during the write'
+    Remove-Item "$in\large.bt03"
 
     # Paths with characters outside ASCII work for the input and the output.
     $name = "m$([char]0xFC)$([char]0x6F22)$([char]0x5B57)"

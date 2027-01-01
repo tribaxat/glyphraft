@@ -2,6 +2,10 @@ Package {
     name: "glyphraft_gguf"
     entry: "glyphraft_gguf.main"
     caps: [.Env, .Fs, .Scheduler, .Stdio]
+    ffi: Ffi {
+        symbols: ["GlobalMemoryStatusEx","CreateFileW","WriteFile","FlushFileBuffers","CreateHardLinkW","CloseHandle","GetLastError"]
+        windows: Link { libs: ["kernel32"] }
+    }
     deps: [
         Dep { name: "glyphraft", source: .Path { path: ".." }, caps: [.Fs, .Scheduler] }
     ]
