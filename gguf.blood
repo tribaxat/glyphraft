@@ -17,8 +17,14 @@ enum GgufError {
     Memory,
     AbsolutePositions,
     Merges { count: u64 },
+    DuplicateToken { first: u64, second: u64 },
     Context { context: u64 },
-    Unmapped { index: u64 }
+    Unmapped { index: u64 },
+    // Files that are no BloodTorch model checkpoint, told apart from damage so a host can say what it got.
+    Adapter,
+    DocumentIndex,
+    ImportedBase,
+    PairedWeights
 }
 
 // One tensor of the file: `n` values of `p` from `at`. When `reorder` is the model
@@ -91,7 +97,7 @@ priv fn check_mapping(g: bloodtorch.GPT, all: [Piece]) fails { GgufError } {
     }
 }
 
-// GPT-2's printable form of a byte, which llama.cpp's "gpt2" tokenizer expects.
+// GPT-2's printable form of every byte, which llama.cpp's "gpt2" tokenizer expects.
 priv fn byte_text(b: u64) -> Vec<u8> {
     let code = b
     if !((b >= 0x21 && b <= 0x7e) || (b >= 0xa1 && b <= 0xac) || (b >= 0xae && b <= 0xff)) {
@@ -141,8 +147,35 @@ priv fn put_str(mut b: std.bytes.Bytes, key: str, v: str) {
 
 priv fn gguf_padding(n: u64) -> u64 { (GGUF_ALIGNMENT-n%GGUF_ALIGNMENT)%GGUF_ALIGNMENT }
 
-// Metadata for llama.cpp's "gptneox" graph and a byte tokenizer without merges.
-priv fn gguf_metadata(g: bloodtorch.GPT, context: u64, mut b: std.bytes.Bytes) -> u64 {
+// The text of every token in BloodTorch's order: the bytes, the end marker, then
+// each merge's bytes, all in GPT-2's printable form.
+priv fn token_texts(tok: bloodtorch.Tokenizer) -> Vec<str> {
+    let bytes = Vec.new<Vec<u8>>()
+    for i in 0..256u64 { bytes.push(byte_text(i)) }
+    let out = Vec.with_capacity<str>(tok.vocab())
+    for i in 0..tok.vocab() {
+        if i == 256 { out.push(END_TEXT.clone()); continue }
+        let text = std.bytes.Bytes.new()
+        for x in tok.pieces[i] { text.push_bytes(bytes[x.to_u64()].view_of()) }
+        out.push(std.bytes.Bytes.into_str_lossy(move text))
+    }
+    out
+}
+
+// llama.cpp stops the whole program when two tokens have the same text.
+priv fn check_texts(texts: [str]) fails { GgufError } {
+    let seen = Map.new<str,u64>()
+    for i in 0..texts.len() {
+        if seen.contains(texts[i]) { fail GgufError.DuplicateToken { first: seen.get(texts[i]) ?? i, second: i } }
+        seen.insert(texts[i].clone(),i)
+    }
+}
+
+// Metadata for llama.cpp's "gptneox" graph. A model without merges gets the "gpt-2"
+// rule, under which every byte of a text is one token. With merges no rule of
+// llama.cpp splits like BloodTorch (docs/gguf.md), so the file names none and says
+// that typed text gets other IDs.
+priv fn gguf_metadata(g: bloodtorch.GPT, tok: bloodtorch.Tokenizer, texts: [str], context: u64, mut b: std.bytes.Bytes) -> u64 {
     let w = g.width
     put_str(mut b,"general.architecture","gptneox")
     put_str(mut b,"general.name","BloodTorch ${g.layers}x$w")
@@ -159,39 +192,45 @@ priv fn gguf_metadata(g: bloodtorch.GPT, context: u64, mut b: std.bytes.Bytes) -
     put_bool(mut b,"gptneox.use_parallel_residual",false)
     put_str(mut b,"gptneox.hidden_activation","gelu")
     put_str(mut b,"tokenizer.ggml.model","gpt2")
-    put_str(mut b,"tokenizer.ggml.pre","gpt-2")
+    if tok.merges.is_empty() { put_str(mut b,"tokenizer.ggml.pre","gpt-2") }
     put_key(mut b,"tokenizer.ggml.tokens",GGUF_ARRAY)
     b.push_u32_le(GGUF_STRING)
-    b.push_u64_le(257)
-    for i in 0..256u64 { put_text(mut b,byte_text(i).view_of()) }
-    put_text(mut b,std.bytes.of_str(END_TEXT).view_of())
+    b.push_u64_le(texts.len())
+    for t in texts { put_text(mut b,std.bytes.of_str(t).view_of()) }
     put_key(mut b,"tokenizer.ggml.token_type",GGUF_ARRAY)
     b.push_u32_le(5)
-    b.push_u64_le(257)
-    for i in 0..257u64 { b.push_u32_le(if i < 256 { 1 } else { 3 }) }
+    b.push_u64_le(texts.len())
+    for i in 0..texts.len() { b.push_u32_le(if i == 256 { 3 } else { 1 }) }
     put_key(mut b,"tokenizer.ggml.merges",GGUF_ARRAY)
     b.push_u32_le(GGUF_STRING)
-    b.push_u64_le(0)
+    b.push_u64_le(tok.merges.len())
+    for m in tok.merges { put_text(mut b,std.bytes.of_str("${texts[m.left]} ${texts[m.right]}").view_of()) }
     put_u32(mut b,"tokenizer.ggml.bos_token_id",256)
     put_u32(mut b,"tokenizer.ggml.eos_token_id",256)
     put_bool(mut b,"tokenizer.ggml.add_bos_token",true)
     put_bool(mut b,"tokenizer.ggml.add_eos_token",false)
-    23
+    if tok.merges.is_empty() { return 23 }
+    put_str(mut b,"glyphraft.tokenizer.pre_split","bloodtorch")
+    put_bool(mut b,"glyphraft.tokenizer.typed_text",false)
+    24
 }
 
 // Text of token 256, which starts every document and ends generation.
 priv const END_TEXT: str = "<|endoftext|>"
 
-// GGUF version 3 bytes of a byte-level BloodTorch model with rotary positions,
-// FP32 throughout. `context` is the length it was trained for.
+// GGUF version 3 bytes of a BloodTorch model with rotary positions, FP32
+// throughout. Token IDs are BloodTorch's; typed text is exact only without merges. `context` is the length it was trained for.
 fn gguf(s: bloodtorch.TrainingState, context: u64) -> Vec<u8> fails { GgufError } {
     let g = s.g
     if g.memory { fail GgufError.Memory }
     if g.absolute_head != 0 { fail GgufError.AbsolutePositions }
-    if g.vocab != 257 || s.tok.merges.len() != 0 { fail GgufError.Merges { count: g.vocab-std.num.min(g.vocab,257) } }
+    // An imported tokenizer splits text by other rules than a checkpoint's.
+    if s.tok.external { fail GgufError.Merges { count: s.tok.merges.len() } }
     if context == 0 || context > 4096 { fail GgufError.Context { context } }
     // A state built in Blood may not match its shape.
-    if s.p.len() != g.count() || !g.shape_error().is_empty() { fail GgufError.Unmapped { index: s.p.len() } }
+    if s.p.len() != g.count() || g.vocab != s.tok.vocab() || !g.shape_error().is_empty() { fail GgufError.Unmapped { index: s.p.len() } }
+    let texts = token_texts(s.tok)
+    check_texts(texts.view_of())?
     let all = gguf_pieces(g)
     check_mapping(g,all)?
     let head = std.bytes.Bytes.new()
@@ -200,7 +239,7 @@ fn gguf(s: bloodtorch.TrainingState, context: u64) -> Vec<u8> fails { GgufError 
     head.push_u64_le(all.len())
     let kv_count_at = head.len()
     head.push_u64_le(0)
-    let kv = gguf_metadata(g,context,mut head)
+    let kv = gguf_metadata(g,s.tok,texts.view_of(),context,mut head)
     let data: u64 = 0
     for x in all {
         put_text(mut head,std.bytes.of_str(x.name).view_of())
@@ -224,23 +263,69 @@ fn gguf(s: bloodtorch.TrainingState, context: u64) -> Vec<u8> fails { GgufError 
     std.bytes.Bytes.into_vec(move out)
 }
 
-// GGUF bytes of a BloodTorch inference file (BT01, BT02, BT03) or training file
-// (BTR1, BTR2, BTR3). A training file with a moving average exports the average.
-fn gguf_checkpoint(bytes: [u8]) -> Vec<u8> fails { GgufError } {
+// Four-byte file tags in the order the bytes appear: BTP1 (imported GPT-2 base), BTA1
+// (translation readout) and BTV1, the tag reserved for a paired text and visual
+// checkpoint. BloodTorch v0.6.2 writes no paired file, so BTV1 only names the refusal.
+priv const TAG_BTP1: u32 = 0x31505442
+priv const TAG_BTA1: u32 = 0x31415442
+priv const TAG_BTV1: u32 = 0x31565442
+
+// True for BloodTorch's packed external index: first word 1, then its vocabulary, a checksum and sorted rows.
+priv fn is_index(bytes: [u8]) -> bool {
+    if bytes.len() < 8 || bytes.len()%4 != 0 || std.bytes.load_u32_le(bytes,0) != 1 { return false }
+    try { let _ = bloodtorch.unpack_index(bytes,std.bytes.load_u32_le(bytes,4).to_u64())?; true } catch { _ => false }
+}
+
+// Names the BloodTorch files that are valid but are not a model to export. A rank-four
+// adapter is JSON text, so a first byte of '{' is taken as one.
+priv fn foreign(bytes: [u8]) fails { GgufError } {
+    if bytes.len() >= 4 {
+        let tag = std.bytes.load_u32_le(bytes,0)
+        if tag == TAG_BTP1 { fail GgufError.ImportedBase }
+        if tag == TAG_BTA1 || bytes[0] == 0x7b { fail GgufError.Adapter }
+        if tag == TAG_BTV1 { fail GgufError.PairedWeights }
+    }
+    if is_index(bytes) { fail GgufError.DocumentIndex }
+}
+
+// The GGUF bytes and the number of BPE merges of a checkpoint.
+priv fn convert(bytes: [u8]) -> (Vec<u8>, u64) fails { GgufError } {
+    foreign(bytes)?
     let info = try { bloodtorch.snapshot_header(mut std.bytes.Reader.new(bytes))? } catch { std.Malformed { at } => fail GgufError.Checkpoint { at } }
     if info.g.memory { fail GgufError.Memory }
-    if info.g.vocab != 257 { fail GgufError.Merges { count: info.g.vocab-std.num.min(info.g.vocab,257) } }
     let s = try { bloodtorch.restore_training(bytes,1,false)? } catch { std.Malformed { at } => fail GgufError.Checkpoint { at } }
-    gguf(s,info.context)?
+    (gguf(s,info.context)?, s.tok.merges.len())
+}
+
+// GGUF bytes of a BloodTorch inference file (BT01, BT02, BT03) or training file
+// (BTR1, BTR2, BTR3). A training file with a moving average exports the average.
+fn gguf_checkpoint(bytes: [u8]) -> Vec<u8> fails { GgufError } { convert(bytes)?.0 }
+
+// Peak memory of an export in bytes, estimated from the size of the checkpoint. Measured on a
+// 325 MB BT03 file, the largest working set was 5.6 times its size. A training file already holds the
+// moments in its size, so the estimate is high for it.
+fn gguf_memory_bytes(checkpoint_size: u64) -> u64 { 6*checkpoint_size }
+
+// Reason code of a file error for the status line of glyphraft-gguf. `input_gone` is true when
+// the error names a checkpoint that does not exist. A full disk and no memory arrive as the OS codes ENOSPC and ENOMEM.
+fn io_reason(kind: std.sys.IoKind, input_gone: bool) -> str {
+    match kind {
+        std.sys.IoKind.NotFound => if input_gone { "missing_input" } else { "file_error" },
+        std.sys.IoKind.Exists => "exists",
+        std.sys.IoKind.Other { code } => if code == std.os.ENOSPC { "disk_full" } else if code == std.os.ENOMEM { "out_of_memory" } else { "file_error" },
+        _ => "file_error",
+    }
 }
 
 // Reads one checkpoint and writes one GGUF file. `out` appears only complete: the
 // bytes go to a new temporary file beside it, which is synced and then linked as
 // `out`. The link fails if `out` exists, even one another process created meanwhile.
-fn save_gguf(checkpoint: str, out: str) needs { std.sys.Fs } fails { GgufError, std.sys.IoError } {
+// Returns the number of BPE merges: above 0, typed text gets other IDs in llama.cpp.
+fn save_gguf(checkpoint: str, out: str) -> u64 needs { std.sys.Fs } fails { GgufError, std.sys.IoError } {
     if std.sys.Fs.exists(out)? { fail std.sys.io(std.sys.IoKind.Exists,out) }
     let bytes = std.sys.Fs.read_regular_bounded(checkpoint,MAX_CHECKPOINT)?
-    let file = gguf_checkpoint(bytes.view_of())?
+    let made = convert(bytes.view_of())?
+    let file = made.0
     let seed = std.sys.Fs.temp_seed(out)
     let temp = "$out.${seed.0}.${seed.1}.tmp"
     let fd = std.sys.Fs.open(temp,.CreateNew)?
@@ -251,4 +336,5 @@ fn save_gguf(checkpoint: str, out: str) needs { std.sys.Fs } fails { GgufError, 
         std.sys.Fs.sync(fd,.Stable)?
     }
     std.sys.Fs.link_os(std.path.OsPath.from_str(temp),std.path.OsPath.from_str(out))?
+    made.1
 }

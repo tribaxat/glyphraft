@@ -1,6 +1,6 @@
 # GlyphRaft agent guide
 
-Owner: tribaxat. GlyphRaft reads local model weights, configurations and tokenizers and turns them into validated BloodTorch models. It also writes byte-level BloodTorch models as GGUF files for llama.cpp. It is a Blood library with one command-line program, `glyphraft-gguf`.
+Owner: tribaxat. GlyphRaft reads local model weights, configurations and tokenizers and turns them into validated BloodTorch models. It also writes BloodTorch models as GGUF files for llama.cpp, with typed text exact only for byte-level models. It is a Blood library with one command-line program, `glyphraft-gguf`.
 Work from the active checkout root. Before editing a directory, read its local guide.
 
 | Scope | Local rules |
@@ -22,6 +22,7 @@ Run in PowerShell 7.
 | Matching tests, for example merges | `.tools\bin\blood.exe test -k merges` after the session setup below |
 | Export and import in new processes | `pwsh -NoProfile -File verify/roundtrip.ps1` |
 | GGUF export against llama.cpp | `pwsh -NoProfile -File verify/gguf.ps1 -LlamaBuild runs\gguf-check` after the [llama.cpp build](docs/gguf.md#llamacpp) |
+| Larger and longer GGUF exports, training files, export memory | `pwsh -NoProfile -File verify/gguf_large.ps1 -LlamaBuild runs\gguf-check`, or `-ExportOnly` without llama.cpp |
 
 `build.ps1` sets the compiler paths only for its own run. To call `blood.exe` directly, set them once per session:
 
