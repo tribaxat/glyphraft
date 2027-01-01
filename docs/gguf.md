@@ -171,7 +171,7 @@ On 31 December 2026 the check passed on one Windows 11 laptop with GlyphRaft at 
 - **Greedy output.** Both continued the sentence with the same 64 tokens.
 - **Sensitivity.** Without the reordering the logits moved by up to 18.8, and with parallel residuals by up to 13.8. Both continuations differed from the first token.
 
-Not checked, each with its own issue: llama.cpp's default F16 caches, flash attention and GPU backends ([#9](https://github.com/tribaxat/glyphraft/issues/9)), larger models, longer contexts and training files in llama.cpp ([#10](https://github.com/tribaxat/glyphraft/issues/10), see below), Linux, macOS and CI ([#11](https://github.com/tribaxat/glyphraft/issues/11)), and quantized copies ([#12](https://github.com/tribaxat/glyphraft/issues/12)).
+Not checked, each with its own issue: llama.cpp's default F16 caches, flash attention and GPU backends ([#9](https://github.com/tribaxat/glyphraft/issues/9)), larger models, longer contexts and training files in llama.cpp ([#10](https://github.com/tribaxat/glyphraft/issues/10), see below), Linux, macOS and CI ([#11](https://github.com/tribaxat/glyphraft/issues/11)), and trained 1B weights for the [quantized copies](#quantized-copies) ([BloodTorch #139](https://github.com/tribaxat/blood-torch/issues/139)).
 
 ### Larger and longer models
 
@@ -275,10 +275,31 @@ pwsh -NoProfile -File verify/quantized.ps1 -LlamaBuild runs\gguf-check
 
 ### Results of quantized copies
 
-**Comparison with BloodTorch: not run.** The machine of this change had Visual Studio Build Tools and CMake, but not the llama.cpp source at the revision above, and downloading it needs the owner's approval. Nothing below compares with BloodTorch, and the script was run only up to the point where llama.cpp starts: the models, the export, the self-check of the comparison (identical logits pass, one changed logit fails) and the unit tests of the measures. The trained-1B row is blocked by BloodTorch #139.
+**Recorded run, 1 January 2027, one Windows 11 machine, CPU only.** GlyphRaft `cb54c86` plus the fix of the tensor-type report in `verify/quantized.ps1` (the same run gave the same numbers before it), BloodTorch v0.6.2 (`694d7033`), llama.cpp `08b5e678f21599aaee453a555ee0007fb18d773e` built with Visual Studio 2022 Build Tools for CPU (`llama_logits` and `llama-quantize`). Command: `pwsh -NoProfile -File verify/quantized.ps1 -LlamaBuild <build folder>`, which calls `llama-quantize <export>.gguf <copy>.gguf <type> 1` and `llama_logits <copy>.gguf ids.txt ... 64 64 ...` for each copy. The thresholds above were committed before this run. The run was repeated once with the same numbers.
 
-Before the thresholds were written, a quick look with the installed `llama-quantize` and `llama-perplexity` of llama.cpp (a different build from the pinned revision, on exports of these two models) was made. It compared copies with llama.cpp, not with BloodTorch, and its commands, input and numbers were not recorded, so **no figure from it is given here** and it does not count as the comparison. Because the thresholds were written after it, the 4-bit and 5-bit thresholds were informed by data on the same models and are not blind. If a threshold changes after the first real run, state the change here.
+**The declared thresholds failed once: the `Q5_0` copy of the small model.** Its largest logit distance was 0.100 of the largest logit against the declared 0.05, and the script stopped with "Outside the declared thresholds: small Q5_0". The thresholds were not changed. Every other copy passed, and the best token was the same at all 256 positions for all copies of both models, with all 64 greedy tokens equal.
 
-What the first real run has to record: the llama.cpp revision, the `llama-quantize` and `llama_logits` commands (they are in the script), the tensor types and fallback counts each copy got (the script prints them and warns when it finds none in the `llama-quantize` log), the file sizes, and for each copy the script's line with the share of equal best tokens, the largest logit distance and the agreeing greedy tokens.
+| Model | Type | Tensors (count and type) | Fallbacks | File bytes | Largest logit distance | Relative | Class |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| small | FP32 | all | 0 | 538,048 | 1.1e-4 | 6.9e-6 | pass |
+| small | `Q8_0` | 10 `Q8_0` | 0 | 153,344 | 0.275 | 0.017 | pass |
+| small | `Q6_K` | 2 `Q6_K`, 8 `Q8_0` | 7 | 145,408 | 0.256 | 0.016 | pass |
+| small | `Q5_0` | 9 `Q5_0`, 1 `Q8_0` | 1 | 110,304 | 1.603 | 0.100 | **fail** (0.05) |
+| small | `Q4_0` | 9 `Q4_0`, 1 `Q8_0` | 1 | 95,968 | 1.873 | 0.117 | pass |
+| small | `Q4_1` | 9 `Q4_1`, 1 `Q8_0` | 1 | 103,136 | 1.249 | 0.078 | pass |
+| small | `Q4_K_M` | 1 `Q4_K`, 6 `Q5_0`, 1 `Q6_K`, 2 `Q8_0` | 7 | 115,040 | 1.421 | 0.089 | pass |
+| large | FP32 | all | 0 | 13,171,936 | 1.1e-4 | 5.3e-6 | pass |
+| large | `Q8_0` | 18 `Q8_0` | 0 | 3,546,016 | 0.143 | 0.007 | pass |
+| large | `Q6_K` | 18 `Q6_K` | 0 | 2,752,288 | 0.461 | 0.023 | pass |
+| large | `Q5_0` | 17 `Q5_0`, 1 `Q6_K` | 0 | 2,325,760 | 0.721 | 0.036 | pass |
+| large | `Q4_0` | 17 `Q4_0`, 1 `Q6_K` | 0 | 1,924,320 | 1.847 | 0.093 | pass |
+| large | `Q4_1` | 17 `Q4_1`, 1 `Q6_K` | 0 | 2,125,024 | 0.789 | 0.040 | pass |
+| large | `Q4_K_M` | 13 `Q4_K`, 5 `Q6_K` | 0 | 2,160,864 | 1.277 | 0.064 | pass |
 
-To finish the criterion, the owner has to allow the llama.cpp source at revision `08b5e678f21599aaee453a555ee0007fb18d773e`. Then build it as above and run `verify/quantized.ps1`, and record its revision, types, commands and output here. Until then the declared thresholds are untested, and a failure of a 4-bit or 5-bit class is possible.
+Controls: BloodTorch's own logits passed the FP32 class with distance 0, and a copy with one logit set to 100 failed it (the best token differed at 1 of 256 positions and the distance was 5 to 6 times the largest logit). The `Q4_0` copy failed the `Q8_0` class for both models (relative 0.117 and 0.093 against 0.02). The small model's `Q5_0` copy is worse than its 4-bit `Q4_1` copy, so the declared class of 5 bits was too tight for a model of 2 layers and width 64 trained on one sentence, and its outliers decide more than the bit count. Whether to give it its own class is the owner's decision.
+
+Width 32 (untrained, quantized only): `Q8_0` gave 6 `Q8_0`. `Q6_K` gave 6 `Q8_0` with 5 fallbacks, `Q5_0`, `Q4_0` and `Q4_1` gave 5 weight matrices the named type and `output.weight` `Q8_0` with 1 fallback, and `Q4_K_M` gave 3 `Q5_0` and 3 `Q8_0` with 5 fallbacks. So at width 32 the 256-value types do not apply at all, at width 64 they apply to `ffn_down` only (2 `Q6_K` tensors in the small model), and at width 256 they apply to every matrix. Each copy's size shrank from 13.2 MB (FP32) to 3.5 MB (`Q8_0`) and 1.9 MB (`Q4_0`) for the large model.
+
+What this says: on these models the best token stayed the same for every type, so 4-bit copies kept the greedy text, and the logits moved by up to 2 of 20 for `Q4_0`. It does not say how a real model behaves. Both models are tiny, trained on one sentence, and their weights have few outliers, and the text is the training text. The trained-1B row **is blocked** by [BloodTorch #139](https://github.com/tribaxat/blood-torch/issues/139): no such weights exist yet.
+
+Before the thresholds were written, a quick look with a different installed `llama-quantize` and `llama-perplexity` on exports of these two models was made. It compared copies with llama.cpp, not with BloodTorch, its commands, input and numbers were not recorded, so **no figure from it is given here** and it does not count as the comparison. The 4-bit and 5-bit thresholds were informed by data on the same models and are not blind.
