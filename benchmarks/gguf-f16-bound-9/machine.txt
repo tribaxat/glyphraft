@@ -1,0 +1,36 @@
+=== before vulkan 1 2027-01-01T12:01:01.4839974+01:00
+name, driver_version, clocks.current.sm [MHz], clocks.current.memory [MHz], utilization.gpu [%], memory.used [MiB], temperature.gpu, power.draw [W]
+NVIDIA GeForce RTX 3090, 621.14, 210 MHz, 405 MHz, 2 %, 1185 MiB, 48.28, 43.91 W
+=== after vulkan 1 2027-01-01T12:02:16.6917063+01:00
+name, driver_version, clocks.current.sm [MHz], clocks.current.memory [MHz], utilization.gpu [%], memory.used [MiB], temperature.gpu, power.draw [W]
+NVIDIA GeForce RTX 3090, 621.14, 1725 MHz, 9751 MHz, 0 %, 1172 MiB, 54.72, 130.98 W
+=== before vulkan 2 2027-01-01T12:02:16.7561098+01:00
+name, driver_version, clocks.current.sm [MHz], clocks.current.memory [MHz], utilization.gpu [%], memory.used [MiB], temperature.gpu, power.draw [W]
+NVIDIA GeForce RTX 3090, 621.14, 1725 MHz, 9751 MHz, 0 %, 1172 MiB, 54.72, 130.98 W
+=== after vulkan 2 2027-01-01T12:03:31.3016731+01:00
+name, driver_version, clocks.current.sm [MHz], clocks.current.memory [MHz], utilization.gpu [%], memory.used [MiB], temperature.gpu, power.draw [W]
+NVIDIA GeForce RTX 3090, 621.14, 1725 MHz, 9751 MHz, 6 %, 1189 MiB, 57.56, 133.65 W
+=== before vulkan 3 2027-01-01T12:03:31.3769024+01:00
+name, driver_version, clocks.current.sm [MHz], clocks.current.memory [MHz], utilization.gpu [%], memory.used [MiB], temperature.gpu, power.draw [W]
+NVIDIA GeForce RTX 3090, 621.14, 1725 MHz, 9751 MHz, 6 %, 1189 MiB, 57.56, 133.65 W
+=== after vulkan 3 2027-01-01T12:04:40.2845291+01:00
+name, driver_version, clocks.current.sm [MHz], clocks.current.memory [MHz], utilization.gpu [%], memory.used [MiB], temperature.gpu, power.draw [W]
+NVIDIA GeForce RTX 3090, 621.14, 1725 MHz, 9751 MHz, 0 %, 1187 MiB, 58.53, 132.98 W
+=== before cuda 1 2027-01-01T12:04:40.3584894+01:00
+name, driver_version, clocks.current.sm [MHz], clocks.current.memory [MHz], utilization.gpu [%], memory.used [MiB], temperature.gpu, power.draw [W]
+NVIDIA GeForce RTX 3090, 621.14, 1725 MHz, 9751 MHz, 0 %, 1187 MiB, 58.53, 132.89 W
+=== after cuda 1 2027-01-01T12:05:44.7968559+01:00
+name, driver_version, clocks.current.sm [MHz], clocks.current.memory [MHz], utilization.gpu [%], memory.used [MiB], temperature.gpu, power.draw [W]
+NVIDIA GeForce RTX 3090, 621.14, 1725 MHz, 9751 MHz, 0 %, 1192 MiB, 59.34, 133.46 W
+=== before cuda 2 2027-01-01T12:05:44.8585662+01:00
+name, driver_version, clocks.current.sm [MHz], clocks.current.memory [MHz], utilization.gpu [%], memory.used [MiB], temperature.gpu, power.draw [W]
+NVIDIA GeForce RTX 3090, 621.14, 1725 MHz, 9751 MHz, 0 %, 1192 MiB, 59.38, 133.32 W
+=== after cuda 2 2027-01-01T12:06:41.9304310+01:00
+name, driver_version, clocks.current.sm [MHz], clocks.current.memory [MHz], utilization.gpu [%], memory.used [MiB], temperature.gpu, power.draw [W]
+NVIDIA GeForce RTX 3090, 621.14, 1725 MHz, 9751 MHz, 0 %, 1178 MiB, 60.03, 133.44 W
+=== before cuda 3 2027-01-01T12:06:42.0024268+01:00
+name, driver_version, clocks.current.sm [MHz], clocks.current.memory [MHz], utilization.gpu [%], memory.used [MiB], temperature.gpu, power.draw [W]
+NVIDIA GeForce RTX 3090, 621.14, 1725 MHz, 9751 MHz, 0 %, 1178 MiB, 60.03, 133.44 W
+=== after cuda 3 2027-01-01T12:07:33.6036868+01:00
+name, driver_version, clocks.current.sm [MHz], clocks.current.memory [MHz], utilization.gpu [%], memory.used [MiB], temperature.gpu, power.draw [W]
+NVIDIA GeForce RTX 3090, 621.14, 1725 MHz, 9751 MHz, 0 %, 1181 MiB, 60.44, 133.80 W

@@ -1,0 +1,9 @@
+# Protocol: the backends check against a derived F16 bound (GlyphRaft #9)
+
+**Question.** Do the rows with F16 caches (`f16-caches`, `flash-f16-caches`, `defaults`) of `verify/gguf_backends.ps1` stay within an error bound that is derived from F16 rounding and the model, on the CPU, on Vulkan0 and on CUDA0 of the RTX 3090, with an identical greedy continuation and both wrong copies still failing?
+
+**Order.** The bound was derived, written into `docs/gguf.md#error-bound-for-f16-caches`, wired into the script (`ggufcheck f16bound`) and committed as `01c8f3d96b7b731593c75998de3b5ed9eadda652` (2027-01-01T11:57:23+01:00) before any run here. No comparison with llama.cpp was run between the first line of the derivation and that commit. The first run started after it (the output files and `machine.txt` are later than the commit time). This protocol file itself was written after the runs and is committed with them.
+
+**Commands.** From a worktree at `01c8f3d`: `verify/gguf_backends.ps1 -LlamaBuild <build>` (CPU), with `-Backend vulkan -Device Vulkan0` and `-Backend cuda -Device CUDA0` for the GPU. The `gpu` lock was held for the GPU runs. The builds are those of the earlier records (same llama.cpp revision and the same `verify/gguf` sources).
+
+**Rules.** The bound is not changed after a result. The tolerances of the rows with FP32 caches stay as declared (1e-3 on the CPU, 1e-2 on a GPU). Rows and wrong copies are not removed. Failed rows are kept. Runs: 2 on the CPU, 3 on each GPU, to see whether the figures move.
