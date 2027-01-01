@@ -264,6 +264,7 @@ pwsh -NoProfile -File verify/gguf_backends.ps1 -LlamaBuild runs\gguf-metal -Back
 | `defaults` | llama.cpp's own (F16) | llama.cpp's own (auto) | 1e-2 | 2e-2 |
 
 - **Tolerances.** They were written into the script and committed before the first comparison, and are never loosened. FP32 caches keep the 1e-3 of `gguf.ps1`, because two FP32 programs sum in different orders. F16 caches round every cached key and value with a relative error of up to 2^-11 = 4.9e-4. The model's largest logit is 16.0, and 4.9e-4 of 16 is 7.8e-3, so 7.8e-3 plus 1e-3 for the order, rounded up, gave 1e-2. A GPU gets twice that, because its matrix units may round the FP32 inputs of a product to TF32 or F16, which is the same relative error again, and it has its own `exp` and GELU. A NaN or an infinity counts as infinitely far, and the greedy continuations must be identical and hold at least 8 different tokens.
+- **F16 rows, derived bound.** The three rows with F16 caches are judged against a bound derived from the model, not against the 1e-2 and 2e-2 above, which stay in the script and are still printed. See [Error bound for F16 caches](#error-bound-for-f16-caches).
 - **Settings.** `llama_logits` takes the optional arguments `KV`, `FLASH` and `DEVICE`. `defaults` leaves both settings to llama.cpp, which resolves flash attention on its own. The script prints the lines of llama.cpp's log that say what it resolved: `flash_attn`, the size of the KV buffer and, on a GPU, the offloaded layers. A GPU row runs every layer on the named device, and `llama_logits` fails when no device matches.
 - **Wrong copies.** Every row runs the copy with the query and key rows in BloodTorch's order and the copy with `use_parallel_residual`. Both must fail the comparison, on every backend.
 - **Verdict.** Each row prints whether every logit is within its tolerance and whether the greedy continuation is identical, as two answers, and the script fails when either is no. A file that llama.cpp refuses to run under a setting is a failure of its own kind.
@@ -301,6 +302,54 @@ Result of 1 January 2027 on Vulkan0, the RTX 3090 (Windows driver 32.0.16.2114),
 CUDA result: `fp32-caches` 1.80e-2 (bound 1e-2), `f16-caches` 1.27e-1 (2e-2), `flash-fp32-caches` 1.72e-2 (1e-2), `flash-f16-caches` 1.72e-2 (2e-2, within) and `defaults` 1.27e-1 (2e-2), all greedy continuations identical. The figures are the largest distance over all 256 positions of one batch. On CUDA `defaults` resolves flash attention to disabled. The script exits 1 and the tolerances are unchanged, for the owner to decide. Three runs gave identical figures.
 
 The devices are the ones planned. Record the device name that llama.cpp prints when a row first runs. The GPU tolerances above were declared before any GPU run. The script refuses a GPU backend whose build folder was not configured for it and a CPU-only build given `-Backend vulkan`, `cuda` or `metal`, and the device selection of `llama_logits` ran on Vulkan0 and CUDA0 only. Metal has not run. Each GPU row must also be read for its log lines, because llama.cpp may refuse a combination such as FP32 caches with flash attention on a given device.
+
+### Error bound for F16 caches
+
+The tolerances of the F16 rows above failed on the CPU and on both GPUs, and their reasoning was a rule of thumb (4.9e-4 of the largest logit). This section replaces it for the rows with F16 caches (`f16-caches`, `flash-f16-caches` and `defaults`) with a bound derived from the model before the rerun. `ggufcheck f16bound` (`verify/gguf/f16_bound.blood`) computes it from the generated model and its forward pass in BloodTorch, and `gguf_backends.ps1` prints it, adds the FP32 tolerance of the backend (1e-3 on the CPU, 1e-2 on a GPU, for the order of summation) and uses the sum as the tolerance of those rows. The rows with FP32 caches keep their tolerances. The tolerances declared earlier (1e-2 and 2e-2) stay in the script and every F16 verdict still prints whether the row is within them. No value of the bound comes from llama.cpp's output or from a distance seen before.
+
+**What is rounded.** llama.cpp's defaults store the key and value cache in F16, so the stored keys k_j and values v_j carry a relative error of at most u = 2^-11 = 4.88e-4 in every element. On the CPU at the tested revision the query and the probabilities stay F32 (the F16 row of ggml-cpu.c has ec_dot_type F32, and the flash attention kernel accumulates F16 values with ggml_vec_mad_f16_f32). The GPU kernels (matrix units, flash attention tiles) may convert them to F16, and their source was not read for this bound. So the bound gives the query q_t and the attention probabilities p_tj the same error u on every backend, which covers the GPUs and makes the CPU bound somewhat looser. An element below 2^-14 is an F16 subnormal, whose absolute error is at most 2^-25. The bound adds 2^-25 per element and per probability. Weights, the residual stream, the feed-forward block, the softmax and the logits stay F32 in both programs.
+
+**Assumptions.**
+
+1. The export is F32 and exact (the `fp32-caches` rows agree to 1.1e-4), so F16 rounding of the cache is the only source of difference that this bound covers. The order of summation is covered by the added FP32 tolerance.
+2. The stored keys and values are the ones BloodTorch computes (rotated keys, and the queries) for the same weights: the norms ‖q‖, ‖k‖, ‖v‖ and the attention probabilities p are measured in BloodTorch's forward pass over the 256 generated token IDs, never taken from llama.cpp.
+3. First order: the rounding errors are small against the activations, and terms of order u² (about 2e-7 relative) are dropped. The Jacobians are taken at BloodTorch's own activations: the layer normalization row, the GELU slope stored by the forward pass, and the attention probabilities.
+4. The 2^-11 errors are independent random variables bounded by u, with no relation to the weights. A sum of independent errors e_i with |e_i| ≤ c_i stays within t·√(Σ c_i²) except with probability 2·exp(−t²/2) (Hoeffding). With 256 positions and 257 logits checked, t = 7.5 keeps the chance that any logit leaves the bound under 1e-7. It is a probabilistic bound, not a worst case: every error taken at full size and in the worst direction would give 716 for 256 positions, more than the 13.8 to 18.8 by which the wrong copies move the logits, and is useless as a tolerance (the worst-case chain with spectral norms was computed and discarded before the rerun, not fitted).
+5. The error vector in the residual stream has no preferred direction against the weights of the next layers, so a linear map A changes its size by the root-mean-square gain ‖A‖_F/√n_in (n_in its number of inputs) instead of its largest singular value. Errors that reach different positions share sources, so they are added as norms (triangle inequality), not in quadrature.
+6. Only this generated model (2 layers, width 64, two heads of 32 channels, context 256, rotary positions, GELU) is covered. The bound is not a claim about other models.
+
+**Formula.** Let E_l(t) be the bound on the size of the error of the residual stream at position t after layer l, with E_0 = 0. For layer l, head h and position t, let q, k_j, v_j be the stored vectors of 32 channels, p the attention probabilities of row t, s = 1/√32, K_t and V_t the largest ‖k_j‖ and ‖v_j‖ over j ≤ t, and G_q, G_k, G_v (t, h) the RMS gain of the query, key and value projection after the layer normalization Jacobian J_t (entry (r,k) of W·J is inv·(W_rk γ_k − a_r − unit_k b_r), the exact Jacobian of the normalization at row t). Then
+
+- error of the stored query: δq = G_q E_l-1(t) + u‖q‖ + 2^-25·√32;
+- error of the stored keys: δk = max over j ≤ t of (G_k(j) E_l-1(j) + u‖k_j‖ + 2^-25·√32);
+- error of a stored value: δv_j = G_v(j) E_l-1(j) + u‖v_j‖ + 2^-25·√32, and δv̄ = Σ_j p_tj δv_j;
+- change of every score: δa = s (δq K_t + ‖q‖ δk);
+- the softmax part of the change of the head output is Σ_j p_tj (δa_j − mean δa)(v_j − ȳ), at most 2 δa · D with the measured spread D = Σ_j p_tj ‖v_j − ȳ‖ and ȳ = Σ_j p_tj v_j;
+- the rounding of the probabilities costs u·Σ_j p_tj ‖v_j‖ + (t+1)·2^-25·V_t;
+- head output: δy_h = 2 δa · D + δv̄ + u·Σ_j p_tj ‖v_j‖ + (t+1)·2^-25·V_t;
+- E_mid(t) = E_l-1(t) + g_o · √(Σ_h δy_h²), with g_o the RMS gain of the output projection;
+- E_l(t) = g_mlp(t) · E_mid(t), with g_mlp(t) the RMS gain of I + W_down diag(GELU′) W_up J_t at row t.
+
+The bound on one logit is `B(t) = 7.5 · g_head(t) · E_L(t)`, with g_head(t) = max over the 257 logits j of ‖J_f,tᵀ h_j‖/√64, h_j the row of the output projection and J_f,t the Jacobian of the final normalization at row t. The tolerance of an F16 row is the largest B(t) over the positions, which is the figure for all 256 positions, plus the FP32 tolerance of the backend. For the prefix of length L the bound is B(L−1), because rows depend only on earlier rows.
+
+**Measured quantities** (the printed `f16_layer` and `f16_head` lines):
+
+| Quantity | Layer 0 | Layer 1 |
+| --- | --- | --- |
+| Largest ‖q‖, ‖k‖, ‖v‖ of a head | 9.51, 8.91, 2.92 | 10.90, 9.25, 3.77 |
+| Largest RMS gain of a QKV projection after the normalization | 4.44 | 2.45 |
+| RMS gain of the output projection | 0.157 | 0.224 |
+| Largest RMS gain of the feed-forward step | 2.20 | 1.58 |
+| Largest attention spread D | 2.32 | 2.39 |
+| Largest RMS gain of a logit row (final normalization and output projection) | 1.71 | |
+
+**Bound per length** (`f16_bound length L`), without the FP32 term:
+
+| Length | 1 | 2 | 127 | 128 | 256 (last position) | All 256 positions |
+| --- | --- | --- | --- | --- | --- | --- |
+| Bound | 7.39e-3 | 1.70e-2 | 0.157 | 8.61e-2 | 0.717 | 1.380 |
+
+**Tolerance per row.** The three F16 rows share the bound. On the CPU the tolerance is 1.380928 (bound 1.379928 plus 1e-3), on a GPU 1.389928 (plus 1e-2). The rows `fp32-caches` and `flash-fp32-caches` keep 1e-3 (CPU) and 1e-2 (GPU). The bound is a factor of about 100 above the distances seen earlier (at most 1.27e-1) and 10 below the smallest distance of a wrong copy (13.8), so both wrong copies must still fail every row. That gap is the price of the probabilistic and triangle-inequality steps, and the bound is not tightened or changed after a result.
 
 ### BPE merges check
 

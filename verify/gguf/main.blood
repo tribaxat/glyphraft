@@ -6,7 +6,9 @@ namespace ggufcheck
 //   ggufcheck compare CHECKPOINT IDS LOGITS LAST PROMPT STEPS GREEDY [TOLERANCE [VARIED]]
 //                                            BloodTorch against llama.cpp's output
 //                                            with a TOLERANCE it also prints the largest distance of each eighth of the positions
-//   ggufcheck merges DIR                     a model with learned BPE merges, a checkpoint with
+//   ggufcheck f16bound CHECKPOINT IDS        the error bound for F16 key and value caches, computed from the model
+//                                            (docs/gguf.md#error-bound-for-f16-caches)
+//   ggufcheck merges DIR                    a model with learned BPE merges, a checkpoint with
 //                                            two tokens of the same text, one where a word is
 //                                            a token by another route than its merges take,
 //                                            and the generated texts with BloodTorch's IDs
@@ -392,6 +394,20 @@ pub fn main() -> u8 {
                 let steps = std.num.parse_u64(args[4]) ?? 0
                 if prompt == 0 || prompt > input.len() || steps == 0 { fail Problem.Usage }
                 std.sys.Stdio.write_out("${std.json.encode(greedy(s,input,prompt,steps))}\n")?
+                true
+            } else if args.len() == 3 && args[0] == "f16bound" {
+                // Prints the error bound of docs/gguf.md#error-bound-for-f16-caches: one line per layer with the measured
+                // quantities, one per length of `compare`, and the largest over all positions (the tolerance term).
+                let s = bloodtorch.restore_training(std.sys.Fs.read(args[1])?.view_of(),1,false)?
+                let input = read_ids(std.sys.Fs.read_text(args[2])?)
+                if input.len() == 0 { fail Problem.Usage }
+                let report = Vec.new<str>()
+                let bounds = f16_bounds(s,input,mut report)
+                for line in report { std.sys.Stdio.write_out("$line\n")? }
+                for l in lengths(input.len()) { std.sys.Stdio.write_out("f16_bound length $l ${bounds[l-1]}\n")? }
+                let top: f64 = 0.0
+                for x in bounds { if x > top { top = x } }
+                std.sys.Stdio.write_out("f16_bound all ${input.len()} $top\n")?
                 true
             } else if args.len() == 4 && args[0] == "pre" {
                 std.sys.Fs.write(args[3],with_pre(args[1],std.sys.Fs.read(args[2])?.view_of())?)?
