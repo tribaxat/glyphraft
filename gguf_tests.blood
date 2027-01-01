@@ -826,12 +826,40 @@ test "files that are not a model inspect by kind and a standalone index or adapt
         assert with_companion.component("external_index").present && !with_companion.component("external_index").exported
         assert with_companion.component("separate_adapter").present && !with_companion.component("separate_adapter").exported
     }
-    // A rank-four JSON adapter is recognised by its first '{'.
+    // A rank-four JSON adapter is recognized by its `rank`.
     let json = compatibility(std.bytes.of_str("{\"rank\":4}").view_of(),no_request())
     assert json.source_kind == "adapter" && json.verdict == Verdict.Unsupported && json.reason == "adapter"
     assert json.component("separate_adapter").present && !json.component("separate_adapter").exported
     assert !json.component("external_index").present && !json.component("weights").present
     assert_components_complete(json)
+}
+
+test "JSON text inspects as an adapter only with valid rank-four metadata" {
+    // Valid controls: the rank alone, and among other keys, which are not checked.
+    for text in ["{\"rank\":4}","{\"name\":\"a\",\"rank\":4,\"values\":[0.5,-1]}"] {
+        let bytes = std.bytes.of_str(text)
+        let m = compatibility(bytes.view_of(),no_request())
+        assert_components_complete(m)
+        assert m.source_kind == "adapter" && m.reason == "adapter" && m.verdict == Verdict.Unsupported
+        assert m.component("separate_adapter").present && !m.component("separate_adapter").exported
+        assert refusal(bytes.view_of()) == "Adapter"
+    }
+    // Unrelated objects, another or repeated rank, a rank of the wrong type or place, and malformed text.
+    for text in ["{\"model_type\":\"unknown\"}","{\"a\":1}","{\"rank\":8}","{\"rank\":\"4\"}","{\"rank\":null}","{\"rank\":4,\"rank\":4}","{\"adapter\":{\"rank\":4}}","{\"rank\":4","{\"rank\":4}{","{rank:4}","{{{{"] {
+        let bytes = std.bytes.of_str(text)
+        let m = compatibility(bytes.view_of(),no_request())
+        assert_components_complete(m)
+        if m.source_kind != "damaged" { std.test.fail_msg("$text inspects as ${m.source_kind}") }
+        assert m.reason == "damaged" && m.verdict == Verdict.Unsupported
+        // Nothing is asserted to be present, and every component says why.
+        for c in m.components { assert !c.present && !c.exported && !c.detail.is_empty() }
+        // The export refuses the same bytes for the same reason.
+        assert refusal(bytes.view_of()) == "Checkpoint"
+        // A companion the host declares is still listed, and only that one.
+        let declared = compatibility(bytes.view_of(),CompatibilityRequest { accept_base_only: true, separate_adapter: true })
+        assert declared.source_kind == "damaged" && declared.verdict == Verdict.Unsupported
+        assert declared.component("separate_adapter").present && !declared.component("external_index").present
+    }
 }
 
 test "corrupted metadata and an unknown architecture inspect as damaged and list every component" {
