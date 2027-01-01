@@ -376,11 +376,11 @@ priv fn refused_kind(kind: str, reason: str) -> Compatibility {
     let c = Vec.new<Component>()
     for n in COMPONENT_NAMES { c.push(Component { name: n.clone(), present: false, exported: false }) }
     Compatibility {
-        version: MANIFEST_VERSION, source_kind: kind, architecture: "",
+        version: MANIFEST_VERSION, source_kind: kind.clone(), architecture: "",
         layers: 0, width: 0, vocab: 0, merges: 0, context: 0,
         memory: false, absolute_positions: false, imported_tokenizer: false,
         target_graph: "", precision: "",
-        components: c, verdict: Verdict.Unsupported, reason
+        components: c, verdict: Verdict.Unsupported, reason: reason.clone()
     }
 }
 
@@ -418,7 +418,7 @@ priv fn describe(g: bloodtorch.GPT, s: bloodtorch.TrainingState, context: u64, r
         memory: g.memory, absolute_positions: !rotary, imported_tokenizer: s.tok.external,
         target_graph: if converts { "gptneox" } else { "" },
         precision: if converts { "fp32" } else { "" },
-        components: c, verdict, reason: refusal
+        components: c, verdict, reason: refusal.clone()
     }
 }
 
