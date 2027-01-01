@@ -1,0 +1,8 @@
+vulkan run 1 exit 1
+vulkan run 2 exit 1
+vulkan run 3 exit 1
+cuda run 1 exit 1
+cuda run 2 exit 1
+cuda run 3 exit 1
+cpu run: exit 1
+cpu run: exit 1
