@@ -25,6 +25,8 @@ jobs:
         run: ./verify/reference.ps1
       - name: Import and export a GPT-2 model in new processes
         run: ./verify/roundtrip.ps1
+      - name: Check the GGUF command-line status line and refusals
+        run: ./verify/gguf_cli.ps1
       - name: Regenerate the GPT-2 fixture and check its reference
         run: |
           python -I verify/gpt2_reference.py check
