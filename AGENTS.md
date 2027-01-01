@@ -22,6 +22,7 @@ Run in PowerShell 7.
 | Matching tests, for example merges | `.tools\bin\blood.exe test -k merges` after the session setup below |
 | Export and import in new processes | `pwsh -NoProfile -File verify/roundtrip.ps1` |
 | GGUF export against llama.cpp | `pwsh -NoProfile -File verify/gguf.ps1 -LlamaBuild runs\gguf-check` after the [llama.cpp build](docs/gguf.md#llamacpp) |
+| Release exe built twice, its hash and notice | `pwsh -NoProfile -File verify/release_exe.ps1` (`-Release` for a release, see the [release guide](docs/release.md)) |
 | Larger and longer GGUF exports, training files, export memory | `pwsh -NoProfile -File verify/gguf_large.ps1 -LlamaBuild runs\gguf-check`, or `-ExportOnly` without llama.cpp |
 | Quantized copies of a GGUF export against BloodTorch | `pwsh -NoProfile -File verify/quantized.ps1 -LlamaBuild runs\gguf-check` after the [llama.cpp build](docs/gguf.md#llamacpp) with the `llama-quantize` target |
 
@@ -93,6 +94,7 @@ Review independently of the implementation. Apply both reviews when scopes overl
 
 - [GPT-2 import](docs/gpt2.md) for supported settings, limits, the tokenizer and its checks.
 - [GGUF export](docs/gguf.md) for supported models, the command line, the layout and what is lost.
+- [Release executable](docs/release.md) for the hash, the notice and the tag and release steps.
 - [Safetensors files](docs/safetensors.md) for the format, limits and errors.
 - [Roadmap](ROADMAP.md) for the issues and their order.
 - [BloodTorch](https://github.com/tribaxat/blood-torch) for the library this package builds on.
