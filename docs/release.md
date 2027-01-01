@@ -33,7 +33,7 @@ The script:
 
 Two builds of one revision from clean exports in different folders gave the same hash (`9dc4d4a9…0677e` for `b935604`, 1 January 2027). Conditions found:
 
-- **The output name is part of the bytes.** A build to `a.exe` and one to `b.exe` differed in 11 bytes (the PE timestamp field and the debug directory). Always build to `glyphraft-gguf.exe`, as the script does. The folder does not matter.
+- **The output name is part of the bytes.** A build to `a.exe` and one to `b.exe` differed in 11 bytes (the PE timestamp field and the debug directory). Always build to `glyphraft-gguf.exe`, as the script does. The folder does not matter: the second build runs in a folder with a longer path, on the same machine.
 - **The toolchain must match.** The hash was seen with Blood 0.0.25, llvm-mingw 20261215, MSVC 14.44.35207 and Windows SDK 10.0.26100.0. `bootstrap.ps1` pins the first two and checks their digests. The MSVC libraries and the SDK come from the installed Visual Studio, so another version can give other bytes. A different machine with other versions is not covered: compare the hash there before relying on it.
 
 ## Tag and publish
@@ -41,9 +41,9 @@ Two builds of one revision from clean exports in different folders gave the same
 Each step needs the owner's yes. Nothing here is automatic.
 
 1. Merge the work to `main` and wait for CI.
-2. Run `verify/release_exe.ps1 -Release` on the release commit. It fails until every component of the notice is verified.
+2. Run `verify/release_exe.ps1 -Release` on the release commit. It fails until every component of the notice is verified. Its IR scan sees only function names of Blood modules with a notice, not data tables or other code, so also read Blood's own notice list for the pinned version before the yes.
 3. Tag the commit: `git tag -a vX.Y.Z -m "glyphraft-gguf vX.Y.Z"` and `git push origin vX.Y.Z`.
-4. Build from the tag: `verify/release_exe.ps1 -Ref vX.Y.Z -Release -Time`. Use the files and `release-notes.md` from `-Out`.
+4. Build from the tag: `verify/release_exe.ps1 -Ref vX.Y.Z -Release -Time`. Use the files and `release-notes.md` from `-Out`. A run without `-Time` writes "not measured" as the usage-line time; only this run gives the final value.
 5. `gh release create vX.Y.Z runs\release\glyphraft-gguf.exe runs\release\glyphraft-gguf.exe.sha256 runs\release\THIRD-PARTY-NOTICES.md --title "glyphraft-gguf vX.Y.Z" --notes-file runs\release\release-notes.md`.
 
 A host checks a download with `(Get-FileHash -Algorithm SHA256 glyphraft-gguf.exe).Hash` against the `.sha256` file.

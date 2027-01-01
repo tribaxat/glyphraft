@@ -130,7 +130,7 @@ try {
         $dir
     }
     $a = Build-Exe 'a' $true
-    $b = Build-Exe 'b'
+    $b = Build-Exe 'b-in-a-longer-folder-name'
     $ha = (Get-FileHash -Algorithm SHA256 "$a\out\glyphraft-gguf.exe").Hash.ToLower()
     $hb = (Get-FileHash -Algorithm SHA256 "$b\out\glyphraft-gguf.exe").Hash.ToLower()
     Assert-True ($ha -eq $hb) "Two builds of $commit differ: $ha and $hb"
