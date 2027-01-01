@@ -324,6 +324,149 @@ fn export_gguf(checkpoint: str) -> (Vec<u8>, u64) needs { std.sys.Fs } fails { G
     convert(bytes.view_of())?
 }
 
+// Version of the compatibility manifest. Fields never change meaning; new fields may appear.
+// A host reading an older version uses the fields it knows; an unknown component name is
+// kept as text instead of dropped.
+const MANIFEST_VERSION: u64 = 1
+
+// The verdict of an inspection. `FullFidelity`: every present component of the source is
+// represented in the target. `RequestedBaseOnly`: the target holds a base without a named
+// component a host accepted to lose (with BPE merges, typed text gets other IDs in
+// llama.cpp and the host must pass IDs). `Unsupported`: no conversion runs. Other verdicts
+// get new names, not a reinterpretation.
+@derive(Copy, Eq, Show)
+enum Verdict { FullFidelity, RequestedBaseOnly, Unsupported }
+
+// One predictor component. `name` is a stable identifier from the canonical list: "weights",
+// "byte_tokens", "end_token", "bpe_merges", "rotary_positions", "absolute_positions",
+// "auxiliary_memory", "stored_context", "typed_text_input". An unknown name is data, not a
+// silent omission. `present`: the source has it. `exported`: it appears in the target.
+@derive(Eq, Show)
+struct Component { name: str, present: bool, exported: bool, detail: str = "" }
+
+// What a conversion of `bytes` would preserve. `compatibility` never fails. For a file that
+// is not a BloodTorch model `source_kind` names it ("adapter", "document_index",
+// "imported_base", "paired_weights", "damaged"), the shape fields are zero and the
+// components are all `present: false, exported: false`. For a parsed checkpoint every
+// canonical component appears, with `present` and `exported` reflecting the source and the
+// refusal or conversion outcome. `reason` is empty unless `verdict` is `Unsupported`.
+@derive(Eq, Show)
+struct Compatibility {
+    version: u64,
+    source_kind: str,
+    architecture: str,
+    layers: u64,
+    width: u64,
+    vocab: u64,
+    merges: u64,
+    context: u64,
+    memory: bool,
+    absolute_positions: bool,
+    imported_tokenizer: bool,
+    target_graph: str,
+    precision: str,
+    components: Vec<Component>,
+    verdict: Verdict,
+    reason: str
+}
+
+// A Compatibility of a non-model file or a file that could not be parsed. Every canonical
+// component is emitted with `present: false` so the host sees the full list.
+priv fn refused_kind(kind: str, reason: str) -> Compatibility {
+    let c = Vec.new<Component>()
+    for n in COMPONENT_NAMES { c.push(Component { name: n.clone(), present: false, exported: false }) }
+    Compatibility {
+        version: MANIFEST_VERSION, source_kind: kind, architecture: "",
+        layers: 0, width: 0, vocab: 0, merges: 0, context: 0,
+        memory: false, absolute_positions: false, imported_tokenizer: false,
+        target_graph: "", precision: "",
+        components: c, verdict: Verdict.Unsupported, reason
+    }
+}
+
+// The canonical list of predictor components a host can expect in every manifest of a
+// parsed checkpoint. Order is stable.
+priv const COMPONENT_NAMES: [str; 9] = ["weights","byte_tokens","end_token","bpe_merges","rotary_positions","absolute_positions","auxiliary_memory","stored_context","typed_text_input"]
+
+priv fn describe(g: bloodtorch.GPT, s: bloodtorch.TrainingState, context: u64, refusal: str) -> Compatibility {
+    let merges = s.tok.merges.len()
+    let rotary = g.absolute_head == 0
+    let converts = refusal.is_empty()
+    let full_fidelity = converts && merges == 0
+    let c = Vec.new<Component>()
+    c.push(Component { name: "weights", present: true, exported: converts, detail: "" })
+    c.push(Component { name: "byte_tokens", present: true, exported: converts, detail: "256 printable GPT-2 bytes" })
+    c.push(Component { name: "end_token", present: true, exported: converts, detail: "<|endoftext|> as token 256" })
+    c.push(Component { name: "bpe_merges", present: merges > 0, exported: merges > 0 && converts, detail: if merges > 0 { "$merges merges as tokens 257..256+$merges" } else { "" } })
+    c.push(Component { name: "rotary_positions", present: rotary, exported: rotary && converts, detail: if rotary { "32-channel heads, base 10000" } else { "" } })
+    c.push(Component { name: "absolute_positions", present: !rotary, exported: false, detail: if rotary { "" } else { "no llama.cpp target" } })
+    c.push(Component { name: "auxiliary_memory", present: g.memory, exported: false, detail: if g.memory { "no llama.cpp target" } else { "" } })
+    c.push(Component { name: "stored_context", present: true, exported: converts, detail: "" })
+    // Typed-text input is present in the source iff the tokenizer is not imported, and exports
+    // as plain bytes only when merges are absent. With merges the host passes BloodTorch's IDs.
+    let typed_present = !s.tok.external
+    let typed_detail = if !typed_present { "imported tokenizer with $merges merges; splitting differs from a checkpoint's" } else if merges > 0 { "llama.cpp has no rule that splits like BloodTorch; pass token IDs" } else { "every byte of a text is one token under the gpt-2 rule" }
+    c.push(Component { name: "typed_text_input", present: typed_present, exported: typed_present && full_fidelity, detail: typed_detail })
+    let kind = if s.tok.external { "checkpoint_imported_tokenizer" } else if merges > 0 { "bpe_merge_checkpoint" } else { "byte_level_checkpoint" }
+    let verdict = if !converts { Verdict.Unsupported } else if merges > 0 { Verdict.RequestedBaseOnly } else { Verdict.FullFidelity }
+    Compatibility {
+        version: MANIFEST_VERSION,
+        source_kind: kind,
+        architecture: "bloodtorch-gpt",
+        layers: g.layers, width: g.width, vocab: g.vocab,
+        merges, context,
+        memory: g.memory, absolute_positions: !rotary, imported_tokenizer: s.tok.external,
+        target_graph: if converts { "gptneox" } else { "" },
+        precision: if converts { "fp32" } else { "" },
+        components: c, verdict, reason: refusal
+    }
+}
+
+// Inspects `bytes` and returns a versioned manifest of what a conversion would preserve,
+// without writing anything. Never fails: a file with no model, or a needed part with no
+// target, gives `verdict: Unsupported` and a `reason` from the status-line table. The
+// tests compare the manifest with a fresh reader of the exported bytes.
+fn compatibility(bytes: [u8]) -> Compatibility {
+    // Foreign tags stand out over any resemblance to a BloodTorch checkpoint.
+    if bytes.len() >= 4 {
+        let tag = std.bytes.load_u32_le(bytes,0)
+        if tag == TAG_BTP1 { return refused_kind("imported_base","imported_base") }
+        if tag == TAG_BTA1 || bytes[0] == 0x7b { return refused_kind("adapter","adapter") }
+        if tag == TAG_BTV1 { return refused_kind("paired_weights","visual_parts_missing") }
+    }
+    if is_index(bytes) { return refused_kind("document_index","document_index") }
+    // Read the header and the state. A damaged file stops here; the reason is "damaged".
+    try { describe_bytes(bytes)? } catch { _ => refused_kind("damaged","damaged") }
+}
+
+priv fn describe_bytes(bytes: [u8]) -> Compatibility fails { std.Malformed } {
+    let header = bloodtorch.snapshot_header(mut std.bytes.Reader.new(bytes))?
+    let s = bloodtorch.restore_training(bytes,1,false)?
+    let g = header.g
+    let context = header.context
+    // Determine the refusal in the order gguf() applies it, without losing `s`.
+    let refusal: str = ""
+    if g.memory { refusal = "aux_memory" }
+    else if g.absolute_head != 0 { refusal = "absolute_positions" }
+    else if s.tok.external { refusal = "imported_tokenizer" }
+    else if context == 0 || context > 4096 { refusal = "context" }
+    else if s.p.len() != g.count() || g.vocab != s.tok.vocab() || !g.shape_error().is_empty() { refusal = "unmapped" }
+    else {
+        let texts = token_texts(s.tok)
+        let dup = try { check_texts(texts.view_of())?; false } catch { _ => true }
+        if dup { refusal = "duplicate_token" }
+        else {
+            let all = gguf_pieces(g)
+            let mapped = try { check_mapping(g,all)?; true } catch { _ => false }
+            if !mapped { refusal = "unmapped" }
+        }
+    }
+    describe(g,s,context,refusal)
+}
+
+// Also exposed so a host can cross-check the manifest version it was built against.
+fn manifest_version() -> u64 { MANIFEST_VERSION }
+
 // Reads one checkpoint and writes one GGUF file. `out` appears only complete: the
 // bytes go to a new temporary file beside it, which is synced and then linked as
 // `out`. The link fails if `out` exists, even one another process created meanwhile.

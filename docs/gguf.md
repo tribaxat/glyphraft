@@ -7,7 +7,7 @@ GlyphRaft writes a BloodTorch model as one GGUF file that llama.cpp runs with it
 runs\glyphraft-gguf.exe model.bt03 model.gguf
 ```
 
-In Blood, `glyphraft.save_gguf(checkpoint, out)` does the same, and `glyphraft.gguf_checkpoint(bytes)` returns the bytes.
+In Blood, `glyphraft.save_gguf(checkpoint, out)` does the same, and `glyphraft.gguf_checkpoint(bytes)` returns the bytes. A host that wants to know the outcome before anything is written calls `glyphraft.compatibility(bytes)`, described under [compatibility manifest](#compatibility-manifest). It never fails and names every predictor component that survives or is lost.
 
 ## What works
 
@@ -81,6 +81,18 @@ A machine without enough memory stops inside the allocator (`arena_out_of_memory
 | `Adapter`, `DocumentIndex`, `ImportedBase`, `PairedWeights` | The file is a valid BloodTorch file of another kind, which is no model to export. They give the [reasons](#status-line) of the same names, and used to be reported as `Checkpoint`. The four variants are new: a Blood caller with an exhaustive `match` on `GgufError` must handle them. |
 
 Files go through `std.sys.IoError`, with `IoKind.Exists` for an existing output. `glyphraft.io_reason(kind, input_gone)` turns one into the reason of the [status line](#status-line), where a full disk is `IoKind.Other` with the code `ENOSPC`. A checkpoint larger than BloodTorch's largest training file is refused as a file error, with status 2, before it is read.
+
+## Compatibility manifest
+
+`glyphraft.compatibility(bytes)` returns a versioned manifest of what a conversion of `bytes` would preserve, without writing anything. It never fails: a file that is not a model, or a model that needs a component llama.cpp has no part for, comes back with `verdict: Unsupported` and a `reason` from the [status line](#status-line) table. The manifest has a stable shape (fields never change meaning; new fields may appear) and `version` 1 in this release.
+
+- **Source.** `source_kind` is one of `byte_level_checkpoint`, `bpe_merge_checkpoint`, `checkpoint_imported_tokenizer`, `adapter`, `document_index`, `imported_base`, `paired_weights` or `damaged`. For a parsed checkpoint, `architecture` is `bloodtorch-gpt`, and `layers`, `width`, `vocab`, `merges`, `context`, `memory`, `absolute_positions` and `imported_tokenizer` repeat the shape and flags. A foreign or damaged file leaves the shape fields at 0.
+- **Target.** When a conversion would run, `target_graph` is `gptneox` and `precision` is `fp32`; otherwise both are empty.
+- **Verdict.** `FullFidelity` for a byte-level model with rotary positions and no auxiliary memory: every present component is represented in the target. `RequestedBaseOnly` when the target holds a base without a named component a host accepts to lose; with BPE merges, typed-text input is not exported and the host must pass token IDs. `Unsupported` for any refusal.
+- **Components.** The canonical list names every predictor component the manifest covers: `weights`, `byte_tokens`, `end_token`, `bpe_merges`, `rotary_positions`, `absolute_positions`, `auxiliary_memory`, `stored_context`, `typed_text_input`. Every manifest lists all nine. Each carries `present` (the source has it), `exported` (it appears in the target) and a `detail` string that names the reason when the two differ. A component a host does not know is kept as text so it never silently disappears.
+- **Reason.** Empty for `FullFidelity` and `RequestedBaseOnly`. For `Unsupported` the reason follows the [status line](#status-line) (`aux_memory`, `absolute_positions`, `imported_tokenizer`, `duplicate_token`, `context`, `unmapped`, `adapter`, `document_index`, `imported_base`, `visual_parts_missing`, `damaged`).
+
+The tests beside the source build a manifest, then walk the GGUF bytes with an independent reader and check that every component marked `exported` is in the reader's keys and tensors, and every `present: false` or `exported: false` component does not appear. A foreign or damaged file returns the full list with every component absent. No check silently omits a component.
 
 ## Layout
 
