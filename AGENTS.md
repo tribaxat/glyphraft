@@ -22,6 +22,7 @@ Run in PowerShell 7.
 | Matching tests, for example merges | `.tools\bin\blood.exe test -k merges` after the session setup below |
 | Export and import in new processes | `pwsh -NoProfile -File verify/roundtrip.ps1` |
 | GGUF export against llama.cpp | `pwsh -NoProfile -File verify/gguf.ps1 -LlamaBuild runs\gguf-check` after the [llama.cpp build](docs/gguf.md#llamacpp) |
+| GGUF predictions with F16 caches, flash attention or on a GPU | `pwsh -NoProfile -File verify/gguf_backends.ps1 -LlamaBuild runs\gguf-check`, with `-Backend vulkan -Device Vulkan0` (or `cuda`, `metal`) for a GPU. It exits 1 on the CPU while a row is outside its declared tolerance, see the [GGUF guide](docs/gguf.md#default-caches-flash-attention-and-gpus) |
 | Larger and longer GGUF exports, training files, export memory | `pwsh -NoProfile -File verify/gguf_large.ps1 -LlamaBuild runs\gguf-check`, or `-ExportOnly` without llama.cpp |
 
 `build.ps1` sets the compiler paths only for its own run. To call `blood.exe` directly, set them once per session:

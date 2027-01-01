@@ -19,9 +19,11 @@ $root = Split-Path -Parent $PSScriptRoot
 $Tools = (Resolve-Path -LiteralPath $Tools).Path
 if ($Backend -ne 'cpu' -and !$Device) { throw "-Device is required for -Backend $Backend" }
 if ($Backend -eq 'cpu' -and $Device) { throw '-Device is for a GPU backend' }
-$logits = Get-ChildItem -LiteralPath $LlamaBuild -Recurse -Filter llama_logits.exe | Select-Object -First 1
+$logits = Get-ChildItem -LiteralPath $LlamaBuild -Recurse -Filter llama_logits.exe | Sort-Object { $_.FullName -notlike '*\Release\*' } | Select-Object -First 1
 if (!$logits) { throw "llama_logits.exe missing below $LlamaBuild" }
-$cache = Get-Content -LiteralPath (Join-Path $LlamaBuild 'CMakeCache.txt')
+$cachePath = Join-Path $LlamaBuild 'CMakeCache.txt'
+if (!(Test-Path -LiteralPath $cachePath)) { throw "$cachePath missing: -LlamaBuild must be a CMake build folder" }
+$cache = Get-Content -LiteralPath $cachePath
 function Cache-Value($Name) { ($cache | Where-Object { $_ -like "${Name}:*" } | Select-Object -First 1) -replace '^[^=]*=', '' }
 if ($Backend -ne 'cpu') {
     $option = @{ vulkan = 'GGML_VULKAN'; cuda = 'GGML_CUDA'; metal = 'GGML_METAL' }[$Backend]
@@ -62,7 +64,7 @@ if ($Rows) {
 # What to record with every result: the llama.cpp revision, the backend, the device, the driver and the build options.
 $source = Cache-Value 'LLAMA_CPP'
 $revision = if ($source -and (Test-Path -LiteralPath (Join-Path $source '.git'))) { (git -C $source rev-parse HEAD) } else { 'unknown' }
-$options = 'CMAKE_GENERATOR', 'GGML_NATIVE', 'GGML_OPENMP', 'GGML_CPU_REPACK', 'GGML_AVX2', 'GGML_CUDA', 'GGML_VULKAN', 'GGML_METAL', 'GGML_CUDA_FA', 'GGML_BLAS' |
+$options = 'CMAKE_GENERATOR', 'GGML_NATIVE', 'GGML_OPENMP', 'GGML_CPU_REPACK', 'GGML_CUDA', 'GGML_VULKAN', 'GGML_METAL', 'GGML_CUDA_FA', 'GGML_BLAS' |
     ForEach-Object { "$_=$(Cache-Value $_)" }
 "llama.cpp revision $revision"
 "backend $Backend, device $(if ($Device) { $Device } else { 'cpu' })"
@@ -107,12 +109,12 @@ try {
         if ($LASTEXITCODE) { return 3, @("llama.cpp could not run: $(Get-Content "$dir\$id.log" | Select-Object -Last 3)") }
         $lines = & $check compare "$dir\model.bt03" "$dir\ids.txt" "$dir\$id.f32" "$dir\$id-last.f32" 64 64 "$dir\$id-greedy.txt" $Row.Tolerance
         $status = $LASTEXITCODE
-        if ($status -gt 1 -or $lines.Count -ne 8) { throw "Comparison of $id could not run" }
-        $device = @($out | Where-Object { $_ -like 'device *' })
-        if ($device.Count -ne 1) { throw "llama_logits named no device for $id" }
+        if ($status -gt 1 -or $lines.Count -ne 8) { return 4, @("comparison could not run (status $status, $($lines.Count) lines)") }
+        $named = @($out | Where-Object { $_ -like 'device *' })
+        if ($named.Count -ne 1) { throw "llama_logits named no device for $id" }
         $log = Get-Content -LiteralPath "$dir\$id.log"
         $seen = @($log | Where-Object { $_ -match 'flash_attn +=|Flash Attention|KV buffer size|offloaded' } | ForEach-Object { $_.Trim() -replace ' +',' ' } | Select-Object -Unique)
-        $status, @($device[0]) + @($seen | ForEach-Object { "log $_" }) + @($lines)
+        $status, @($named[0]) + @($seen | ForEach-Object { "log $_" }) + @($lines)
     }
 
     foreach ($row in $Rows_) {
@@ -120,16 +122,21 @@ try {
         $status, $lines = Compare-Model $row $model 'export'
         $lines | ForEach-Object { "$($row.Name) $_" }
         if ($status -eq 3) { $failures += "$($row.Name): llama.cpp refused the export under these settings" }
+        elseif ($status -eq 4) { $failures += "$($row.Name): the comparison of the export could not run" }
         else {
             # The verdict in two parts: every logit within the tolerance, and the same greedy continuation.
-            $worst = ($lines | ForEach-Object { if ($_ -match 'max_logit_diff (\S+)') { [double]$Matches[1] } } | Measure-Object -Maximum).Maximum
+            # A value that does not parse, a NaN or an infinity counts as infinitely far. Measure-Object would drop a NaN.
+            $worst = 0.0
+            foreach ($l in $lines) { if ($l -match 'max_logit_diff (\S+)') { $v = 0.0; if (![double]::TryParse($Matches[1], [Globalization.NumberStyles]::Float, [Globalization.CultureInfo]::InvariantCulture, [ref]$v) -or [double]::IsNaN($v)) { $v = [double]::PositiveInfinity }; if ([math]::Abs($v) -gt $worst) { $worst = [math]::Abs($v) } } }
             $ours = ($lines | Where-Object { $_ -like 'greedy bloodtorch *' }) -replace '^greedy bloodtorch ', ''
             $theirs = ($lines | Where-Object { $_ -like 'greedy llama.cpp *' }) -replace '^greedy llama.cpp ', ''
-            $within = $worst -le [double]$row.Tolerance
+            $within = $worst -le [double]::Parse($row.Tolerance, [Globalization.CultureInfo]::InvariantCulture)
             "verdict $($row.Name): largest logit distance $worst, tolerance $($row.Tolerance), within: $within, greedy identical: $($ours -eq $theirs)"
             if (!$within) { $failures += "$($row.Name): a logit moved by $worst, above the tolerance $($row.Tolerance)" }
             if ($ours -ne $theirs) { $failures += "$($row.Name): the greedy continuation differs" }
-        }        foreach ($mode in 'unordered', 'parallel') {
+            if ($status -eq 1 -and $within -and $ours -eq $theirs) { $failures += "$($row.Name): ggufcheck reported a failure that the printed lines do not explain" }
+        }
+        foreach ($mode in 'unordered', 'parallel') {
             $status, $lines = Compare-Model $row "$dir\$mode.gguf" $mode
             $lines | Where-Object { $_ -notlike 'log *' } | ForEach-Object { "$($row.Name) $mode $_" }
             if ($status -ne 1) { $failures += "$($row.Name): the $mode copy did not fail the comparison (status $status)" }

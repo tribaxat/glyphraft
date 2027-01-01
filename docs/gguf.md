@@ -247,7 +247,7 @@ Result of 1 January 2027 on the CPU, with GlyphRaft at `f94616a` plus this chang
 | `defaults` | 1.0e-3 | 2.1e-4 | 1.3e-4 | 7.4e-5 | 7.1e-4 | 1.25e-2 | 1e-2 | **no** | identical |
 
 - **What it means.** The export passes with FP32 caches and fails the declared tolerance with F16 caches and with flash attention, by 1.25e-2 against 1e-2 and 1e-3. The failing figure is the largest distance over all 256 positions of one batch, for logits up to 16.0. The separate runs at the last position stay at 1.0e-3 or less at every length. The tolerances stay as declared, so the script exits with status 1 on the CPU, and the numbers are the finding. The F16 bound above was too small by 25%, and the reasoning that flash attention with FP32 caches keeps FP32 precision was wrong. Whether to declare new tolerances from these figures is the owner's decision, see [GlyphRaft #9](https://github.com/tribaxat/glyphraft/issues/9).
-- **Flash attention.** On the CPU it moves the logits exactly as F16 caches do, with FP32 caches as well: the distances are the same to the printed digits at every length (the runs of 2, 127, 128 and 256 tokens differ from the row `f16-caches` only from the third significant digit on, and the all-positions figure is identical). The first position is off by 1.0e-3 in every row but `fp32-caches`, and with one position the attention output is the value vector itself. The cause was not investigated in llama.cpp's source.
+- **Flash attention.** On the CPU it moves the logits exactly as F16 caches do, with FP32 caches as well: the distances agree to two significant digits at every length (for example 2.1e-4 at length 2, 2.0992756e-4 against 2.1016598e-4, and they differ from the third digit on), and the all-positions maximum is identical, 1.2523651e-2. The position that holds that maximum was not looked up, and the per-length runs at the last position stay at 1.0e-3 or less, so it lies at an earlier position of the batch. The first position is off by 1.0e-3 in every row but `fp32-caches`, and with one position the attention output is the value vector itself. The cause was not investigated in llama.cpp's source.
 - **`defaults`.** llama.cpp resolved flash attention to enabled on this CPU (`Flash Attention enabled` in its log) and kept F16 caches (a KV buffer of 0.12 MiB, half of the 0.25 MiB with FP32). The row gives the same figures as `flash-f16-caches`.
 - **Greedy output.** All five rows continued the sentence with the same 64 tokens as BloodTorch. The settings keep the greedy output on this model, whose continuation has large margins between tokens (it was trained to repeat one sentence). The check does not show the same for a model with closer top logits.
 - **Sensitivity.** In every row both wrong copies failed. Without the reordering the logits moved by up to 18.8 and the continuation differed from the first token, with parallel residuals by up to 13.8, the same in every row to three digits.
@@ -255,14 +255,14 @@ Result of 1 January 2027 on the CPU, with GlyphRaft at `f94616a` plus this chang
 
 GPU backends, status on 1 January 2027:
 
-| Backend | Device | Status | What is needed |
+| Backend | Planned device | Status | What is needed |
 | --- | --- | --- | --- |
 | CPU | AMD Ryzen 7 5700X | Compared, see above | |
 | Vulkan | NVIDIA GeForce RTX 3090 (driver 32.0.16.2114) | Blocked, not run | The Vulkan SDK (headers and `glslc`), which this machine lacks, then the build with `-DGGML_VULKAN=ON` and `-Device Vulkan0` |
 | CUDA | NVIDIA GeForce RTX 3090 | Blocked, not run | The CUDA Toolkit with `nvcc`, which this machine lacks, then the build with `-DGGML_CUDA=ON` and `-Device CUDA0` |
 | Metal | Apple M1 | Deferred, not run | A Mac, and a build with `-DGGML_METAL=ON`. The owner deferred it behind the other work |
 
-The GPU tolerances above were declared before any GPU run. The script refuses a GPU backend whose build folder was not configured for it and a CPU-only build given `-Backend vulkan`, `cuda` or `metal`, but the GPU paths of `llama_logits` (the device selection) have not run. Each GPU row must also be read for its log lines, because llama.cpp may refuse a combination such as FP32 caches with flash attention on a given device.
+The devices are the ones planned. Record the device name that llama.cpp prints when a row first runs. The GPU tolerances above were declared before any GPU run. The script refuses a GPU backend whose build folder was not configured for it and a CPU-only build given `-Backend vulkan`, `cuda` or `metal`, but the GPU paths of `llama_logits` (the device selection) have not run. Each GPU row must also be read for its log lines, because llama.cpp may refuse a combination such as FP32 caches with flash attention on a given device.
 
 ### BPE merges check
 
