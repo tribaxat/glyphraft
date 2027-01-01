@@ -1,6 +1,6 @@
 # GlyphRaft agent guide
 
-Owner: tribaxat. GlyphRaft reads local model weights, configurations and tokenizers and turns them into validated BloodTorch models. It also writes byte-level BloodTorch models as GGUF files for llama.cpp. It is a Blood library with one command-line program, `glyphraft-gguf`.
+Owner: tribaxat. GlyphRaft reads local model weights, configurations and tokenizers and turns them into validated BloodTorch models. It also writes BloodTorch models as GGUF files for llama.cpp, with typed text exact only for byte-level models. It is a Blood library with one command-line program, `glyphraft-gguf`.
 Work from the active checkout root. Before editing a directory, read its local guide.
 
 | Scope | Local rules |

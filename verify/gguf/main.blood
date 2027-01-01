@@ -5,6 +5,15 @@ namespace ggufcheck
 //   ggufcheck variant unordered|parallel IN OUT   a wrong copy of a GGUF file
 //   ggufcheck compare CHECKPOINT IDS LOGITS LAST PROMPT STEPS GREEDY
 //                                            BloodTorch against llama.cpp's output
+//   ggufcheck merges DIR                     a model with learned BPE merges, a checkpoint with
+//                                            two tokens of the same text, one where a word is
+//                                            a token by another route than its merges take,
+//                                            and the generated texts with BloodTorch's IDs
+//                                            (docs/gguf.md#bpe-merges)
+//   ggufcheck greedy CHECKPOINT IDS PROMPT STEPS
+//                                            BloodTorch's greedy continuation of the first PROMPT IDs,
+//                                            as one JSON array
+//   ggufcheck pre NAME IN OUT                a copy of a GGUF file with tokenizer.ggml.pre set
 @derive(Show)
 enum Problem { Usage, Layout }
 
@@ -54,6 +63,66 @@ fn stream(n: u64) -> Vec<u64> {
     let out = Vec.new<u64>()
     out.push(256)
     while out.len() < n { out.push(text[(out.len()-1)%text.len()].to_u64()) }
+    out
+}
+
+// Generated texts for the splitting rules. The first is the control: words and single
+// spaces, which GPT-2's rule splits like BloodTorch does.
+const CASES: [(str, str); 15] = [
+    ("plain", "the quick brown fox jumps over the lazy dog and the dog sleeps"),
+    ("letters_digits", "abc123 x9y8 2024year abc 123 a1b2c3"),
+    ("underscores", "snake_case __init__ a_1 _x _ __ foo_bar123"),
+    ("contractions", "don't I'm we'll they've it's you're he'd we'll don't"),
+    ("space_runs", "a  b   c    d  a  b   c    d    "),
+    ("tabs", "a\tb\t\tc\ta\tb\t\tc"),
+    ("line_breaks", "a\nb\r\n\r\nc\n\na\nb\r\n\r\nc\n\n"),
+    ("punctuation", "Hello, world! (a+b)*c; x->y... ?! Hello, world! (a+b)*c; x->y... ?!"),
+    ("non_ascii_letters", "caf\u{e9} na\u{ef}ve \u{3c0} \u{436}\u{438}\u{437}\u{43d}\u{44c} \u{4e2d}\u{6587} \u{fc}ber caf\u{e9} na\u{ef}ve"),
+    ("non_ascii_numbers", "\u{663}\u{664} \u{b2}\u{b3} \u{bd} \u{2167} \u{967}\u{968} \u{663}\u{664} \u{b2}\u{b3}"),
+    ("emoji", "hi \u{1f600}\u{1f44d}! \u{1f1e9}\u{1f1ea} hi \u{1f600}\u{1f44d}!"),
+    ("control_28_31", "a\u{1c}b\u{1d}c\u{1e}d\u{1f}e a\u{1c}b\u{1d}c\u{1e}d\u{1f}e"),
+    ("mixed", "x = foo_bar(42) + 7;\n\tif (y_1 != 0) { return 3.14; }\n"),
+    ("empty", ""),
+    ("letters_digits_space", "version 2 of 10 items, 3 left")
+]
+
+// A BPE tokenizer learned from every case repeated, so that its merges join letters
+// with digits, underscores and the rest wherever BloodTorch's splitting allows it.
+fn learned() -> bloodtorch.Tokenizer fails { std.Malformed } {
+    let docs = Vec.new<str>()
+    for _ in 0..4 {
+        for c in CASES { docs.push(c.1.clone()) }
+        docs.push(TEXT.clone())
+    }
+    bloodtorch.Tokenizer.learn(docs.view_of(),700)?
+}
+
+fn merged_checkpoint(g: bloodtorch.GPT, tok: bloodtorch.Tokenizer, p: [f32]) -> Vec<u8> {
+    let s = bloodtorch.Snapshot { g, resume: false, averaged: false, versioned: true, context: CONTEXT }
+    let b = std.bytes.Bytes.new()
+    s.header(mut b)
+    for m in tok.merges {
+        b.push_u32_le(m.left.to_u32())
+        b.push_u32_le(m.right.to_u32())
+    }
+    for x in p { b.push_u32_le(x.to_bits()) }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+// Token 256 and then a fixed cycle of 48 draws from 12 merge tokens, repeated. Text in
+// learned tokens is predicted from the previous token alone, so a wrong rotation would
+// not change its continuation. Here a token has several successors and the model must
+// look back to tell them apart.
+fn merged_stream(n: u64) -> Vec<u64> {
+    let cycle = Vec.new<u64>()
+    let x: u64 = 12345
+    for _ in 0..48 {
+        x = (x*1103515245+12345)%2147483648
+        cycle.push(257+(x/65536)%12)
+    }
+    let out = Vec.new<u64>()
+    out.push(256)
+    while out.len() < n { out.push(cycle[(out.len()-1)%48]) }
     out
 }
 
@@ -140,6 +209,45 @@ fn variant(mode: str, bytes: [u8]) -> Vec<u8> fails { Problem } {
 
 struct Qkv { offset: u64, ne: Vec<u64> }
 
+// A copy with the string key tokenizer.ggml.pre added. The tensors keep their offsets,
+// which count from the aligned start of the data.
+fn with_pre(name: str, bytes: [u8]) -> Vec<u8> fails { Problem } {
+    let r = std.bytes.Reader.new(bytes)
+    let _ = r.skip(8)
+    let tensors = r.u64_le() ?? 0
+    let count_at = r.pos()
+    let count = r.u64_le() ?? 0
+    let key = std.bytes.of_str("tokenizer.ggml.pre")
+    for _ in 0..count {
+        if text_of(mut r) == key { fail Problem.Layout }
+        let kind = r.u32_le() ?? 0
+        skip(mut r,kind)
+    }
+    let keys_end = r.pos()
+    for _ in 0..tensors {
+        let _ = text_of(mut r)
+        for _ in 0..(r.u32_le() ?? 0) { let _ = r.u64_le() }
+        let _ = r.u32_le()
+        let _ = r.u64_le()
+    }
+    let infos_end = r.pos()
+    let data = (infos_end+31)/32*32
+    if data > bytes.len() { fail Problem.Layout }
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(bytes[0..count_at])
+    out.push_u64_le(count+1)
+    out.push_bytes(bytes[(count_at+8)..keys_end])
+    out.push_u64_le(key.len())
+    out.push_bytes(key)
+    out.push_u32_le(8)
+    out.push_u64_le(name.len())
+    out.push_bytes(std.bytes.of_str(name))
+    out.push_bytes(bytes[keys_end..infos_end])
+    for _ in 0..((32-out.len()%32)%32) { out.push_byte(0) }
+    out.push_bytes(bytes[data..bytes.len()])
+    std.bytes.Bytes.into_vec(move out)
+}
+
 fn floats(bytes: [u8]) -> Vec<f32> {
     let r = std.bytes.Reader.new(bytes)
     let out = Vec.new<f32>()
@@ -173,6 +281,21 @@ fn best(row: [f32]) -> u64 {
     b
 }
 
+// BloodTorch's greedy continuation of the first `prompt` IDs.
+fn greedy(s: bloodtorch.TrainingState, input: [u64], prompt: u64, steps: u64) -> Vec<u64> {
+    let v = s.g.vocab
+    let text = input[0..prompt].to_vec()
+    let ours = Vec.new<u64>()
+    for _ in 0..steps {
+        let k = text.len()
+        let row = s.g.forward(s.p,text,k).logits
+        let b = best(row[((k-1)*v)..(k*v)])
+        ours.push(b)
+        text.push(b)
+    }
+    ours
+}
+
 pub fn main() -> u8 {
     provide { std.sys.Host } {
         let args = std.os.args()
@@ -192,6 +315,58 @@ pub fn main() -> u8 {
                 expected.push(256)
                 for b in std.bytes.of_str(TEXT) { expected.push(b.to_u64()) }
                 std.sys.Fs.write(std.path.join(dir,"text-ids.txt"),lines(expected))?
+                true
+            } else if args.len() == 2 && args[0] == "merges" {
+                let dir = args[1]
+                let tok = learned()?
+                let n = tok.merges.len()
+                if n < 150 {
+                    std.sys.Stdio.eprintln("ggufcheck: only $n merges learned")
+                    fail Problem.Usage
+                }
+                let g = bloodtorch.GPT { layers: 2, width: 64, vocab: tok.vocab() }
+                let p = g.init(42)
+                let all = merged_stream(CONTEXT+1)
+                let opt = bloodtorch.AdamW.new(g.count())
+                let first: f32 = 0.0
+                let loss: f32 = 0.0
+                for step in 0..STEPS {
+                    let grad = bloodtorch.gradient(g,p,all[0..CONTEXT],all[1..(CONTEXT+1)],CONTEXT)
+                    if step == 0 { first = grad.loss }
+                    loss = grad.loss
+                    let _ = opt.update(mut p,grad.values,RATE)
+                }
+                std.sys.Stdio.write_out("learned $n merges, trained $STEPS steps, loss $first to $loss\n")?
+                std.sys.Fs.write(std.path.join(dir,"merges.bt03"),merged_checkpoint(g,tok,p))?
+                std.sys.Fs.write(std.path.join(dir,"merges-ids.txt"),lines(merged_stream(CONTEXT)))?
+                // The same merges with one more that spells "abc" a second way: (ab c) and (a bc).
+                let twice = bloodtorch.Tokenizer.restore([bloodtorch.Merge { left: 97, right: 98 }, bloodtorch.Merge { left: 257, right: 99 }, bloodtorch.Merge { left: 98, right: 99 }, bloodtorch.Merge { left: 97, right: 259 }])?
+                let h = bloodtorch.GPT { layers: 2, width: 64, vocab: twice.vocab() }
+                std.sys.Fs.write(std.path.join(dir,"duplicate.bt03"),merged_checkpoint(h,twice,h.init(1)))?
+                // "abc" can become token 259 through (ab c), but BloodTorch merges (b c) first, as its rank is lower.
+                let route = bloodtorch.Tokenizer.restore([bloodtorch.Merge { left: 98, right: 99 }, bloodtorch.Merge { left: 97, right: 98 }, bloodtorch.Merge { left: 258, right: 99 }])?
+                let r = bloodtorch.GPT { layers: 2, width: 64, vocab: route.vocab() }
+                std.sys.Fs.write(std.path.join(dir,"route.bt03"),merged_checkpoint(r,route,r.init(1)))?
+                std.sys.Fs.write(std.path.join(dir,"case-route.txt"),std.bytes.of_str("abc"))?
+                std.sys.Fs.write(std.path.join(dir,"case-route-ids.txt"),lines(route.encode("abc")))?
+                let list = std.bytes.Bytes.new()
+                for c in CASES {
+                    std.sys.Fs.write(std.path.join(dir,"case-${c.0}.txt"),std.bytes.of_str(c.1))?
+                    std.sys.Fs.write(std.path.join(dir,"case-${c.0}-ids.txt"),lines(tok.encode(c.1)))?
+                    list.push_str("${c.0}\n")
+                }
+                std.sys.Fs.write(std.path.join(dir,"cases.txt"),std.bytes.Bytes.into_vec(move list))?
+                true
+            } else if args.len() == 5 && args[0] == "greedy" {
+                let s = bloodtorch.restore_training(std.sys.Fs.read(args[1])?.view_of(),1,false)?
+                let input = read_ids(std.sys.Fs.read_text(args[2])?)
+                let prompt = std.num.parse_u64(args[3]) ?? 0
+                let steps = std.num.parse_u64(args[4]) ?? 0
+                if prompt == 0 || prompt > input.len() || steps == 0 { fail Problem.Usage }
+                std.sys.Stdio.write_out("${std.json.encode(greedy(s,input,prompt,steps))}\n")?
+                true
+            } else if args.len() == 4 && args[0] == "pre" {
+                std.sys.Fs.write(args[3],with_pre(args[1],std.sys.Fs.read(args[2])?.view_of())?)?
                 true
             } else if args.len() == 4 && args[0] == "variant" {
                 std.sys.Fs.write(args[3],variant(args[1],std.sys.Fs.read(args[2])?.view_of())?)?

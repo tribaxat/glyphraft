@@ -12,14 +12,15 @@ Applies to `verify/`. Follow the [root guide](../AGENTS.md). Run `bootstrap.ps1`
 | The GPT-2 reference itself | `python -I verify/gpt2_reference.py selftest` | Python 3 | Yes |
 | Tokenizer, weight mapping or the BloodTorch pin | `published.ps1 -Model <folder> -Python <python.exe>` | A downloaded GPT-2 small, transformers and PyTorch | No |
 | GGUF export, `glyphraft-gguf` or the BloodTorch pin | `gguf.ps1 -LlamaBuild <folder>` | The [llama.cpp build](../docs/gguf.md#llamacpp) at the pinned revision | No |
+| BPE merges in the GGUF export, or its token texts and rule | `gguf_merges.ps1 -LlamaBuild <folder>` | The same build. `-GreedyOnly` needs only `llama-tokenize` and `llama-server` of any build, and compares less | No |
 
-`roundtrip/`, `published/` and `gguf/` are workspace members with one small program each for the script of the same name. `gguf/` also holds a C++ comparison program with [its own guide](gguf/AGENTS.md). See the [GPT-2 guide](../docs/gpt2.md#verification), the [safetensors guide](../docs/safetensors.md#verification) and the [GGUF guide](../docs/gguf.md#verification) for inputs, tolerances and recorded results.
+`roundtrip/`, `published/` and `gguf/` are workspace members with one small program each for the script of the same name. `gguf/` serves both `gguf.ps1` and `gguf_merges.ps1`. `gguf/` also holds a C++ comparison program with [its own guide](gguf/AGENTS.md). See the [GPT-2 guide](../docs/gpt2.md#verification), the [safetensors guide](../docs/safetensors.md#verification) and the [GGUF guide](../docs/gguf.md#verification) for inputs, tolerances and recorded results.
 
 ## Rules
 
 - Run `build.ps1`, `roundtrip.ps1`, `published.ps1` and `gguf.ps1` one after another in a checkout. Each one builds, and a second build stops the first. The Python checks can run beside them.
 - `published.ps1` downloads nothing. Ask the owner before downloading a model or packages. Set `GLYPHRAFT_HF` if the packages are in a separate folder. Record the model revision and package versions with the result.
-- Say so when a change to the tokenizer, weights or pin was not checked with `published.ps1`, or a change to the GGUF export with `gguf.ps1`.
+- Say so when a change to the tokenizer, weights or pin was not checked with `published.ps1`, or a change to the GGUF export with `gguf.ps1` (and `gguf_merges.ps1` for merges, token texts or the rule). Say which llama.cpp revision a result used. `gguf_merges.ps1` fails when a rule matches every case: then change the export to name that rule, as the [GGUF guide](../docs/gguf.md#bpe-merges) says.
 - Keep llama.cpp, its build and CMake under `runs/`. Never commit them or make the package depend on them.
 - A reference program must share no code with the package. Otherwise both can be wrong in the same way.
 - `selftest` prints `FAIL: fixtures differ` while it proves that a damaged fixture is noticed. Its exit code and the last line `selftest ok` decide.

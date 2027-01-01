@@ -125,7 +125,8 @@ priv fn same_bits(a: [f32], b: [f32]) -> bool {
 priv fn state_refusal(move t: bloodtorch.TrainingState, context: u64) -> str {
     try { let _ = gguf(t,context)?; "ok" } catch {
         GgufError.AbsolutePositions => "AbsolutePositions", GgufError.Merges { count } => "Merges $count",
-        GgufError.Context { .. } => "Context", GgufError.Unmapped { .. } => "Unmapped", _ => "other",
+        GgufError.Context { .. } => "Context", GgufError.Unmapped { .. } => "Unmapped",
+        GgufError.DuplicateToken { first, second } => "Duplicate $first $second", _ => "other",
     }
 }
 
@@ -153,11 +154,54 @@ priv fn versioned(g: bloodtorch.GPT, p: [f32], context: u64) -> Vec<u8> {
     std.bytes.Bytes.into_vec(move b)
 }
 
+// An inference file with BPE merges, as BloodTorch writes it: header, merges, weights.
+priv fn merged(g: bloodtorch.GPT, merges: [bloodtorch.Merge], p: [f32], context: u64) -> Vec<u8> {
+    let s = bloodtorch.Snapshot { g, resume: false, averaged: false, versioned: true, context }
+    let b = std.bytes.Bytes.new()
+    s.header(mut b)
+    for m in merges {
+        b.push_u32_le(m.left.to_u32())
+        b.push_u32_le(m.right.to_u32())
+    }
+    for x in p { b.push_u32_le(x.to_bits()) }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn pairs(xs: [(u64, u64)]) -> Vec<bloodtorch.Merge> {
+    let out = Vec.new<bloodtorch.Merge>()
+    for x in xs { out.push(bloodtorch.Merge { left: x.0, right: x.1 }) }
+    out
+}
+
+// Merges that build the bytes of `text` one after the other: token 257 is its first
+// two bytes, token 258 its first three, and so on.
+priv fn chain(text: str) -> Vec<bloodtorch.Merge> {
+    let bytes = std.bytes.of_str(text)
+    let out = Vec.new<bloodtorch.Merge>()
+    for i in 1..bytes.len() {
+        out.push(bloodtorch.Merge { left: if i == 1 { bytes[0].to_u64() } else { 256+i-1 }, right: bytes[i].to_u64() })
+    }
+    out
+}
+
+priv fn merged_refusal(merges: [bloodtorch.Merge]) -> str {
+    let g = bloodtorch.GPT { layers: 2, width: 64, vocab: 257+merges.len() }
+    refusal(merged(g,merges,g.init(3),128).view_of())
+}
+
+priv fn Walk.has(w: Walk, name: str) -> bool {
+    for k in w.keys {
+        if k.name.view_of() == std.bytes.of_str(name).view_of() { return true }
+    }
+    false
+}
+
 priv fn refusal(bytes: [u8]) -> str {
     try { let _ = gguf_checkpoint(bytes)?; "ok" } catch {
         GgufError.Checkpoint { .. } => "Checkpoint", GgufError.Memory => "Memory",
         GgufError.AbsolutePositions => "AbsolutePositions", GgufError.Merges { count } => "Merges $count",
         GgufError.Context { .. } => "Context", GgufError.Unmapped { .. } => "Unmapped",
+        GgufError.DuplicateToken { first, second } => "Duplicate $first $second",
     }
 }
 
@@ -357,7 +401,8 @@ test "unsupported models and damaged checkpoints are refused by cause" {
     assert refusal(versioned(memory,memory.init(3),128).view_of()) == "Memory"
     assert state_refusal(bloodtorch.restore_training(good.view_of(),1,false)?,128) == "ok"
     assert state_refusal(bloodtorch.TrainingState { g: bloodtorch.GPT { absolute_head: 32, ..g }, ..bloodtorch.restore_training(good.view_of(),1,false)? },128) == "AbsolutePositions"
-    assert state_refusal(bloodtorch.TrainingState { g: bloodtorch.GPT { vocab: 258, ..g }, ..bloodtorch.restore_training(good.view_of(),1,false)? },128) == "Merges 1"
+    // A vocabulary the tokenizer does not have is a state that does not fit its shape.
+    assert state_refusal(bloodtorch.TrainingState { g: bloodtorch.GPT { vocab: 258, ..g }, ..bloodtorch.restore_training(good.view_of(),1,false)? },128) == "Unmapped"
     assert state_refusal(bloodtorch.restore_training(good.view_of(),1,false)?,0) == "Context"
     let short = bloodtorch.restore_training(good.view_of(),1,false)?.p[0..100].to_vec()
     assert state_refusal(bloodtorch.TrainingState { p: short, ..bloodtorch.restore_training(good.view_of(),1,false)? },128) == "Unmapped"
@@ -379,6 +424,81 @@ test "an export never replaces an existing file" {
     let missing = std.path.join(dir,"none.gguf")
     let r = try { save_gguf(std.path.join(dir,"none.bt03"),missing)?; "saved" } catch { std.sys.IoError { .. } => "io", _ => "other" }
     assert r == "io" && !std.sys.Fs.exists(missing)?
+    std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+test "a model with merges keeps BloodTorch's token IDs and names no pre-tokenizer rule" {
+    let g = bloodtorch.GPT { layers: 2, width: 64, vocab: 260 }
+    let p = g.init(7)
+    let merges = pairs([(97,98),(257,99),(32,97)])
+    let file = gguf_checkpoint(merged(g,merges.view_of(),p,256).view_of())?
+    let w = walk(file.view_of())
+    // 22 keys of a byte-level file without its rule, and the two that say how to use it.
+    assert w.keys.len() == 24 && w.infos.len() == 4+12*g.layers
+    assert !w.has("tokenizer.ggml.pre") && w.has("tokenizer.ggml.model")
+    assert w.text("glyphraft.tokenizer.pre_split") == std.bytes.of_str("bloodtorch") && w.typed("glyphraft.tokenizer.typed_text",7) == 0
+    let tokens = w.keys[w.index("tokenizer.ggml.tokens")]
+    let types = w.keys[w.index("tokenizer.ggml.token_type")]
+    let printable = printable_bytes()
+    assert tokens.items.len() == 260 && types.numbers.len() == 260
+    for b in 0..256u64 { assert tokens.items[b] == printable[b] && types.numbers[b] == 1 }
+    assert tokens.items[256] == std.bytes.of_str("<|endoftext|>") && types.numbers[256] == 3
+    // Tokens 257 and up are the merges in order, each as the bytes it stands for.
+    assert tokens.items[257] == std.bytes.of_str("ab") && tokens.items[258] == std.bytes.of_str("abc")
+    assert tokens.items[259] == std.bytes.of_str("\u{120}a")
+    for i in 257..260u64 { assert types.numbers[i] == 1 }
+    // Each merge names its two parts, so rank i builds token 257+i.
+    let list = w.keys[w.index("tokenizer.ggml.merges")]
+    assert list.kind == 9 && list.element == 8 && list.value == 3 && list.items.len() == 3
+    assert list.items[0] == std.bytes.of_str("a b") && list.items[1] == std.bytes.of_str("ab c") && list.items[2] == std.bytes.of_str("\u{120} a")
+    // The token table has one row per token, and the weights are BloodTorch's.
+    assert w.shape("token_embd.weight") == [64u64,260] && w.shape("output.weight") == [64u64,260]
+    assert same_bits(w.tensor(file.view_of(),"token_embd.weight").view_of(),p[0..(260*64)]) && same_bits(w.tensor(file.view_of(),"output.weight").view_of(),p[0..(260*64)])
+    // Counterexample: the same model without merges keeps its rule and 23 keys.
+    let plain = walk(gguf_checkpoint(versioned(byte_model(),byte_model().init(7),256).view_of())?.view_of())
+    assert plain.keys.len() == 23 && plain.has("tokenizer.ggml.pre") && !plain.has("glyphraft.tokenizer.pre_split")
+}
+
+test "two tokens with the same text are refused with both token numbers" {
+    // Valid control: "ab", "abc" and "bc" are three different texts.
+    assert merged_refusal(pairs([(97,98),(257,99),(98,99)]).view_of()) == "ok"
+    // "abc" is built twice, as (ab, c) and as (a, bc).
+    assert merged_refusal(pairs([(97,98),(257,99),(98,99),(97,259)]).view_of()) == "Duplicate 258 260"
+    // A merge that spells the end marker repeats token 256, and one byte short does not.
+    assert merged_refusal(chain("<|endoftext|").view_of()) == "ok"
+    assert merged_refusal(chain("<|endoftext|>").view_of()) == "Duplicate 256 268"
+    // A state built in Blood is checked the same way, before anything is written.
+    let g = bloodtorch.GPT { layers: 2, width: 64, vocab: 261 }
+    let twice = bloodtorch.restore_training(merged(g,pairs([(97,98),(257,99),(98,99),(97,259)]).view_of(),g.init(3),128).view_of(),1,false)?
+    assert state_refusal(twice,128) == "Duplicate 258 260"
+}
+
+test "a tokenizer imported from another file is not exported" {
+    let g = bloodtorch.GPT { layers: 2, width: 64, vocab: 259 }
+    let merges = pairs([(97,98),(257,99)])
+    let file = merged(g,merges.view_of(),g.init(3),128)
+    assert state_refusal(bloodtorch.restore_training(file.view_of(),1,false)?,128) == "ok"
+    let external = bloodtorch.Tokenizer.from_pairs(merges.view_of(),true)?
+    assert state_refusal(bloodtorch.TrainingState { tok: external, ..bloodtorch.restore_training(file.view_of(),1,false)? },128) == "Merges 2"
+}
+
+test "saving reports the merge count and a refused model leaves nothing" {
+    provide { std.sys.Host } {
+    let dir = std.r#test.TempDir.with_prefix("glyphraft")?.keep()
+    let byte = byte_model()
+    let g = bloodtorch.GPT { layers: 2, width: 64, vocab: 259 }
+    std.sys.Fs.write(std.path.join(dir,"byte.bt03"),versioned(byte,byte.init(5),128))?
+    std.sys.Fs.write(std.path.join(dir,"merges.bt03"),merged(g,pairs([(97,98),(257,99)]).view_of(),g.init(5),128))?
+    let h = bloodtorch.GPT { layers: 2, width: 64, vocab: 261 }
+    std.sys.Fs.write(std.path.join(dir,"same.bt03"),merged(h,pairs([(97,98),(257,99),(98,99),(97,259)]).view_of(),h.init(5),128))?
+    assert save_gguf(std.path.join(dir,"byte.bt03"),std.path.join(dir,"byte.gguf"))? == 0
+    assert save_gguf(std.path.join(dir,"merges.bt03"),std.path.join(dir,"merges.gguf"))? == 2
+    let same = std.path.join(dir,"same.gguf")
+    let r = try { let _ = save_gguf(std.path.join(dir,"same.bt03"),same)?; "saved" } catch { GgufError.DuplicateToken { .. } => "duplicate", _ => "other" }
+    assert r == "duplicate" && !std.sys.Fs.exists(same)?
+    // Three checkpoints and two exports: no temporary file stays behind.
+    assert std.sys.Fs.list(dir)?.len() == 5
     std.sys.Fs.remove_tree(dir)?
     }
 }

@@ -11,11 +11,18 @@ pub fn main() -> u8 {
             std.sys.Stdio.eprintln("usage: glyphraft-gguf CHECKPOINT OUT")
             return 2
         }
-        try { glyphraft.save_gguf(args[0],args[1])?; 0u8 } catch {
+        try {
+            let merges = glyphraft.save_gguf(args[0],args[1])?
+            if merges > 0 {
+                std.sys.Stdio.eprintln("warning: $merges BPE merges. No llama.cpp pre-tokenizer rule splits text like BloodTorch, so typed text gets other token IDs. Pass the IDs of BloodTorch's tokenizer. See docs/gguf.md")
+            }
+            0u8
+        } catch {
             glyphraft.GgufError.Checkpoint { at } => { std.sys.Stdio.eprintln("refused: damaged or unknown checkpoint at byte $at"); 1 },
             glyphraft.GgufError.Memory => { std.sys.Stdio.eprintln("refused: auxiliary memory has no llama.cpp equivalent"); 1 },
             glyphraft.GgufError.AbsolutePositions => { std.sys.Stdio.eprintln("refused: only rotary positions are exported"); 1 },
-            glyphraft.GgufError.Merges { count } => { std.sys.Stdio.eprintln("refused: $count BPE merges, only byte-level models are exported"); 1 },
+            glyphraft.GgufError.Merges { count } => { std.sys.Stdio.eprintln("refused: imported tokenizer with $count BPE merges"); 1 },
+            glyphraft.GgufError.DuplicateToken { first, second } => { std.sys.Stdio.eprintln("refused: tokens $first and $second have the same text, which llama.cpp does not accept"); 1 },
             glyphraft.GgufError.Context { context } => { std.sys.Stdio.eprintln("refused: context $context"); 1 },
             glyphraft.GgufError.Unmapped { index } => { std.sys.Stdio.eprintln("refused: weight $index has no tensor"); 1 },
             std.sys.IoError { kind: std.sys.IoKind.Exists, .. } => { std.sys.Stdio.eprintln("refused: ${args[1]} exists"); 2 },
