@@ -1,23 +1,40 @@
 namespace glyphraft_gguf
 
-// The reason write_faulty leads to in the status line, or "written" when it succeeds. The faults are
-// described at write_faulty. A real full disk needs a small volume and an administrator.
-priv fn reason_of(fault: u64, out: str, bytes: [u8]) -> str needs { Kernel, std.sys.Fs } {
-    try { write_faulty(out,bytes,fault)?; "written" } catch { std.sys.IoError { kind, path } => glyphraft.io_reason(kind,false) }
+// A BT03 checkpoint of 2 layers and width 64 with zero weights, which GlyphRaft accepts as a model
+// (the same file as New-Checkpoint in verify/gguf_cli.ps1).
+priv fn zero_checkpoint() -> Vec<u8> {
+    let p = 257u64*64 + 2*(12*64*64 + 13*64) + 2*64
+    let b = Vec.filled<u8>(48 + 4*p,0)
+    for k in 0..4 { b[k] = std.bytes.of_str("BT03")[k] }
+    let at = 4
+    for v in [2u64,64,0,0,1,32,1,128,8] { for k in 0..4 { b[at] = ((v >> (8*k)) & 255).to_u8(); at = at + 1 } }
+    for k in 0..8 { b[at] = ((p >> (8*k)) & 255).to_u8(); at = at + 1 }
+    b
 }
 
-test "a full disk or a short write in the program's write leaves no output and no temporary file" {
+// The status line and the exit status that main prints for an export with `fault` injected in the write.
+priv fn outcome_of(checkpoint: str, out: str, fault: u64) -> (u8, str) needs { Kernel, std.sys.Fs } {
+    let r = export_run(checkpoint,out,fault)
+    (r.0, r.1)
+}
+
+test "a full disk or a short write in the program's write gives the disk_full status line and leaves no output" {
     provide { std.sys.Host, Kernel } {
         let dir = std.r#test.TempDir.with_prefix("glyphraft")?.keep()
+        let checkpoint = std.path.join(dir,"model.bt03")
         let out = std.path.join(dir,"model.gguf")
-        let bytes = Vec.filled<u8>(4096,7)
-        // Fault 0 is the valid control: it writes and leaves only OUT.
-        assert reason_of(0,out,bytes.view_of()) == "written"
-        assert std.sys.Fs.read(out)? == bytes && std.sys.Fs.list(dir)?.len() == 1
+        std.sys.Fs.write(checkpoint,zero_checkpoint())?
+        // Fault 0 is the valid control: it writes and leaves only CHECKPOINT and OUT.
+        let ok = outcome_of(checkpoint,out,0)
+        let size = std.sys.Fs.stat(out)?.len
+        assert ok.0 == 0 && ok.1 == "{\"status\":\"ok\",\"exit\":0,\"reason\":\"written\",\"bytes\":$size}\n"
+        assert std.sys.Fs.list(dir)?.len() == 2
         std.sys.Fs.remove(out)?
+        // Faults 1 to 3: a short write, ERROR_DISK_FULL and ERROR_HANDLE_DISK_FULL.
         for fault in 1..4 {
-            assert reason_of(fault,out,bytes.view_of()) == "disk_full"
-            assert std.sys.Fs.list(dir)?.len() == 0
+            let r = outcome_of(checkpoint,out,fault)
+            assert r.0 == 2 && r.1 == "{\"status\":\"error\",\"exit\":2,\"reason\":\"disk_full\"}\n"
+            assert std.sys.Fs.list(dir)?.len() == 1
         }
         std.sys.Fs.remove_tree(dir)?
     }
