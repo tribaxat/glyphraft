@@ -19,7 +19,12 @@ enum GgufError {
     Merges { count: u64 },
     DuplicateToken { first: u64, second: u64 },
     Context { context: u64 },
-    Unmapped { index: u64 }
+    Unmapped { index: u64 },
+    // Files that are no BloodTorch model checkpoint, told apart from damage so a host can say what it got.
+    Adapter,
+    DocumentIndex,
+    ImportedBase,
+    PairedWeights
 }
 
 // One tensor of the file: `n` values of `p` from `at`. When `reorder` is the model
@@ -258,8 +263,34 @@ fn gguf(s: bloodtorch.TrainingState, context: u64) -> Vec<u8> fails { GgufError 
     std.bytes.Bytes.into_vec(move out)
 }
 
+// Four-byte file tags in the order the bytes appear: BTP1 (imported GPT-2 base), BTA1
+// (translation readout) and BTV1, the tag reserved for a paired text and visual
+// checkpoint. BloodTorch v0.6.2 writes no paired file, so BTV1 only names the refusal.
+priv const TAG_BTP1: u32 = 0x31505442
+priv const TAG_BTA1: u32 = 0x31415442
+priv const TAG_BTV1: u32 = 0x31565442
+
+// True for BloodTorch's packed external index: first word 1, then its vocabulary, a checksum and sorted rows.
+priv fn is_index(bytes: [u8]) -> bool {
+    if bytes.len() < 8 || bytes.len()%4 != 0 || std.bytes.load_u32_le(bytes,0) != 1 { return false }
+    try { let _ = bloodtorch.unpack_index(bytes,std.bytes.load_u32_le(bytes,4).to_u64())?; true } catch { _ => false }
+}
+
+// Names the BloodTorch files that are valid but are not a model to export. A rank-four
+// adapter is JSON text, so a first byte of '{' is taken as one.
+priv fn foreign(bytes: [u8]) fails { GgufError } {
+    if bytes.len() >= 4 {
+        let tag = std.bytes.load_u32_le(bytes,0)
+        if tag == TAG_BTP1 { fail GgufError.ImportedBase }
+        if tag == TAG_BTA1 || bytes[0] == 0x7b { fail GgufError.Adapter }
+        if tag == TAG_BTV1 { fail GgufError.PairedWeights }
+    }
+    if is_index(bytes) { fail GgufError.DocumentIndex }
+}
+
 // The GGUF bytes and the number of BPE merges of a checkpoint.
 priv fn convert(bytes: [u8]) -> (Vec<u8>, u64) fails { GgufError } {
+    foreign(bytes)?
     let info = try { bloodtorch.snapshot_header(mut std.bytes.Reader.new(bytes))? } catch { std.Malformed { at } => fail GgufError.Checkpoint { at } }
     if info.g.memory { fail GgufError.Memory }
     let s = try { bloodtorch.restore_training(bytes,1,false)? } catch { std.Malformed { at } => fail GgufError.Checkpoint { at } }
@@ -269,6 +300,22 @@ priv fn convert(bytes: [u8]) -> (Vec<u8>, u64) fails { GgufError } {
 // GGUF bytes of a BloodTorch inference file (BT01, BT02, BT03) or training file
 // (BTR1, BTR2, BTR3). A training file with a moving average exports the average.
 fn gguf_checkpoint(bytes: [u8]) -> Vec<u8> fails { GgufError } { convert(bytes)?.0 }
+
+// Peak memory of an export in bytes, estimated from the size of the checkpoint. Measured on a
+// 325 MB BT03 file, the largest working set was 5.6 times its size. A training file already holds the
+// moments in its size, so the estimate is high for it.
+fn gguf_memory_bytes(checkpoint_size: u64) -> u64 { 6*checkpoint_size }
+
+// Reason code of a file error for the status line of glyphraft-gguf. `input_gone` is true when
+// the error names a checkpoint that does not exist. A full disk and no memory arrive as the OS codes ENOSPC and ENOMEM.
+fn io_reason(kind: std.sys.IoKind, input_gone: bool) -> str {
+    match kind {
+        std.sys.IoKind.NotFound => if input_gone { "missing_input" } else { "file_error" },
+        std.sys.IoKind.Exists => "exists",
+        std.sys.IoKind.Other { code } => if code == std.os.ENOSPC { "disk_full" } else if code == std.os.ENOMEM { "out_of_memory" } else { "file_error" },
+        _ => "file_error",
+    }
+}
 
 // Reads one checkpoint and writes one GGUF file. `out` appears only complete: the
 // bytes go to a new temporary file beside it, which is synced and then linked as

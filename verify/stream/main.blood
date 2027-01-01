@@ -1,0 +1,43 @@
+namespace stream
+
+// One step of verify/safetensors_stream.ps1, so that the script can read its peak memory.
+//   stream check FILE [convert]   read FILE one tensor at a time and compare every payload byte
+//                                 with the formula of the script; `convert` also builds the F32 tensor
+// A refused file prints `refused <error>` and ends with a failure code.
+@derive(Show)
+enum Problem { Usage, Refused, Wrong, Io }
+
+// The report line: `ok` with the counts, or what went wrong with the first bad tensor.
+priv fn check(path: str, convert: bool) -> str needs { std.sys.Fs } fails { glyphraft.SafetensorsError, std.sys.IoError } {
+    let ix = glyphraft.open_index(path)?
+    let bytes: u64 = 0
+    for i in 0..ix.slots.len() {
+        let e = ix.entry(path,i)?
+        for j in 0..e.data.len() {
+            if e.data[j] != ((7*i+j)%256).to_u8() { return "wrong byte ${j} of ${e.name}" }
+        }
+        bytes = bytes+e.data.len()
+        if convert {
+            let ok = try { let _ = e.tensor()?; true } catch { _ => false }
+            if !ok { return "no tensor from ${e.name}" }
+        }
+    }
+    "tensors ${ix.slots.len()} bytes $bytes ok"
+}
+
+pub fn main() fails { Problem, std.sys.IoError } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() < 2 || args.len() > 3 || args[0] != "check" { fail Problem.Usage }
+        if args.len() == 3 && args[2] != "convert" { fail Problem.Usage }
+        let line = try { check(args[1],args.len() == 3)? } catch {
+            std.sys.IoError { .. } => fail Problem.Io,
+            e => {
+                std.sys.Stdio.write_out("refused $e\n")?
+                fail Problem.Refused
+            }
+        }
+        std.sys.Stdio.write_out("$line\n")?
+        if !line.ends_with(" ok") { fail Problem.Wrong }
+    }
+}

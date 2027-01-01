@@ -3,7 +3,7 @@ namespace ggufcheck
 // Steps of verify/gguf.ps1, each its own process. Shares no code with the GGUF writer.
 //   ggufcheck make DIR                       generated checkpoints, token IDs and text
 //   ggufcheck variant unordered|parallel IN OUT   a wrong copy of a GGUF file
-//   ggufcheck compare CHECKPOINT IDS LOGITS LAST PROMPT STEPS GREEDY
+//   ggufcheck compare CHECKPOINT IDS LOGITS LAST PROMPT STEPS GREEDY [TOLERANCE [VARIED]]
 //                                            BloodTorch against llama.cpp's output
 //   ggufcheck merges DIR                     a model with learned BPE merges, a checkpoint with
 //                                            two tokens of the same text, one where a word is
@@ -14,6 +14,11 @@ namespace ggufcheck
 //                                            BloodTorch's greedy continuation of the first PROMPT IDs,
 //                                            as one JSON array
 //   ggufcheck pre NAME IN OUT                a copy of a GGUF file with tokenizer.ggml.pre set
+//   ggufcheck shape DIR NAME LAYERS WIDTH STORED STEPS LENGTH
+//                                            NAME.bt03 trained STEPS steps (0 keeps the random weights) with
+//                                            context STORED, and NAME-ids.txt with LENGTH token IDs
+//   ggufcheck average DIR                    average.btr2, a training file whose average differs from its
+//                                            weights, final.bt03 with those weights and average-ids.txt
 @derive(Show)
 enum Problem { Usage, Layout }
 
@@ -23,6 +28,8 @@ const TOLERANCE: f32 = 0.001
 const CONTEXT: u64 = 256
 const STEPS: u64 = 300
 const RATE: f32 = 0.003
+// Share of the weights that enter the moving average at each step.
+const AVERAGING: f32 = 0.02
 // Fewer distinct tokens than this in the continuation would make greedy agreement trivial.
 const VARIED: u64 = 8
 const TEXT: str = "The quick brown fox jumps over the lazy dog. Caf\u{e9} na\u{ef}ve \u{3c0} \u{2014} 2026!\n"
@@ -32,6 +39,12 @@ const TEXT: str = "The quick brown fox jumps over the lazy dog. Caf\u{e9} na\u{e
 // starting value. Training and comparison use the same tokens.
 fn model() -> (bloodtorch.GPT, Vec<f32>, f32, f32) {
     let g = bloodtorch.GPT { layers: 2, width: 64 }
+    let m = train(g,STEPS)
+    (g,m.0,m.1,m.2)
+}
+
+// The same training for any shape. Zero steps keep the random weights.
+fn train(g: bloodtorch.GPT, steps: u64) -> (Vec<f32>, f32, f32) {
     let p = g.init(42)
     let all = stream(CONTEXT+1)
     let x = all[0..CONTEXT]
@@ -39,16 +52,30 @@ fn model() -> (bloodtorch.GPT, Vec<f32>, f32, f32) {
     let opt = bloodtorch.AdamW.new(g.count())
     let first: f32 = 0.0
     let loss: f32 = 0.0
-    for step in 0..STEPS {
+    for step in 0..steps {
         let grad = bloodtorch.gradient(g,p,x,y,CONTEXT)
         if step == 0 { first = grad.loss }
         loss = grad.loss
         let _ = opt.update(mut p,grad.values,RATE)
     }
-    (g,p,first,loss)
+    (p,first,loss)
 }
-fn checkpoint(g: bloodtorch.GPT, p: [f32]) -> Vec<u8> {
-    let s = bloodtorch.Snapshot { g, resume: false, averaged: false, versioned: true, context: CONTEXT }
+
+// Like `train`, with a moving average of the weights that ends far from the weights.
+fn train_averaged() -> bloodtorch.TrainingState fails { std.Malformed } {
+    let g = bloodtorch.GPT { layers: 2, width: 64 }
+    let s = bloodtorch.TrainingState.configured(g,bloodtorch.Tokenizer.restore(Vec.new<bloodtorch.Merge>().view_of())?,42)?
+    let all = stream(CONTEXT+1)
+    for _ in 0..STEPS {
+        let grad = bloodtorch.gradient(g,s.p,all[0..CONTEXT],all[1..(CONTEXT+1)],CONTEXT)
+        let _ = s.opt.update(mut s.p,grad.values,RATE)
+        s.smooth(AVERAGING)
+    }
+    s
+}
+fn checkpoint(g: bloodtorch.GPT, p: [f32]) -> Vec<u8> { checkpoint_at(g,p,CONTEXT) }
+fn checkpoint_at(g: bloodtorch.GPT, p: [f32], context: u64) -> Vec<u8> {
+    let s = bloodtorch.Snapshot { g, resume: false, averaged: false, versioned: true, context }
     let b = std.bytes.Bytes.new()
     s.header(mut b)
     for x in p { b.push_u32_le(x.to_bits()) }
@@ -368,10 +395,33 @@ pub fn main() -> u8 {
             } else if args.len() == 4 && args[0] == "pre" {
                 std.sys.Fs.write(args[3],with_pre(args[1],std.sys.Fs.read(args[2])?.view_of())?)?
                 true
+            } else if args.len() == 8 && args[0] == "shape" {
+                let g = bloodtorch.GPT { layers: std.num.parse_u64(args[3]) ?? 0, width: std.num.parse_u64(args[4]) ?? 0 }
+                let stored = std.num.parse_u64(args[5]) ?? 0
+                let steps = std.num.parse_u64(args[6]) ?? 0
+                let length = std.num.parse_u64(args[7]) ?? 0
+                if !g.config_error(stored,false).is_empty() || length == 0 || length > 8192 { fail Problem.Usage }
+                let m = train(g,steps)
+                std.sys.Stdio.write_out("${g.layers}x${g.width} ${g.count()} parameters, trained $steps steps, loss ${m.1} to ${m.2}\n")?
+                std.sys.Fs.write(std.path.join(args[1],"${args[2]}.bt03"),checkpoint_at(g,m.0,stored))?
+                std.sys.Fs.write(std.path.join(args[1],"${args[2]}-ids.txt"),lines(stream(length)))?
+                true
+            } else if args.len() == 2 && args[0] == "average" {
+                let s = train_averaged()?
+                let n = s.p.len()
+                let apart: f32 = 0.0
+                for i in 0..n { apart = std.f32.max(apart,std.f32.abs(s.p[i]-s.average[i])) }
+                let tokens = stream(128)
+                let moved = distance(s.g.forward(s.p,tokens,128).logits,s.g.forward(s.average,tokens,128).logits)
+                std.sys.Stdio.write_out("average ${s.g.count()} parameters, weights and average differ by up to $apart, their logits by up to $moved\n")?
+                std.sys.Fs.write(std.path.join(args[1],"average.btr2"),bloodtorch.checkpoint(s,true))?
+                std.sys.Fs.write(std.path.join(args[1],"final.bt03"),checkpoint_at(s.g,s.p,128))?
+                std.sys.Fs.write(std.path.join(args[1],"average-ids.txt"),lines(stream(128)))?
+                true
             } else if args.len() == 4 && args[0] == "variant" {
                 std.sys.Fs.write(args[3],variant(args[1],std.sys.Fs.read(args[2])?.view_of())?)?
                 true
-            } else if args.len() == 8 && args[0] == "compare" {
+            } else if args.len() >= 8 && args.len() <= 10 && args[0] == "compare" {
                 let s = bloodtorch.restore_training(std.sys.Fs.read(args[1])?.view_of(),1,false)?
                 let input = read_ids(std.sys.Fs.read_text(args[2])?)
                 let got = floats(std.sys.Fs.read(args[3])?.view_of())
@@ -379,6 +429,9 @@ pub fn main() -> u8 {
                 let prompt = std.num.parse_u64(args[5]) ?? 0
                 let steps = std.num.parse_u64(args[6]) ?? 0
                 let theirs = read_ids(std.sys.Fs.read_text(args[7])?)
+                let tolerance = if args.len() > 8 { std.num.parse_f32(args[8]) ?? 0.0 } else { TOLERANCE }
+                let varied = if args.len() > 9 { std.num.parse_u64(args[9]) ?? 0 } else { VARIED }
+                if !(tolerance > 0.0) || varied == 0 { fail Problem.Usage }
                 let v = s.g.vocab
                 let n = input.len()
                 let runs = lengths(n)
@@ -389,7 +442,7 @@ pub fn main() -> u8 {
                     let l = runs[k]
                     let row = s.g.forward(s.p,input[0..l],l).logits
                     let d = distance(last[(k*v)..((k+1)*v)],row[((l-1)*v)..(l*v)])
-                    close = close && d <= TOLERANCE
+                    close = close && d <= tolerance
                     std.sys.Stdio.write_out("length $l max_logit_diff $d\n")?
                 }
                 // Every position of one batch of all IDs.
@@ -401,7 +454,7 @@ pub fn main() -> u8 {
                     let d = distance(got[(t*v)..((t+1)*v)],want[(t*v)..((t+1)*v)])
                     if !(d <= worst) { worst = d }
                 }
-                std.sys.Stdio.write_out("all $n positions max_logit_diff $worst largest_logit $top tolerance $TOLERANCE\n")?
+                std.sys.Stdio.write_out("all $n positions max_logit_diff $worst largest_logit $top tolerance $tolerance\n")?
                 let text = input[0..prompt].to_vec()
                 let ours = Vec.new<u64>()
                 for _ in 0..steps {
@@ -417,12 +470,12 @@ pub fn main() -> u8 {
                     for k in kinds { if k == b { seen = true } }
                     if !seen { kinds.push(b) }
                 }
-                if kinds.len() < VARIED {
+                if kinds.len() < varied {
                     std.sys.Stdio.eprintln("ggufcheck: BloodTorch's continuation has only ${kinds.len()} distinct tokens")
                     fail Problem.Usage
                 }
                 std.sys.Stdio.write_out("greedy bloodtorch ${std.json.encode(ours)}\ngreedy llama.cpp ${std.json.encode(theirs)}\n")?
-                close && worst <= TOLERANCE && ours == theirs
+                close && worst <= tolerance && ours == theirs
             } else { fail Problem.Usage }
         } catch { _ => { std.sys.Stdio.eprintln("ggufcheck: failed"); return 2 } }
         if ok { 0 } else { 1 }
