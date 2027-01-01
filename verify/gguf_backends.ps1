@@ -43,27 +43,23 @@ if ($Backend -ne 'cpu') {
 #    units may round the FP32 inputs of a product to TF32 or F16, which is the same relative error of 2^-11 in every
 #    product as the F16 caches have, and GPUs use their own exp, tanh and GELU. A device that moves logits further
 #    than this is a finding, not a reason to change the number.
-#  - F16 caches, derived bound (GlyphRaft #9, added after the earlier runs failed, see docs/gguf.md): the rows with F16 caches are judged against
-#    a bound computed from the model by `ggufcheck f16bound`, plus the FP32 tolerance of the backend. The 1e-2 and
-#    2e-2 above stay in the script as `$Fp16Declared` and are still printed next to every F16 verdict.
+#  - F16 caches, heuristic estimate (GlyphRaft #9, see docs/gguf.md): `ggufcheck f16bound` computes an estimate of the
+#    F16 error from the model. It is printed for every F16 row as information and takes no part in a verdict. The
+#    verdict of the F16 rows uses the declared 1e-2 and 2e-2 above, held as `$Fp16Declared`.
 # The four rows below differ only in the settings. `defaults` sets nothing and takes llama.cpp's own: F16 caches and
 # flash attention on auto, which resolves to on when the device supports it.
 $Gpu = $Backend -ne 'cpu'
 $Fp32Tolerance = if ($Gpu) { '0.01' } else { '0.001' }
-# Declared before the first GPU run (GlyphRaft #9). It failed on every F16 row of the CPU and of both GPUs (docs/gguf.md).
-# The F16 rows still print whether they are within it, and their verdict is taken against the derived bound below.
+# Declared before the first GPU run (GlyphRaft #9) and the verdict of every F16 row. It failed on the F16 rows of the
+# CPU and of both GPUs (docs/gguf.md). The estimate of `ggufcheck f16bound` below is information only. Never loosen these.
 $Fp16Declared = if ($Gpu) { '0.02' } else { '0.01' }
-# The F16 bound, derived from BloodTorch's own model before the rerun (docs/gguf.md#error-bound-for-f16-caches): F16
-# rounding of every stored key and value, propagated through the attention and the layers to the logits. `ggufcheck
-# f16bound` computes it below, and the FP32 tolerance of the same backend is added for the order of summation. Only
-# rows with F16 caches use it. Never loosen it after seeing a result.
 $Rows_ = @(
-    # name, cache type, flash attention, tolerance ($null: the F16 bound plus the FP32 tolerance, set below)
+    # name, cache type, flash attention, tolerance
     @{ Name = 'fp32-caches'; Kv = 'f32'; Flash = 'off'; Tolerance = $Fp32Tolerance }
-    @{ Name = 'f16-caches'; Kv = 'f16'; Flash = 'off'; Tolerance = $null }
+    @{ Name = 'f16-caches'; Kv = 'f16'; Flash = 'off'; Tolerance = $Fp16Declared }
     @{ Name = 'flash-fp32-caches'; Kv = 'f32'; Flash = 'on'; Tolerance = $Fp32Tolerance }
-    @{ Name = 'flash-f16-caches'; Kv = 'f16'; Flash = 'on'; Tolerance = $null }
-    @{ Name = 'defaults'; Kv = 'default'; Flash = 'default'; Tolerance = $null }
+    @{ Name = 'flash-f16-caches'; Kv = 'f16'; Flash = 'on'; Tolerance = $Fp16Declared }
+    @{ Name = 'defaults'; Kv = 'default'; Flash = 'default'; Tolerance = $Fp16Declared }
 )
 if ($Rows) {
     foreach ($r in $Rows) { if ($Rows_.Name -notcontains $r) { throw "Unknown row $r" } }
@@ -108,9 +104,7 @@ try {
     if ($all.Count -ne 1 -or $all[0] -notmatch '^f16_bound all 256 (\S+)$') { throw 'ggufcheck f16bound printed no bound for 256 positions' }
     $F16Bound = [double]::Parse($Matches[1], [Globalization.CultureInfo]::InvariantCulture)
     if (!($F16Bound -gt 0) -or [double]::IsInfinity($F16Bound)) { throw "The F16 bound $F16Bound is not a positive number" }
-    $F16Tolerance = ($F16Bound + [double]::Parse($Fp32Tolerance, [Globalization.CultureInfo]::InvariantCulture)).ToString('0.000000', [Globalization.CultureInfo]::InvariantCulture)
-    foreach ($r in $Rows_) { if ($null -eq $r.Tolerance) { $r.Tolerance = $F16Tolerance } }
-    "F16 bound $F16Bound plus the FP32 tolerance $Fp32Tolerance gives the tolerance $F16Tolerance for the rows with F16 caches (declared before: $Fp16Declared)"
+    "F16 estimate $F16Bound (heuristic, information only, not a tolerance). The F16 rows use the declared tolerance $Fp16Declared"
     $model = "$dir\model.gguf"
     & $export "$dir\model.bt03" $model 2>$null | Out-Null
     if ($LASTEXITCODE) { throw 'Export failed' }
@@ -151,7 +145,7 @@ try {
             $theirs = ($lines | Where-Object { $_ -like 'greedy llama.cpp *' }) -replace '^greedy llama.cpp ', ''
             $within = $worst -le [double]::Parse($row.Tolerance, [Globalization.CultureInfo]::InvariantCulture)
             "verdict $($row.Name): largest logit distance $worst, tolerance $($row.Tolerance), within: $within, greedy identical: $($ours -eq $theirs)"
-            if ($row.Kv -ne 'f32') { "superseded $($row.Name): the tolerance declared before, $Fp16Declared, within: $($worst -le [double]::Parse($Fp16Declared, [Globalization.CultureInfo]::InvariantCulture))" }
+            if ($row.Kv -ne 'f32') { "estimate $($row.Name): $F16Bound, not a tolerance (largest logit distance $worst)" }
             if (!$within) { $failures += "$($row.Name): a logit moved by $worst, above the tolerance $($row.Tolerance)" }
             if ($ours -ne $theirs) { $failures += "$($row.Name): the greedy continuation differs" }
             if ($status -eq 1 -and $within -and $ours -eq $theirs) { $failures += "$($row.Name): ggufcheck reported a failure that the printed lines do not explain" }
