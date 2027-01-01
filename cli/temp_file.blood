@@ -12,11 +12,12 @@ extern service Kernel {
     fn last_error() -> u32 = "GetLastError"
 }
 
-// Bytes of physical memory available now, or 0 when the system does not say.
+// Bytes of memory available now, or 0 when the system does not say: the larger of the free physical
+// memory and what the commit limit still allows (free memory plus the page file).
 priv fn available_memory() -> u64 needs { Kernel } {
     let status = Vec.filled<u64>(8,0)
     status[0] = 64
-    if Kernel.memory_status(mut status) == 0 { 0 } else { status[2] }
+    if Kernel.memory_status(mut status) == 0 { 0 } else if status[4] > status[2] { status[4] } else { status[2] }
 }
 
 // UTF-16 with a terminating zero, for the wide Windows calls.
@@ -60,9 +61,15 @@ fn write_new(out: str, file: [u8]) needs { Kernel, std.sys.Fs } fails { std.sys.
     let handle = Kernel.create(wide(temp).view_of(),1073807360,7,0,1,67108864,0)
     if handle == 18446744073709551615 { fail_with(Kernel.last_error(),temp)? }
     defer Kernel.close(handle)
+    // WriteFile takes a 32-bit count, so the bytes go in pieces of at most 1 GiB.
     let written = Vec.filled<u32>(1,0)
-    if Kernel.write(handle,file,file.len().to_u32(),mut written,0) == 0 { fail_with(Kernel.last_error(),temp)? }
-    if written[0].to_u64() != file.len() { fail std.sys.io(std.sys.IoKind.Other { code: std.os.ENOSPC },temp) }
+    let at = 0u64
+    while at < file.len() {
+        let end = if file.len() - at > 1073741824 { at + 1073741824 } else { file.len() }
+        if Kernel.write(handle,file[at..end],(end-at).to_u32(),mut written,0) == 0 { fail_with(Kernel.last_error(),temp)? }
+        if written[0].to_u64() != end-at { fail std.sys.io(std.sys.IoKind.Other { code: std.os.ENOSPC },temp) }
+        at = end
+    }
     if Kernel.flush(handle) == 0 { fail_with(Kernel.last_error(),temp)? }
     if Kernel.link(wide(out).view_of(),wide(temp).view_of(),0) == 0 { fail_with(Kernel.last_error(),out)? }
 }

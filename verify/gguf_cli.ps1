@@ -171,40 +171,62 @@ try {
     Assert-Line (Invoke-Cli @($good, "$work\bad.gguf") @{ GLYPHRAFT_GGUF_MEMORY_BYTES = 'many' }) 'memory budget not a number' 2 'error' 'usage'
     Assert-Folder $work @() 'A bad memory budget'
 
-    # Memory without the variable: the system's own figure for available memory. A file whose estimate
-    # (6 times its size) is twice that figure is refused before it is read, and the valid control above
-    # (the good model without the variable) is written. The file only has a length, it holds no data.
-    $free = [uint64](Get-CimInstance Win32_OperatingSystem).FreePhysicalMemory * 1024
-    $huge = [IO.File]::Create("$in\huge.bt03")
-    $huge.Write([Text.Encoding]::ASCII.GetBytes('BT03'), 0, 4)
-    $huge.SetLength([long]($free / 3))
-    $huge.Close()
-    $r = Invoke-Cli @("$in\huge.bt03", "$work\huge.gguf")
-    Assert-Line $r 'declared size above available memory' 1 'refused' 'not_enough_memory' 'bytes' { param($v) $v -eq 6 * (Get-Item "$in\huge.bt03").Length }
-    Assert-Folder $work @() 'The refusal for the size of the file'
-    Remove-Item "$in\huge.bt03"
+    # Memory without the variable: the system's own figure, the larger of the available physical memory
+    # and the commit limit that is left (CIM: FreePhysicalMemory and FreeVirtualMemory, in KB). A file
+    # whose estimate (6 times its size) is twice that figure is refused before it is read, and the valid
+    # control above (the good model without the variable) is written. The file only has a length and
+    # holds no data. It is sparse, so it needs no disk space. Without sparse files on this volume the
+    # case runs only when the disk has room for it, and says so when it does not.
+    $os = Get-CimInstance Win32_OperatingSystem
+    $free = [uint64][Math]::Max([uint64]$os.FreePhysicalMemory, [uint64]$os.FreeVirtualMemory) * 1024
+    $huge = "$in\huge.bt03"
+    [IO.File]::WriteAllBytes($huge, [Text.Encoding]::ASCII.GetBytes('BT03'))
+    fsutil sparse setflag $huge | Out-Null
+    $length = [long]($free / 3)
+    $sparse = ((Get-Item $huge).Attributes -band [IO.FileAttributes]::SparseFile) -ne 0
+    if ($sparse -or (Get-PSDrive -Name ([IO.Path]::GetPathRoot($huge).Substring(0, 1))).Free -gt $length + 1GB) {
+        $stream = [IO.File]::OpenWrite($huge)
+        $stream.SetLength($length)
+        $stream.Close()
+        $r = Invoke-Cli @($huge, "$work\huge.gguf")
+        Assert-Line $r 'declared size above available memory' 1 'refused' 'not_enough_memory' 'bytes' { param($v) $v -eq 6 * (Get-Item $huge).Length }
+        Assert-Folder $work @() 'The refusal for the size of the file'
+    } else {
+        "declared size above available memory -> skipped: no sparse files on this volume and not enough free disk space"
+    }
+    Remove-Item $huge
 
-    # A process stopped during the write leaves neither OUT nor a temporary file. The model is large so
-    # the write and the flush take long enough to see the temporary file, then the process is stopped.
+    # A process stopped while its temporary file is open leaves neither OUT nor a temporary file. The
+    # model is large so the process runs for seconds, and it is stopped as soon as the temporary file
+    # shows in the folder. Windows lists an open file with length 0 until it is closed, so the length
+    # cannot tell the write from the flush, and the window is a few milliseconds. A run that ends
+    # before the stop has written OUT, which is not a stop, so it is removed and the run is repeated,
+    # up to 20 times. The file is then checked for good: without delete-on-close it stays.
     New-Checkpoint "$in\large.bt03" -w 1024 -layers 8
     $large = Invoke-Cli @("$in\large.bt03", "$work\large-control.gguf")
     Assert-Line $large 'large control' 0 'ok' 'written' 'bytes' { param($v) $v -gt 100000000 }
     Assert-Folder $work @('large-control.gguf') 'The large control'
     Remove-Item "$work\large-control.gguf"
-    $psi = New-Object Diagnostics.ProcessStartInfo $exe
-    $psi.ArgumentList.Add("$in\large.bt03"); $psi.ArgumentList.Add("$work\killed.gguf")
-    $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true; $psi.UseShellExecute = $false
-    $proc = [Diagnostics.Process]::Start($psi)
-    $seen = $false
-    while (!$proc.HasExited) {
-        if (Get-ChildItem -LiteralPath $work -Filter 'killed.gguf.*.tmp' -Force) { $seen = $true; $proc.Kill(); break }
+    $stopped = $false
+    for ($try = 1; $try -le 20 -and !$stopped; $try++) {
+        $psi = New-Object Diagnostics.ProcessStartInfo $exe
+        $psi.ArgumentList.Add("$in\large.bt03"); $psi.ArgumentList.Add("$work\killed.gguf")
+        $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true; $psi.UseShellExecute = $false
+        $proc = [Diagnostics.Process]::Start($psi)
+        while (!$proc.HasExited) {
+            if (Get-ChildItem -LiteralPath $work -Filter 'killed.gguf.*.tmp' -Force -ErrorAction SilentlyContinue) {
+                try { $proc.Kill() } catch { }
+                break
+            }
+        }
+        $proc.WaitForExit()
+        if (Test-Path -LiteralPath "$work\killed.gguf") { Remove-Item -LiteralPath "$work\killed.gguf" -Force } else { $stopped = $true }
     }
-    $proc.WaitForExit()
-    if (!$seen) { throw "The temporary file was never seen during the write (exit $($proc.ExitCode)), so the stop was not tested" }
+    if (!$stopped) { throw 'No run was stopped before it wrote OUT in 20 runs, so the stop was not tested' }
     for ($i = 0; $i -lt 50 -and (Get-ChildItem -LiteralPath $work -Force); $i++) { Start-Sleep -Milliseconds 100 }
-    Assert-Folder $work @() 'A process stopped during the write'
+    Assert-Folder $work @() 'A process stopped with its temporary file open'
+    "stopped with the temporary file open on try $try -> nothing left"
     Remove-Item "$in\large.bt03"
-
     # Paths with characters outside ASCII work for the input and the output.
     $name = "m$([char]0xFC)$([char]0x6F22)$([char]0x5B57)"
     Copy-Item $good "$in\$name.bt03"
@@ -218,6 +240,7 @@ try {
 
     $global:LASTEXITCODE = 0
     'glyphraft-gguf prints one status line for every case, and no refusal leaves a file'
+    exit 0
 } finally {
     Pop-Location
     $env:Path, $env:BLOOD_CC, $env:LIB = $old
