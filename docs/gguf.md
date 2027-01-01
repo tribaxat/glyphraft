@@ -7,7 +7,7 @@ GlyphRaft writes a BloodTorch model as one GGUF file that llama.cpp runs with it
 runs\glyphraft-gguf.exe model.bt03 model.gguf
 ```
 
-In Blood, `glyphraft.save_gguf(checkpoint, out)` does the same, and `glyphraft.gguf_checkpoint(bytes)` returns the bytes.
+A tagged Windows build with a SHA-256 file and a notice is described in the [release guide](release.md). In Blood, `glyphraft.save_gguf(checkpoint, out)` does the same, and `glyphraft.gguf_checkpoint(bytes)` returns the bytes.
 
 ## What works
 
@@ -25,7 +25,7 @@ In Blood, `glyphraft.save_gguf(checkpoint, out)` does the same, and `glyphraft.g
 | 1 | The model is not supported or the checkpoint is damaged. The message names the cause. |
 | 2 | Wrong arguments, `OUT` exists, or a file could not be read or written. |
 
-An existing `OUT` is never replaced, also not one that another process creates during the export. No refusal or failed write leaves `OUT` or a temporary file, also not a full disk, which the tests check with a file system that fails after half of the bytes. The program writes through Windows calls (`cli/temp_file.blood`): the bytes go to a new temporary file beside `OUT`, named `OUT.<number>.<number>.tmp`, opened delete-on-close, so the system removes it when the process ends for any reason, also when it is killed (for example with `Stop-Process`). The file is flushed and then hard-linked as `OUT`, and the link fails if `OUT` exists. A full disk is reported as `disk_full`. `verify/gguf_cli.ps1` stops the program of a 405 MB export while the temporary file is open and checks that neither `OUT` nor a temporary file remains. Windows lists an open file with length 0, so the script cannot tell the write from the flush. The library function `save_gguf` keeps its own write through the standard library, which has no delete-on-close open, so a process that is killed while it runs can leave a temporary file. The program is Windows only for this reason, and `OUT` must be on a volume with hard links (NTFS): on FAT, exFAT or some network shares the link fails and the reason is `file_error`. The bytes go to the system in pieces of at most 1 GiB. `OUT` appears only complete, and the program does not sync its folder.
+An existing `OUT` is never replaced, also not one that another process creates during the export. No refusal or failed write leaves `OUT` or a temporary file, also not a full disk, which the tests check with a file system that fails after half of the bytes. The program writes through Windows calls (`cli/temp_file.blood`): the bytes go to a new temporary file beside `OUT`, named `OUT.<number>.<number>.tmp`, opened delete-on-close, so the system removes it when the process ends for any reason, also when it is killed (for example with `Stop-Process`). The file is flushed and then hard-linked as `OUT`, and the link fails if `OUT` exists. A full disk is reported as `disk_full`, for both `ERROR_DISK_FULL` (112) and `ERROR_HANDLE_DISK_FULL` (39) from the write, and so is a write that stores fewer bytes than it was given without an error. `cli/write_tests.blood` drives the program's own write with an injected short write and both errors and checks the whole status line (`{"status":"error","exit":2,"reason":"disk_full"}`), the exit status 2 and that neither `OUT` nor a temporary file remains, with a valid control that writes and is checked for its status line and exit status 0. The test calls `export_run`, the function `main` uses for the export and its error handling, so it runs the same mapping from error to status line. The injection is a private parameter of the write in the `cli` package, not an argument or a variable of the program. A real full disk was not tried, because it needs a small volume and an administrator. `verify/gguf_cli.ps1` stops the program of a 405 MB export while the temporary file is open and checks that neither `OUT` nor a temporary file remains. Windows lists an open file with length 0, so the script cannot tell the write from the flush. The library function `save_gguf` keeps its own write through the standard library, which has no delete-on-close open, so a process that is killed while it runs can leave a temporary file. The program is Windows only for this reason, and `OUT` must be on a volume with hard links (NTFS): on FAT, exFAT or some network shares the link fails and the reason is `file_error`. The bytes go to the system in pieces of at most 1 GiB. `OUT` appears only complete, and the program does not sync its folder.
 
 ## Status line
 
@@ -55,7 +55,7 @@ Every run prints one line of JSON to standard output and ends with a line feed. 
 | 2 | `usage` | | Wrong number of arguments, or a memory budget that is not a number. |
 | 2 | `exists` | | `OUT` exists. |
 | 2 | `missing_input` | | `CHECKPOINT` does not exist. |
-| 2 | `disk_full` | | The standard library reported ENOSPC for the write. A real full disk was not tried, so it may arrive as `file_error`. |
+| 2 | `disk_full` | | The standard library reported ENOSPC for the write, or Windows reported error 112 or 39, or a write stored fewer bytes than it was given. Tested with injected faults only, not on a real full disk. |
 | 2 | `out_of_memory` | | The operating system reported no memory for a file operation. |
 | 2 | `file_error` | | Every other file error: a folder as input, a missing output folder, no permission. |
 
@@ -100,9 +100,9 @@ The metadata selects 32-channel heads, rotary positions over the whole head with
 
 ## BPE merges
 
-BloodTorch splits a text into pieces before it applies merges: an optional ASCII space and a run of letters, digits and underscores, or an optional ASCII space and a run of other characters, or one white space character. llama.cpp accepts only pre-tokenizer rules it knows by name, and none of them splits like this (GPT-2's rule, for example, separates letters from digits, so `abc123` can get other tokens). The owner's instruction of 1 January 2027, given to the delivery of [GlyphRaft #8](https://github.com/tribaxat/glyphraft/issues/8) and not yet written in that issue, is to compare first, use a rule only if it gives identical IDs on every generated case, and otherwise export for callers that pass token IDs with a warning about typed text, name no rule in the file and refuse two tokens with the same text. This section follows that instruction and awaits its record in the issue.
+BloodTorch splits a text into pieces before it applies merges: an optional ASCII space and a run of letters, digits and underscores, or an optional ASCII space and a run of other characters, or one white space character. llama.cpp accepts only pre-tokenizer rules it knows by name, and none of them splits like this (GPT-2's rule, for example, separates letters from digits, so `abc123` can get other tokens). The owner's instruction of 1 January 2027, given in a session to the delivery of [GlyphRaft #8](https://github.com/tribaxat/glyphraft/issues/8) and not yet recorded as a comment on that issue, is to compare first, use a rule only if it gives identical IDs on every generated case, and otherwise export for callers that pass token IDs with a warning about typed text, name no rule in the file and refuse two tokens with the same text. This section follows that instruction. The comparison ran at the pinned llama.cpp revision (see the recorded runs in [BPE merges check](#bpe-merges-check)) and the outcome is the second option.
 
-**Result.** On 1 January 2027 no rule matched on llama.cpp build 13723 only. That is not the pinned revision, 2 of the 71 names were never tried, and the logits were not compared (see [Verification](#verification)). 69 rule names loaded, and each gave other IDs than BloodTorch on at least 3 of 15 generated cases. The closest, such as `gpt-2` and `mpt`, differ on letters next to digits, on underscores and on a mix of them. `poro-chat` and `bloom` agree there and differ on punctuation, emoji and the mix. GPT-2's rule agrees on words, contractions, runs of spaces, tabs, line breaks, non-ASCII letters, the control characters 28 to 31 and empty input. A control case of plain words must match under `gpt-2`, or the comparison fails.
+**Result.** On 1 January 2027 no rule matched at llama.cpp `08b5e678f2`, the pinned revision: all 104 rule names of its `src/llama-vocab.cpp` loaded, and each gave other IDs than BloodTorch on at least 3 of 15 generated cases (an earlier run on build 13723 agreed: no match among 69 loaded names). The logits and the greedy continuation match BloodTorch for the same IDs. The closest, such as `gpt-2` and `mpt`, differ on letters next to digits, on underscores and on a mix of them. `poro-chat` and `bloom` agree there and differ on punctuation, emoji and the mix. GPT-2's rule agrees on words, contractions, runs of spaces, tabs, line breaks, non-ASCII letters, the control characters 28 to 31 and empty input. A control case of plain words must match under `gpt-2`, or the comparison fails.
 
 **What the file holds.**
 
@@ -115,7 +115,7 @@ BloodTorch splits a text into pieces before it applies merges: an optional ASCII
 
 **Two tokens with the same text.** The export refuses with `DuplicateToken` before any byte is written, since llama.cpp stops the whole program at the second token. BloodTorch itself only refuses the same pair of parts twice, so this is checked here.
 
-**Other differences for typed text.** The comparison also tried a piece that is a token by a route other than its merges take: "abc" as (ab, c), while BloodTorch merges (b, c) first because its rank is lower. Under rule `gpt-2` both gave 97 and 257, so llama.cpp did not take the whole piece as one token at build 13723. The script only reports this.
+**Other differences for typed text.** The comparison also tried a piece that is a token by a route other than its merges take: "abc" as (ab, c), while BloodTorch merges (b, c) first because its rank is lower. Under rule `gpt-2` both gave 97 and 257, so llama.cpp did not take the whole piece as one token, at build 13723 and at `08b5e678f2`. The script only reports this.
 
 ## What is lost
 
@@ -123,7 +123,7 @@ BloodTorch splits a text into pieces before it applies merges: an optional ASCII
 - **Typed text with merges.** The IDs of a text differ between BloodTorch and llama.cpp for a model with merges, see [BPE merges](#bpe-merges).
 - **Text that is not UTF-8.** BloodTorch takes any bytes. llama.cpp replaces invalid UTF-8 with U+FFFD before tokenizing, which gives other IDs.
 - **The text of token 256.** BloodTorch reads `<|endoftext|>` in a text as 13 bytes. llama.cpp may read it as token 256 when it parses special tokens.
-- **Precision at run time.** The file is FP32. llama.cpp's default F16 caches for keys and values round them, so its predictions differ slightly from BloodTorch's. The check below uses FP32 caches. [GlyphRaft #9](https://github.com/tribaxat/glyphraft/issues/9) measures the defaults and GPUs, and [GlyphRaft #12](https://github.com/tribaxat/glyphraft/issues/12) quantized copies.
+- **Precision at run time.** The file is FP32. llama.cpp's default F16 caches for keys and values round them, so its predictions differ slightly from BloodTorch's. The check below uses FP32 caches. [GlyphRaft #9](https://github.com/tribaxat/glyphraft/issues/9) measures the defaults and GPUs. [Quantized copies](#quantized-copies) are made with llama.cpp, not by GlyphRaft.
 
 ## Limits
 
@@ -131,28 +131,39 @@ BloodTorch splits a text into pieces before it applies merges: an optional ASCII
 - **Memory.** The export peaked at 2,063 MiB for a checkpoint of 404,987,952 bytes (101,246,976 parameters), 5.3 times its size, about 20 bytes per parameter. This is the working set of one run on 31 December 2026 and 1 January 2027, sampled every 20 ms. A checkpoint at the 2.4 GB limit below would need about 13 GB if the ratio holds. It was measured at one size only.
 - **Size.** BloodTorch v0.6.2 builds no model above 150,000,000 parameters (`GPT.planning_error`), and the export reads no checkpoint above 2.4 GB (`MAX_CHECKPOINT` in `gguf.blood`). `GPT.planning_error` allows a width of 32 to 4,096, so a 1-layer model with 257 tokens can be about 3,500 wide (over 100 heads) and 3,072 passes at about 113 million parameters. The comparison rows and the tensor test cover 64 heads at most, and wider heads were not compared. The widest row, 2 layers of width 2,048, is not the widest model BloodTorch builds. The model of the 1.28-billion row of [GlyphRaft #10](https://github.com/tribaxat/glyphraft/issues/10), 24 layers of width 2,048, cannot be built, trained or written as a checkpoint with this BloodTorch (`ggufcheck shape` refuses it). [BloodTorch #133](https://github.com/tribaxat/blood-torch/issues/133) lifts the limit. Its vocabulary of 32,768 needs BPE merges, which the export writes without a pre-tokenizer rule (see [BPE merges](#bpe-merges)). [GlyphRaft #19](https://github.com/tribaxat/glyphraft/issues/19) covers the export's memory for such a model, once BloodTorch can build one.
 - llama.cpp can run more positions than the stored context, and a file never stores more than 4,096. [Larger and longer models](#larger-and-longer-models) has a row that compares positions past the stored context.
-- Typed text with BPE merges, quantized types, Hugging Face files, adapters and reading GGUF are not supported. [GlyphRaft #6](https://github.com/tribaxat/glyphraft/issues/6) tracks the rest of the export.
+- Typed text with BPE merges, writing quantized types, Hugging Face files, adapters and reading GGUF are not supported. [GlyphRaft #6](https://github.com/tribaxat/glyphraft/issues/6) tracks the rest of the export.
 
 ## Verification
 
 ```powershell
 pwsh -NoProfile -File build.ps1    # all tests, no Python
 pwsh -NoProfile -File verify/gguf_cli.ps1   # status line, reasons and leftovers of the built program, no llama.cpp
+pwsh -NoProfile -File verify/release_exe.ps1   # builds the release exe twice, compares hashes and the notice, see release.md
 pwsh -NoProfile -File verify/gguf.ps1 -LlamaBuild runs\gguf-check   # needs the llama.cpp build below
 ```
 
-The tests beside the source read every file with their own GGUF reader. They check the header, sequential aligned offsets, the type and value of every key, the text and type of every token, that each parameter is read once (the token table twice), the shape and values of every tensor with a distinct value in every parameter, the average of the training files BTR1, BTR2 and BTR3, every refusal, the files that are valid but no model (an adapter, an index, a frozen base and a paired stub, each next to a damaged copy), the reason of every file error, a full disk that leaves nothing behind, and that an existing file is kept and no temporary file stays. For a model with merges they also check the 24 keys without `tokenizer.ggml.pre`, each token and merge text, the token table's 260 rows, the refusal of two tokens with the same text by both numbers with a valid control, an imported tokenizer and that a refused export leaves nothing. One test applies BloodTorch's rotation and llama.cpp's rotation to reordered rows and gets the same attention scores within 1e-4. Without the reordering they differ by more than 0.1.
+The tests beside the source read every file with their own GGUF reader. They check the header, sequential aligned offsets, the type and value of every key, the text and type of every token, that each parameter is read once (the token table twice), the shape and values of every tensor with a distinct value in every parameter, the average of the training files BTR1, BTR2 and BTR3, every refusal, the files that are valid but no model (an adapter, an index, a frozen base and a paired stub, each next to a damaged copy), the reason of every file error, a full disk that leaves nothing behind (the library write), and that an existing file is kept and no temporary file stays. For a model with merges they also check the 24 keys without `tokenizer.ggml.pre`, each token and merge text, the token table's 260 rows, the refusal of two tokens with the same text by both numbers with a valid control, an imported tokenizer and that a refused export leaves nothing. One test applies BloodTorch's rotation and llama.cpp's rotation to reordered rows and gets the same attention scores within 1e-4. Without the reordering they differ by more than 0.1.
 
-`verify/gguf_cli.ps1` builds the program and starts it in new processes. For every case in the table it reads standard output and the exit code, and fails when the output is not exactly one line, has other keys than the table, or has another status, exit or reason. Each refusal has one invalid input and the valid control that converts, and after each one the output folder must be empty. It covers a damaged file, auxiliary memory, merges (written with their number and the warning, as the valid control), two tokens with the same text, an adapter of both kinds, an index and one with a wrong checksum, a BTP1 file written by the import, the paired stub (next to which the text core still converts), a missing and an existing output, a missing input, a folder as input, a memory budget below and above the estimate, a file whose estimate is above the available memory reported by the system (the variable is not set; the file is sparse and needs no disk space), a process of a large export stopped as soon as its temporary file shows (repeated up to 20 times when a run ends first), and paths with non-ASCII characters on both arguments. Not covered at this level: a real full disk, which needs a volume of a few megabytes and an administrator, and a real shortage of memory, which stops the program before it can print (the refusal is checked with a file length, not with an allocation).
+`verify/gguf_cli.ps1` builds the program and starts it in new processes. For every case in the table it reads standard output and the exit code, and fails when the output is not exactly one line, has other keys than the table, or has another status, exit or reason. Each refusal has one invalid input and the valid control that converts, and after each one the output folder must be empty. It covers a damaged file, auxiliary memory, merges (written with their number and the warning, as the valid control), two tokens with the same text, an adapter of both kinds, an index and one with a wrong checksum, a BTP1 file written by the import, the paired stub (next to which the text core still converts), a missing and an existing output, a missing input, a folder as input, a memory budget below and above the estimate, a file whose estimate is above the available memory reported by the system (the variable is not set; the file is sparse and needs no disk space), a process of a large export stopped as soon as its temporary file shows (repeated up to 20 times when a run ends first), and paths with non-ASCII characters on both arguments. Not covered at this level: a real full disk (the program's write is checked with injected faults by `cli/write_tests.blood` in `build.ps1`), which needs a volume of a few megabytes and an administrator, and a real shortage of memory, which stops the program before it can print (the refusal is checked with a file length, not with an allocation).
 
 ### llama.cpp
 
-`verify/gguf.ps1` needs a CPU build of llama.cpp and of `verify/gguf/llama_logits.cpp`, which links it and has no other use. It downloads nothing, and `bootstrap.ps1` installs neither llama.cpp nor CMake. Ask the owner before downloading them, as the [verification guide](../verify/AGENTS.md) says. Get the source of [ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp) at revision `08b5e678f21599aaee453a555ee0007fb18d773e` into `runs\llama.cpp`, then build with CMake 3.14 or later and Visual Studio 2022:
+`verify/gguf.ps1` needs a CPU build of llama.cpp and of `verify/gguf/llama_logits.cpp`, which links it and has no other use. It downloads nothing, and `bootstrap.ps1` installs neither llama.cpp nor CMake. Ask the owner before downloading them, as the [verification guide](../verify/AGENTS.md) says. Get the source of [ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp) at revision `08b5e678f21599aaee453a555ee0007fb18d773e` into `runs\llama.cpp`, then build with CMake 3.14 or later and a C++ compiler (Visual Studio 2022 on Windows):
 
 ```powershell
 cmake -S verify/gguf -B runs\gguf-check -G "Visual Studio 17 2022" -A x64 -DLLAMA_CPP="$PWD\runs\llama.cpp"
 cmake --build runs\gguf-check --config Release --target llama_logits llama-tokenize --parallel 8
 ```
+
+`verify/gguf.ps1` is written to run on Linux and macOS with PowerShell 7 and a Blood toolchain on the PATH or in .tools/bin (`bootstrap.ps1` installs only the Windows one). It picks file names and paths by platform and changes nothing in the export. Build llama.cpp there with a single-configuration generator:
+
+```sh
+cmake -S verify/gguf -B runs/gguf-check -DCMAKE_BUILD_TYPE=Release -DLLAMA_CPP="$PWD/runs/llama.cpp"
+cmake --build runs/gguf-check --target llama_logits llama-tokenize --parallel 8
+pwsh -NoProfile -File verify/gguf.ps1 -LlamaBuild runs/gguf-check
+```
+
+Record the operating system, compiler, CMake and llama.cpp revisions with each result. On macOS the CMake file turns Metal, BLAS and Accelerate off so that both sides use the same CPU path. The tolerance stays 1e-3.
 
 The script trains a model of 2 layers and width 64 for 300 steps on one sentence repeated to 256 tokens, so its predictions depend on the text. It exports the model with the program, then:
 
@@ -171,7 +182,9 @@ On 31 December 2026 the check passed on one Windows 11 laptop with GlyphRaft at 
 - **Greedy output.** Both continued the sentence with the same 64 tokens.
 - **Sensitivity.** Without the reordering the logits moved by up to 18.8, and with parallel residuals by up to 13.8. Both continuations differed from the first token.
 
-Not checked, each with its own issue: llama.cpp's default F16 caches, flash attention and GPU backends ([#9](https://github.com/tribaxat/glyphraft/issues/9)), larger models, longer contexts and training files in llama.cpp ([#10](https://github.com/tribaxat/glyphraft/issues/10), see below), Linux, macOS and CI ([#11](https://github.com/tribaxat/glyphraft/issues/11)), and quantized copies ([#12](https://github.com/tribaxat/glyphraft/issues/12)).
+On 1 January 2027, after the script was made portable for [#11](https://github.com/tribaxat/glyphraft/issues/11), the Windows check passed again on Windows 11 10.0.26300 with GlyphRaft `f94616a` plus this change, BloodTorch v0.6.2 (`694d7033`), the llama.cpp CPU build of `08b5e678f21599aaee453a555ee0007fb18d773e`, CMake 3.31.6 (Visual Studio 2022) and MSVC 14.44 (compiler 19.44.35229). The largest distance over all positions of the batch was 1.1e-4 (`0.0001103878`, logits up to 16.0) and both wrong copies failed. **Not run on Linux or macOS:** the local Linux distribution had no CMake, C++ compiler or PowerShell 7, and no Mac was available, so the portable paths are untested.
+
+Not checked, each with its own issue: llama.cpp's default F16 caches, flash attention and GPU backends ([#9](https://github.com/tribaxat/glyphraft/issues/9)), larger models, longer contexts and training files in llama.cpp ([#10](https://github.com/tribaxat/glyphraft/issues/10), see below), Linux, macOS and CI ([#11](https://github.com/tribaxat/glyphraft/issues/11)), and trained 1B weights for the [quantized copies](#quantized-copies) ([BloodTorch #139](https://github.com/tribaxat/blood-torch/issues/139)).
 
 ### Larger and longer models
 
@@ -250,4 +263,85 @@ The script learns 219 merges from 15 generated texts (plain words, letters next 
 - **Rules.** 71 names tried, 2 unknown to the build (`deepseek3-llm`, `jais2`), 69 loaded. Cases with BloodTorch's IDs under each of them, out of 15: 12 for 19 rules (among them `gpt-2`, `mpt`, `phi-2`, `olmo`, `jais`, the `jina` rules, `poro-chat` and `bloom`), 10 for 38, 9 for 6, `default` and 2 others 8, 2 rules 7 (among them `chameleon`), `sarvam-moe` 1. No rule matched every case. `gpt-2` matched the plain-words control.
 - **Missing rule.** llama.cpp printed "missing pre-tokenizer type, using: 'default'" for the exported file.
 - **Greedy output.** BloodTorch and llama-server continued 64 IDs with the same 64 tokens, 12 of them different. The copy with unordered rows and the copy with parallel residuals continued differently.
-- **Not compared.** Logits: `llama_logits` needs CMake and the llama.cpp source, which this machine lacked. `-LlamaSource` was not run. Run the first command above at the pinned revision to fill both gaps.
+- **Not compared.** Logits: `llama_logits` needs CMake and the llama.cpp source, which this machine lacked. `-LlamaSource` was not run. The run below at the pinned revision fills both gaps.
+
+**Recorded run at the pinned revision, 1 January 2027.** GlyphRaft `f94616a` plus this record (the script and the export code are unchanged in the record commit `6f59600`, and a rerun there gave the same results), BloodTorch v0.6.2 (`694d7033`), llama.cpp `08b5e678f2` built for the CPU with the owner-approved CMake build (`llama-tokenize.exe` and `llama_logits.exe`; `llama-server.exe` was not built, so the logits path ran), one Windows 11 machine. Command: `pwsh -NoProfile -File verify/gguf_merges.ps1 -LlamaBuild <build-cpu> -LlamaSource <source>`. It ended with status 0.
+
+- **Export.** 219 merges learned from the 15 texts (loss 6.14 to 2.1e-5 in 300 steps). Status 0 with the warning. The checkpoint with tokens 258 and 260 both "abc" gave status 1, `duplicate_token` and no file.
+- **Rules.** `-LlamaSource` gave 104 names (`default` and 103 in `src/llama-vocab.cpp`). A made-up name failed to load, so "unknown" means something. None was unknown to this revision. Cases out of 15 with BloodTorch's IDs: 12 for 22 rules, 10 for 61, 9 for 9, 8 for 3 (`default` among them), 7 for 2 (`chameleon` among them) and 1 for 7 (`soprano`, `sarvam-moe` and 5 more). The 22 rules with 12 are `gpt-2`, `mpt`, `phi-2`, `olmo`, `jais`, the six `jina` rules, `roberta-bpe`, `modern-bert`, `exaone4`, `gigachat`, `a.x-4.0`, `mellum`, `trillion` and `granite-docling`, which differ on letters next to digits, underscores and the mix, and `poro-chat`, `gpt3-finnish` and `bloom`, which differ on punctuation, emoji and the mix. The `gpt-2` control matched. No rule of 104 matches every case, so the export names none.
+- **Missing rule.** llama.cpp printed "missing pre-tokenizer type, using: 'default'" for the exported file.
+- **Logits and greedy.** For 256 IDs the largest logit distance was 2.3e-4 (tolerance 1e-3, largest logit 15.33), and the greedy continuation of the first 64 IDs by 64 tokens was identical, with 12 different tokens. The copy with rows in BloodTorch's order had a distance of 21.3 and a different continuation, and the copy with parallel residuals had 16.6 and a continuation that alternates two tokens. Both failed as they must.
+- **Not tested.** Typed text was never expected to match. `llama-server` (`-GreedyOnly`) was not run at this revision. Other operating systems, CUDA and models above the comparison's size were not compared.
+
+## Quantized copies
+
+GlyphRaft writes FP32 only. `llama-quantize` of llama.cpp turns an export into a copy with smaller types, and llama.cpp runs it as it runs the original. `verify/quantized.ps1` measures how far such copies move BloodTorch's predictions. Writing quantized types from GlyphRaft is not planned here.
+
+```powershell
+llama-quantize model.gguf model-q8_0.gguf Q8_0
+```
+
+### Which types fit which widths
+
+`llama-quantize` quantizes the 2D weights (the token table, `output.weight`, the attention projections and the two MLP matrices) and leaves biases and norms in FP32. Every block type needs each row to be a multiple of its block. A tensor that does not fit gets another type, which `llama-quantize` reports as `falling back to`, and it never stops. BloodTorch's widths are multiples of 32, and a row of `ffn_down` is 4 times the width.
+
+| Type | Block | Fits | Otherwise |
+| --- | --- | --- | --- |
+| `Q8_0`, `Q5_0`, `Q5_1`, `Q4_0`, `Q4_1` | 32 values | Every BloodTorch width | |
+| `Q6_K`, `Q5_K`, `Q4_K`, `Q3_K`, `Q2_K` | 256 values | The rows of `ffn_down` at width 64 and above, every row at width 256 and above | Other tensors fall back to a 32-value type, for example `Q4_K` to `Q5_0` and `Q6_K` to `Q8_0` |
+
+`llama-quantize` also keeps `output.weight` at `Q8_0` or `Q6_K` in the 4- and 5-bit types. So the types of the mixes (`Q4_K_M`, `Q5_K_M`) name the bulk of the tensors only. Only `Q8_0`, `Q6_K`, `Q5_0`, `Q4_0`, `Q4_1` and `Q4_K_M` were run, at widths 32, 64 and 256. The other rows (`Q5_1`, `Q5_K`, `Q4_K`, `Q3_K`, `Q2_K`) and the widths in between, such as 128, follow from llama.cpp's block sizes and were not run. The fallback types of `Q3_K` and `Q2_K` were not observed. The position table stays FP32: the counts below (10 quantized tensors for 2 layers, 18 for 4) leave it out. The script prints the types each copy got.
+
+### Measures and thresholds
+
+Declared in `verify/quantized.ps1` before the first comparison with BloodTorch. Each copy runs in llama.cpp (FP32 caches, flash attention off, as in the [check above](#llamacpp)) on the 256 token IDs that the model was trained on. BloodTorch computes the FP32 logits of the same IDs. A copy passes when both hold:
+
+- **Best token.** At least the share `top1` of the 256 positions has the same best token in llama.cpp and in BloodTorch, the lowest ID winning a tie.
+- **Largest logit distance.** The largest `|llama.cpp - BloodTorch|` over all positions and logits is at most `relative` times BloodTorch's largest `|logit|`. A NaN or an infinity fails. The relative form lets the same numbers apply to the small and large model.
+
+| Class | Types | `top1` | `relative` |
+| --- | --- | --- | --- |
+| FP32 export | none | 1.0 | 0.0001 |
+| 8 bits | `Q8_0` | 0.99 | 0.02 |
+| 5 and 6 bits | `Q6_K`, `Q5_0` | 0.98 | 0.05 |
+| 4 bits | `Q4_0`, `Q4_1`, `Q4_K_M` | 0.90 | 0.25 |
+
+The script also reports how many of the first 64 greedy tokens agree, without a threshold, and runs two controls. BloodTorch's own logits must pass the FP32 class and a copy that differs at one logit must fail it, and the `Q4_0` copy must fail the `Q8_0` class. Without the second, thresholds that nothing can fail would pass. Only the logit distance is exercised by it: the best-token share was 1.0 for every copy and the bent logit moved it by 1 of 256 positions, so the `top1` values 0.90, 0.98 and 0.99 were never tested and no run shows that they would catch a wrong copy. The second gates only the large model. On the small one a pass is reported and does not stop the run, because its 4-bit copy may lie inside the 8-bit thresholds.
+
+The models are generated and trained briefly on one sentence, as in the [check above](#llamacpp): a **small** one with 2 layers and width 64, and a **large** one with 4 layers and width 256 (3.2 million parameters), both trained until the loss is below 1e-4. A third, untrained model of width 32 is only quantized, to see which types apply. The trained 1B weights that [GlyphRaft #12](https://github.com/tribaxat/glyphraft/issues/12) names for the large comparison do not exist yet ([BloodTorch #139](https://github.com/tribaxat/blood-torch/issues/139)). Quantization error depends on the outliers of trained weights, so the large model here says little about a real 1B model.
+
+```powershell
+cmake --build runs\gguf-check --config Release --target llama_logits llama-quantize --parallel 8
+pwsh -NoProfile -File verify/quantized.ps1 -LlamaBuild runs\gguf-check
+```
+
+### Results of quantized copies
+
+**Recorded run, 1 January 2027, one Windows 11 machine, CPU only.** GlyphRaft `cb54c86` plus the fix of the tensor-type report in `verify/quantized.ps1` (the same run gave the same numbers before it), BloodTorch v0.6.2 (`694d7033`), llama.cpp `08b5e678f21599aaee453a555ee0007fb18d773e` built with Visual Studio 2022 Build Tools for CPU (`llama_logits` and `llama-quantize`). Command: `pwsh -NoProfile -File verify/quantized.ps1 -LlamaBuild <build folder>`, which calls `llama-quantize <export>.gguf <copy>.gguf <type> 1` and `llama_logits <copy>.gguf ids.txt ... 64 64 ...` for each copy. The thresholds above were committed before this run. The run was repeated once with the same numbers.
+
+**The declared thresholds failed once: the `Q5_0` copy of the small model.** Its largest logit distance was 0.100 of the largest logit against the declared 0.05, and the script stopped with "Outside the declared thresholds: small Q5_0". The thresholds were not changed. **The script therefore ends with exit status 1 on this machine, and that is expected until the owner picks a class for this row.** Giving it its own class would be a change made after a failure, and the text would say so. Every other copy passed, and the best token was the same at all 256 positions for all copies of both models, with all 64 greedy tokens equal.
+
+| Model | Type | Tensors (count and type) | Fallbacks | File bytes | Largest logit distance | Relative | Class |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| small | FP32 | all | 0 | 538,048 | 1.1e-4 | 6.9e-6 | pass |
+| small | `Q8_0` | 10 `Q8_0` | 0 | 153,344 | 0.275 | 0.017 | pass |
+| small | `Q6_K` | 2 `Q6_K`, 8 `Q8_0` | 7 | 145,408 | 0.256 | 0.016 | pass |
+| small | `Q5_0` | 9 `Q5_0`, 1 `Q8_0` | 1 | 110,304 | 1.603 | 0.100 | **fail** (0.05) |
+| small | `Q4_0` | 9 `Q4_0`, 1 `Q8_0` | 1 | 95,968 | 1.873 | 0.117 | pass |
+| small | `Q4_1` | 9 `Q4_1`, 1 `Q8_0` | 1 | 103,136 | 1.249 | 0.078 | pass |
+| small | `Q4_K_M` | 1 `Q4_K`, 6 `Q5_0`, 1 `Q6_K`, 2 `Q8_0` | 7 | 115,040 | 1.421 | 0.089 | pass |
+| large | FP32 | all | 0 | 13,171,936 | 1.1e-4 | 5.3e-6 | pass |
+| large | `Q8_0` | 18 `Q8_0` | 0 | 3,546,016 | 0.143 | 0.007 | pass |
+| large | `Q6_K` | 18 `Q6_K` | 0 | 2,752,288 | 0.461 | 0.023 | pass |
+| large | `Q5_0` | 17 `Q5_0`, 1 `Q6_K` | 0 | 2,325,760 | 0.721 | 0.036 | pass |
+| large | `Q4_0` | 17 `Q4_0`, 1 `Q6_K` | 0 | 1,924,320 | 1.847 | 0.093 | pass |
+| large | `Q4_1` | 17 `Q4_1`, 1 `Q6_K` | 0 | 2,125,024 | 0.789 | 0.040 | pass |
+| large | `Q4_K_M` | 13 `Q4_K`, 5 `Q6_K` | 0 | 2,160,864 | 1.277 | 0.064 | pass |
+
+Controls: BloodTorch's own logits passed the FP32 class with distance 0, and a copy with one logit set to 100 failed it (the best token differed at 1 of 256 positions and the distance was 5 to 6 times the largest logit). The `Q4_0` copy failed the `Q8_0` class for both models (relative 0.117 and 0.093 against 0.02). The small model's `Q5_0` copy is worse than its 4-bit `Q4_1` copy, so the declared class of 5 bits was too tight for a model of 2 layers and width 64 trained on one sentence, and its outliers decide more than the bit count. Whether to give it its own class is the owner's decision.
+
+Width 32 (untrained, quantized only): `Q8_0` gave 6 `Q8_0`. `Q6_K` gave 6 `Q8_0` with 5 fallbacks, `Q5_0`, `Q4_0` and `Q4_1` gave 5 weight matrices the named type and `output.weight` `Q8_0` with 1 fallback, and `Q4_K_M` gave 3 `Q5_0` and 3 `Q8_0` with 5 fallbacks. So at width 32 the 256-value types do not apply at all, at width 64 they apply to `ffn_down` only (2 `Q6_K` tensors in the small model), and at width 256 they apply to every matrix. Each copy's size shrank from 13.2 MB (FP32) to 3.5 MB (`Q8_0`) and 1.9 MB (`Q4_0`) for the large model.
+
+What this says: on these models the best token stayed the same for every type at the 256 training positions, which cannot separate types (see above), so 4-bit copies kept the greedy text on that text, and the logits moved by up to 2 of 20 for `Q4_0`. It does not say how a real model behaves. Both models are tiny, trained on one sentence, and their weights have few outliers, and the text is the training text. The trained-1B row **is blocked** by [BloodTorch #139](https://github.com/tribaxat/blood-torch/issues/139): no such weights exist yet.
+
+Before the thresholds were written, a quick look with a different installed `llama-quantize` and `llama-perplexity` on exports of these two models was made. It compared copies with llama.cpp, not with BloodTorch, its commands, input and numbers were not recorded, so **no figure from it is given here** and it does not count as the comparison. The 4-bit and 5-bit thresholds were informed by data on the same models and are not blind.
