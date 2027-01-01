@@ -158,6 +158,8 @@ priv fn refusal(bytes: [u8]) -> str {
         GgufError.Checkpoint { .. } => "Checkpoint", GgufError.Memory => "Memory",
         GgufError.AbsolutePositions => "AbsolutePositions", GgufError.Merges { count } => "Merges $count",
         GgufError.Context { .. } => "Context", GgufError.Unmapped { .. } => "Unmapped",
+        GgufError.Adapter => "Adapter", GgufError.DocumentIndex => "DocumentIndex",
+        GgufError.ImportedBase => "ImportedBase", GgufError.PairedWeights => "PairedWeights",
     }
 }
 
@@ -395,4 +397,73 @@ test "an export never replaces an existing file" {
     assert r == "io" && !std.sys.Fs.exists(missing)?
     std.sys.Fs.remove_tree(dir)?
     }
+}
+
+// Bytes of BloodTorch's smallest valid external index: no rows, vocabulary 257.
+priv fn empty_index() -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    for i in 0..8263u64 { b.push_u32_le(if i == 0 { 1 } else if i == 1 { 257 } else if i == 3 { 1 } else { 0 }) }
+    let data = std.bytes.Bytes.into_vec(move b)
+    let crc = std.hash.crc32_from(std.hash.crc32(data[0..20]),data[24..data.len()])
+    let fixed = std.bytes.Bytes.new()
+    for i in 0..8263u64 {
+        let w = std.bytes.load_u32_le(data.view_of(),4*i)
+        fixed.push_u32_le(if i == 5 { crc } else { w })
+    }
+    std.bytes.Bytes.into_vec(move fixed)
+}
+
+priv fn tagged(tag: str, rest: u64) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_str(tag)
+    for _ in 0..rest { b.push_byte(0) }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+test "files that are not a model are refused by kind, and a damaged model is still damaged" {
+    let g = byte_model()
+    let good = versioned(g,g.init(3),128)
+    assert refusal(good.view_of()) == "ok"
+    assert refusal(tagged("BTP1",64).view_of()) == "ImportedBase"
+    assert refusal(tagged("BTA1",64).view_of()) == "Adapter"
+    assert refusal(std.bytes.of_str("{\"rank\":4}").view_of()) == "Adapter"
+    assert refusal(tagged("BTV1",64).view_of()) == "PairedWeights"
+    assert refusal(empty_index().view_of()) == "DocumentIndex"
+    // One changed checksum word makes the index damaged, not a different kind of file.
+    let broken = empty_index()
+    broken[20] = 7
+    assert refusal(broken.view_of()) == "Checkpoint"
+    assert refusal(tagged("BT03",3).view_of()) == "Checkpoint"
+    assert refusal(good[0..8]) == "Checkpoint"
+}
+
+test "a full disk leaves no export and no temporary file, and has its own reason" {
+    provide { std.sys.Host } {
+    let g = byte_model()
+    let dir = std.r#test.TempDir.with_prefix("glyphraft")?.keep()
+    let checkpoint = std.path.join(dir,"model.bt03")
+    let out = std.path.join(dir,"model.gguf")
+    std.sys.Fs.write(checkpoint,versioned(g,g.init(5),128))?
+    let reason = provide { Interrupt(5) } {
+        try { save_gguf(checkpoint,out)?; "saved" } catch { std.sys.IoError { kind, path } => io_reason(kind,false), _ => "other" }
+    }
+    assert reason == "disk_full"
+    assert std.sys.Fs.list(dir)?.len() == 1 && !std.sys.Fs.exists(out)?
+    // The same export on the real disk is the control.
+    save_gguf(checkpoint,out)?
+    assert std.sys.Fs.list(dir)?.len() == 2
+    std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+test "file errors get their own reason" {
+    assert io_reason(std.sys.IoKind.NotFound,true) == "missing_input"
+    assert io_reason(std.sys.IoKind.NotFound,false) == "file_error"
+    assert io_reason(std.sys.IoKind.Exists,false) == "exists"
+    assert io_reason(std.sys.IoKind.Other { code: std.os.ENOSPC },false) == "disk_full"
+    assert io_reason(std.sys.IoKind.Other { code: std.os.ENOMEM },true) == "out_of_memory"
+    assert io_reason(std.sys.IoKind.Other { code: 5 },true) == "file_error"
+    assert io_reason(std.sys.IoKind.Denied,true) == "file_error" && io_reason(std.sys.IoKind.IsDir,true) == "file_error"
+    // The estimate is above the measured peak of 5.6 times the file.
+    assert gguf_memory_bytes(325000000) > 5600000*325 && gguf_memory_bytes(0) == 0
 }

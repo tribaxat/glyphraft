@@ -4,22 +4,55 @@ namespace glyphraft_gguf
 // Writes one GGUF file for llama.cpp from one BloodTorch checkpoint. See docs/gguf.md.
 // Exit status: 0 written, 1 model refused or checkpoint damaged, 2 usage or file error.
 // Nothing is written unless the export succeeds, and an existing OUT is never replaced.
+// Standard error keeps a message for people. Standard output gets exactly one line of
+// JSON for programs: {"status":"ok"|"refused"|"error","exit":N,"reason":"...", one number}.
+// The status follows the exit status, and the reasons are listed in docs/gguf.md.
+
+// Prints the status line and the message, and returns the exit status.
+priv fn report(code: u8, reason: str, detail: str, message: str) -> u8 needs { std.sys.Stdio } {
+    let status = if code == 0 { "ok" } else if code == 1 { "refused" } else { "error" }
+    // A closed standard output cannot be reported anywhere else, so the exit status stands alone.
+    try { std.sys.Stdio.write_out(std.bytes.of_str("{\"status\":\"$status\",\"exit\":$code,\"reason\":\"$reason\"$detail}\n").view_of())? } catch { _ => () }
+    if !message.is_empty() { std.sys.Stdio.eprintln(message) }
+    code
+}
+
 pub fn main() -> u8 {
     provide { std.sys.Host } {
         let args = std.os.args()
         if args.len() != 2 {
-            std.sys.Stdio.eprintln("usage: glyphraft-gguf CHECKPOINT OUT")
-            return 2
+            return report(2,"usage","","usage: glyphraft-gguf CHECKPOINT OUT")
         }
-        try { glyphraft.save_gguf(args[0],args[1])?; 0u8 } catch {
-            glyphraft.GgufError.Checkpoint { at } => { std.sys.Stdio.eprintln("refused: damaged or unknown checkpoint at byte $at"); 1 },
-            glyphraft.GgufError.Memory => { std.sys.Stdio.eprintln("refused: auxiliary memory has no llama.cpp equivalent"); 1 },
-            glyphraft.GgufError.AbsolutePositions => { std.sys.Stdio.eprintln("refused: only rotary positions are exported"); 1 },
-            glyphraft.GgufError.Merges { count } => { std.sys.Stdio.eprintln("refused: $count BPE merges, only byte-level models are exported"); 1 },
-            glyphraft.GgufError.Context { context } => { std.sys.Stdio.eprintln("refused: context $context"); 1 },
-            glyphraft.GgufError.Unmapped { index } => { std.sys.Stdio.eprintln("refused: weight $index has no tensor"); 1 },
-            std.sys.IoError { kind: std.sys.IoKind.Exists, .. } => { std.sys.Stdio.eprintln("refused: ${args[1]} exists"); 2 },
-            std.sys.IoError { .. } => { std.sys.Stdio.eprintln("file error reading ${args[0]} or writing ${args[1]}"); 2 },
+        // Without a budget, a machine too small for the model stops in the allocator with no status line.
+        let budget = match std.sys.Env.var("GLYPHRAFT_GGUF_MEMORY_BYTES") {
+            .Some(text) => try { std.num.parse_u64(text)? } catch { _ => return report(2,"usage","","GLYPHRAFT_GGUF_MEMORY_BYTES is not a number of bytes") },
+            .None => 0,
+        }
+        if budget != 0 {
+            let needed = glyphraft.gguf_memory_bytes(try { std.sys.Fs.stat(args[0])?.len } catch { _ => 0 })
+            if needed > budget {
+                return report(1,"not_enough_memory",",\"bytes\":$needed","refused: the export needs about $needed bytes of memory, more than the $budget in GLYPHRAFT_GGUF_MEMORY_BYTES")
+            }
+        }
+        try {
+            glyphraft.save_gguf(args[0],args[1])?
+            // OUT is complete here, so a failed stat only drops the byte count.
+            let size = try { std.sys.Fs.stat(args[1])?.len } catch { _ => 0 }
+            let detail = if size == 0 { "" } else { ",\"bytes\":$size" }
+            report(0,"written",detail,"")
+        } catch {
+            glyphraft.GgufError.Checkpoint { at } => report(1,"damaged",",\"at\":$at","refused: damaged or unknown checkpoint at byte $at"),
+            glyphraft.GgufError.Memory => report(1,"aux_memory","","refused: auxiliary memory has no llama.cpp equivalent"),
+            glyphraft.GgufError.AbsolutePositions => report(1,"absolute_positions","","refused: only rotary positions are exported"),
+            glyphraft.GgufError.Merges { count } => report(1,"merges",",\"count\":$count","refused: $count BPE merges, only byte-level models are exported"),
+            glyphraft.GgufError.Context { context } => report(1,"context",",\"context\":$context","refused: context $context"),
+            glyphraft.GgufError.Unmapped { index } => report(1,"unmapped",",\"index\":$index","refused: weight $index has no tensor"),
+            glyphraft.GgufError.Adapter => report(1,"adapter","","refused: an adapter is not a model checkpoint"),
+            glyphraft.GgufError.DocumentIndex => report(1,"document_index","","refused: a document index is not a model checkpoint"),
+            glyphraft.GgufError.ImportedBase => report(1,"imported_base","","refused: a frozen imported base (BTP1) is not exported"),
+            glyphraft.GgufError.PairedWeights => report(1,"visual_parts_missing","","refused: visual parts missing, only the text core of a paired checkpoint is exported"),
+            std.sys.IoError { kind: std.sys.IoKind.Exists, .. } => report(2,"exists","","refused: ${args[1]} exists"),
+            std.sys.IoError { kind, path } => report(2,glyphraft.io_reason(kind,path == args[0] && !(try { let _ = std.sys.Fs.stat(args[0])?; true } catch { _ => false })),"","file error reading ${args[0]} or writing ${args[1]}"),
         }
     }
 }

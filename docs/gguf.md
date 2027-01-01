@@ -17,7 +17,7 @@ In Blood, `glyphraft.save_gguf(checkpoint, out)` does the same, and `glyphraft.g
 
 ## Command line
 
-`glyphraft-gguf CHECKPOINT OUT` reads one checkpoint and writes one GGUF file. Messages go to standard error.
+`glyphraft-gguf CHECKPOINT OUT` reads one checkpoint and writes one GGUF file. Messages for people go to standard error. Standard output gets exactly one line for programs, described under [status line](#status-line). Paths with characters outside ASCII work for both arguments.
 
 | Exit status | Meaning |
 | --- | --- |
@@ -25,7 +25,44 @@ In Blood, `glyphraft.save_gguf(checkpoint, out)` does the same, and `glyphraft.g
 | 1 | The model is not supported or the checkpoint is damaged. The message names the cause. |
 | 2 | Wrong arguments, `OUT` exists, or a file could not be read or written. |
 
-An existing `OUT` is never replaced, also not one that another process creates during the export. The bytes go to a new temporary file beside `OUT`, named `OUT.<number>.<number>.tmp`, which is synced and then linked as `OUT`. The link fails if `OUT` exists. The temporary file is removed afterwards, but a killed process can leave it behind. `OUT` appears only complete, and the program does not sync its folder.
+An existing `OUT` is never replaced, also not one that another process creates during the export. No refusal or failed write leaves `OUT` or a temporary file, also not a full disk, which the tests check with a file system that fails after half of the bytes. The bytes go to a new temporary file beside `OUT`, named `OUT.<number>.<number>.tmp`, which is synced and then linked as `OUT`. The link fails if `OUT` exists. The temporary file is removed afterwards, but a process that is killed (for example with `Stop-Process`) cannot remove it, so a killed run can leave `OUT.<number>.<number>.tmp` behind. No check stops a process during the write, so this is not tested. `OUT` appears only complete, and the program does not sync its folder.
+
+## Status line
+
+Every run prints one line of JSON to standard output and ends with a line feed. It has the keys `status`, `exit`, `reason` and, for some reasons, one more number. `status` follows the exit status: `ok` for 0, `refused` for 1 and `error` for 2. A caller needs no text from standard error.
+
+```json
+{"status":"ok","exit":0,"reason":"written","bytes":538048}
+{"status":"refused","exit":1,"reason":"adapter"}
+{"status":"error","exit":2,"reason":"exists"}
+```
+
+| Exit | Reason | Number | Cause |
+| ---: | --- | --- | --- |
+| 0 | `written` | `bytes`, the size of `OUT` | `OUT` was written. |
+| 1 | `damaged` | `at`, the byte | Not a BloodTorch checkpoint, truncated or damaged. |
+| 1 | `aux_memory` | | The model has auxiliary memory. |
+| 1 | `absolute_positions` | | Learned position table instead of rotary positions. |
+| 1 | `merges` | `count` | The tokenizer has BPE merges. |
+| 1 | `context` | `context` | The stored context is 0 or above 4,096. |
+| 1 | `unmapped` | `index` | A parameter has no tensor. |
+| 1 | `adapter` | | The file is an adapter: a translation readout (`BTA1`) or a rank-four adapter in JSON text. |
+| 1 | `document_index` | | The file is a BloodTorch external document index that passes its own checks. |
+| 1 | `imported_base` | | The file is a frozen imported base (`BTP1`), which has absolute positions and a GPT-2 vocabulary. |
+| 1 | `visual_parts_missing` | | The file is a paired text and visual checkpoint (tag `BTV1`). Only its text core could be exported, and that is a separate file. |
+| 1 | `not_enough_memory` | `bytes`, the estimate | See [memory](#memory). |
+| 2 | `usage` | | Wrong number of arguments, or a memory budget that is not a number. |
+| 2 | `exists` | | `OUT` exists. |
+| 2 | `missing_input` | | `CHECKPOINT` does not exist. |
+| 2 | `disk_full` | | The standard library reported ENOSPC for the write. A real full disk was not tried, so it may arrive as `file_error`. |
+| 2 | `out_of_memory` | | The operating system reported no memory for a file operation. |
+| 2 | `file_error` | | Every other file error: a folder as input, a missing output folder, no permission. |
+
+The keys, the status values and the reasons are a contract for callers in other languages, like the exit statuses. A reason never changes its meaning, and a new reason gets a new name. A damaged checkpoint that merely resembles another kind (an index with one wrong checksum word) is `damaged`. A file is told apart by its first bytes: the tags `BTP1`, `BTA1` and `BTV1`, a `{` for a JSON adapter (best effort: any JSON text counts, its keys are not read), and for an index its first word 1 and BloodTorch's own checks. The tag `BTV1` is reserved here. BloodTorch v0.6.2 writes no paired checkpoint, so only a placeholder file has been refused with it, and the tag follows BloodTorch's format once that exists.
+
+### Memory
+
+A machine without enough memory stops inside the allocator (`arena_out_of_memory`, exit status 101, no status line), because Blood has no way to ask how much memory is free. The caller can set `GLYPHRAFT_GGUF_MEMORY_BYTES` to a number of bytes it can spare. The program then refuses with `not_enough_memory` before it reads the file when 6 times the size of the checkpoint is more than that number, and the line gives the estimate. The estimate is above the peak of 1.8 GB that a 325 MB BT03 file needed, and above that of a training file, which already holds its moments. Without the variable nothing is checked and the behavior is as before.
 
 ## Refusals
 
@@ -39,8 +76,9 @@ An existing `OUT` is never replaced, also not one that another process creates d
 | `Merges { count }` | The tokenizer has `count` BPE merges. [GlyphRaft #8](https://github.com/tribaxat/glyphraft/issues/8) covers them. |
 | `Context { context }` | The stored context is 0 or above BloodTorch's limit of 4,096. |
 | `Unmapped { index }` | Parameter `index` would be left out or written twice, or a state built in Blood has the wrong number of parameters for its shape. A checkpoint never gives this. |
+| `Adapter`, `DocumentIndex`, `ImportedBase`, `PairedWeights` | The file is a valid BloodTorch file of another kind, which is no model to export. They give the [reasons](#status-line) of the same names, and used to be reported as `Checkpoint`. The four variants are new: a Blood caller with an exhaustive `match` on `GgufError` must handle them. |
 
-Files go through `std.sys.IoError`, with `IoKind.Exists` for an existing output. A checkpoint larger than BloodTorch's largest training file is refused as a file error, with status 2, before it is read.
+Files go through `std.sys.IoError`, with `IoKind.Exists` for an existing output. `glyphraft.io_reason(kind, input_gone)` turns one into the reason of the [status line](#status-line), where a full disk is `IoKind.Other` with the code `ENOSPC`. A checkpoint larger than BloodTorch's largest training file is refused as a file error, with status 2, before it is read.
 
 ## Layout
 
@@ -77,10 +115,13 @@ The metadata selects 32-channel heads, rotary positions over the whole head with
 
 ```powershell
 pwsh -NoProfile -File build.ps1    # all tests, no Python
+pwsh -NoProfile -File verify/gguf_cli.ps1   # status line, reasons and leftovers of the built program, no llama.cpp
 pwsh -NoProfile -File verify/gguf.ps1 -LlamaBuild runs\gguf-check   # needs the llama.cpp build below
 ```
 
-The tests beside the source read every file with their own GGUF reader. They check the header, sequential aligned offsets, the type and value of every key, the text and type of every token, that each parameter is read once (the token table twice), the shape and values of every tensor with a distinct value in every parameter, the average of the training files BTR1, BTR2 and BTR3, every refusal, and that an existing file is kept and no temporary file stays. One test applies BloodTorch's rotation and llama.cpp's rotation to reordered rows and gets the same attention scores within 1e-4. Without the reordering they differ by more than 0.1.
+The tests beside the source read every file with their own GGUF reader. They check the header, sequential aligned offsets, the type and value of every key, the text and type of every token, that each parameter is read once (the token table twice), the shape and values of every tensor with a distinct value in every parameter, the average of the training files BTR1, BTR2 and BTR3, every refusal, the files that are valid but no model (an adapter, an index, a frozen base and a paired stub, each next to a damaged copy), the reason of every file error, a full disk that leaves nothing behind, and that an existing file is kept and no temporary file stays. One test applies BloodTorch's rotation and llama.cpp's rotation to reordered rows and gets the same attention scores within 1e-4. Without the reordering they differ by more than 0.1.
+
+`verify/gguf_cli.ps1` builds the program and starts it in new processes. For every case in the table it reads standard output and the exit code, and fails when the output is not exactly one line, has other keys than the table, or has another status, exit or reason. Each refusal has one invalid input and the valid control that converts, and after each one the output folder must be empty. It covers a damaged file, auxiliary memory, merges, an adapter of both kinds, an index and one with a wrong checksum, a BTP1 file written by the import, the paired stub (next to which the text core still converts), a missing and an existing output, a missing input, a folder as input, a memory budget below and above the estimate, and paths with non-ASCII characters on both arguments. Not covered at this level: a real full disk, which needs a volume of a few megabytes and an administrator, and a real shortage of memory, which stops the program before it can print.
 
 ### llama.cpp
 

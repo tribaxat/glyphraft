@@ -2,7 +2,7 @@
 
 Convert local model weights, configurations and tokenizers into validated BloodTorch artifacts.
 
-**Project status** — Early. The Blood package reads and writes bounded [safetensors files](docs/safetensors.md) and [imports GPT-2](docs/gpt2.md) for CPU inference with up to 128 tokens. It [writes byte-level BloodTorch models as GGUF files](docs/gguf.md) that llama.cpp runs with matching predictions, with the `glyphraft-gguf` program or from Blood. [Exporting other BloodTorch models](https://github.com/tribaxat/glyphraft/issues/6) to Hugging Face and GGUF files is planned. Llama and Qwen are not planned, because other Blood projects already run them. For working native GPT training and inference, see [BloodTorch v0.6.2](https://github.com/tribaxat/blood-torch/tree/v0.6.2).
+**Project status** — Early. The Blood package reads and writes bounded [safetensors files](docs/safetensors.md), reading files of up to 16 GiB one tensor at a time, and [imports GPT-2](docs/gpt2.md) for CPU inference with up to 128 tokens. It [writes byte-level BloodTorch models as GGUF files](docs/gguf.md) that llama.cpp runs with matching predictions, with the `glyphraft-gguf` program, which prints a [machine-readable status line](docs/gguf.md#status-line), or from Blood. [Exporting other BloodTorch models](https://github.com/tribaxat/glyphraft/issues/6) to Hugging Face and GGUF files is planned. Llama and Qwen are not planned, because other Blood projects already run them. For working native GPT training and inference, see [BloodTorch v0.6.2](https://github.com/tribaxat/blood-torch/tree/v0.6.2).
 
 [Roadmap](ROADMAP.md) · [Open issues](https://github.com/tribaxat/glyphraft/issues) · [Ecosystem plan](https://github.com/tribaxat/blood-torch/issues/2)
 
