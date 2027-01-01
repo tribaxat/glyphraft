@@ -448,13 +448,15 @@ pub fn main() -> u8 {
                 // Every position of one batch of all IDs.
                 let want = s.g.forward(s.p,input,n).logits
                 let worst: f32 = 0.0
+                let worst_at: u64 = 0
                 let top: f32 = 0.0
                 for x in want { top = std.f32.max(top,std.f32.abs(x)) }
                 for t in 0..n {
                     let d = distance(got[(t*v)..((t+1)*v)],want[(t*v)..((t+1)*v)])
-                    if !(d <= worst) { worst = d }
+                    if !(d <= worst) { worst = d
+                        worst_at = t }
                 }
-                std.sys.Stdio.write_out("all $n positions max_logit_diff $worst largest_logit $top tolerance $tolerance\n")?
+                std.sys.Stdio.write_out("all $n positions max_logit_diff $worst at position $worst_at largest_logit $top tolerance $tolerance\n")?
                 let text = input[0..prompt].to_vec()
                 let ours = Vec.new<u64>()
                 for _ in 0..steps {
