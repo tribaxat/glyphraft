@@ -6,7 +6,7 @@ permissions:
 jobs:
   test:
     runs-on: windows-2022
-    timeout-minutes: 15
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -27,6 +27,8 @@ jobs:
         run: ./verify/roundtrip.ps1
       - name: Check the GGUF command-line status line and refusals
         run: ./verify/gguf_cli.ps1
+      - name: Build the release exe twice and check its hash and notice
+        run: ./verify/release_exe.ps1 -Out runs/release
       - name: Regenerate the GPT-2 fixture and check its reference
         run: |
           python -I verify/gpt2_reference.py check
