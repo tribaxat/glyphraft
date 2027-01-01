@@ -1,0 +1,4 @@
+command: pwsh -NoProfile -File verify/gguf_backends.ps1 -LlamaBuild runs/gguf-metal -Backend metal -Device MTL0
+exit status: 1
+output (Get-ChildItem error at verify/gguf_backends.ps1:22; the checkout path in the raw text is left out):
+Cannot find path '<checkout>\runs\gguf-metal' because it does not exist.

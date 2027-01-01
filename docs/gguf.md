@@ -260,7 +260,7 @@ GPU backends, status on 1 January 2027:
 | CPU | AMD Ryzen 7 5700X | Compared, see above | |
 | Vulkan | NVIDIA GeForce RTX 3090 (driver 32.0.16.2114) | Blocked, not run | The Vulkan SDK (headers and `glslc`), which this machine lacks, then the build with `-DGGML_VULKAN=ON` and `-Device Vulkan0` |
 | CUDA | NVIDIA GeForce RTX 3090 | Blocked, not run | The CUDA Toolkit with `nvcc`, which this machine lacks, then the build with `-DGGML_CUDA=ON` and `-Device CUDA0` |
-| Metal | Apple M1 | Deferred, not run | A Mac, and a build with `-DGGML_METAL=ON`. The owner deferred it behind the other work |
+| Metal | Apple M1 | Deferred, not run | A Mac, and a build with `-DGGML_METAL=ON`. The owner deferred it behind the other work. A start on the Windows machine was refused, see [the record](../benchmarks/gguf-metal-m1-9/README.md) |
 
 The devices are the ones planned. Record the device name that llama.cpp prints when a row first runs. The GPU tolerances above were declared before any GPU run. The script refuses a GPU backend whose build folder was not configured for it and a CPU-only build given `-Backend vulkan`, `cuda` or `metal`, but the GPU paths of `llama_logits` (the device selection) have not run. Each GPU row must also be read for its log lines, because llama.cpp may refuse a combination such as FP32 caches with flash attention on a given device.
 
