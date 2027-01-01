@@ -6,3 +6,4 @@ Applies to `verify/gguf/`. Follow the [verification guide](../AGENTS.md). This f
 - The tested llama.cpp revision is in the [GGUF guide](../../docs/gguf.md#llamacpp). Moving to another revision means running the check again and recording the new result.
 - Build with `cmake -S verify/gguf -B runs\gguf-check -G "Visual Studio 17 2022" -A x64 -DLLAMA_CPP="$PWD\runs\llama.cpp"` and `cmake --build runs\gguf-check --config Release --target llama_logits llama-tokenize`, then run `pwsh -NoProfile -File verify/gguf.ps1 -LlamaBuild runs\gguf-check`.
 - `main.blood` shares no code with `gguf.blood`. Keep `TOLERANCE`, the generated model and both wrong copies. A change that makes a wrong copy pass is a failure of the check.
+- `verify/quantized.ps1` reuses `llama_logits` and also needs the `llama-quantize` target of the same build, see the [quantized copies](../../docs/gguf.md#quantized-copies).
