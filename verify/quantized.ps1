@@ -70,7 +70,7 @@ try {
         $copy = "$dir\$Model-$Type.gguf"
         $log = & $quantize.FullName "$dir\$Model.gguf" $copy $Type 1 2>&1 | Out-String
         if ($LASTEXITCODE -or !(Test-Path -LiteralPath $copy)) { throw "llama-quantize $Type failed for $Model" }
-        $used = [regex]::Matches($log, 'converting to\s+(\w+)') | ForEach-Object { $_.Groups[1].Value } | Group-Object | Sort-Object Name | ForEach-Object { "$($_.Count)x$($_.Name)" }
+        $used = [regex]::Matches($log, 'converting to\s+(\w+)') | ForEach-Object { $_.Groups[1].Value.ToUpper() } | Group-Object | Sort-Object Name | ForEach-Object { "$($_.Count)x$($_.Name)" }
         if (!$used) { Write-Host "WARNING: no 'converting to' lines in the llama-quantize log of $Model-$Type" }
         $fell = ([regex]::Matches($log, 'falling back to')).Count
         "$Model-$Type tensors $($used -join ' ') fallbacks $fell size $((Get-Item -LiteralPath $copy).Length)" | Write-Host
