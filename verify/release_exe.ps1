@@ -114,16 +114,16 @@ try {
         New-Item -ItemType Directory -Path $dir | Out-Null
         git -C $root archive --format=tar -o "$dir.tar" $commit
         if ($LASTEXITCODE) { throw 'git archive failed' }
-        tar.exe -xf "$dir.tar" -C $dir
+        & "$env:SystemRoot\System32\tar.exe" -xf "$dir.tar" -C $dir
         if ($LASTEXITCODE) { throw 'Extraction failed' }
         Remove-Item "$dir.tar"
         New-Item -ItemType Junction -Path "$dir\.tools" -Target $Tools | Out-Null
         Push-Location $dir
         try {
-            blood build glyphraft_gguf.main --release -o "$dir\out\glyphraft-gguf.exe"
+            blood build glyphraft_gguf.main --release -o "$dir\out\glyphraft-gguf.exe" | Out-Host
             if ($LASTEXITCODE) { throw "Build $Label failed" }
             if ($Ir) {
-                blood build glyphraft_gguf.main --release --emit ir -o "$dir\ir"
+                blood build glyphraft_gguf.main --release --emit ir -o "$dir\ir" | Out-Host
                 if ($LASTEXITCODE) { throw 'IR emit failed' }
             }
         } finally { Pop-Location }
@@ -162,7 +162,7 @@ try {
     $clean = New-Item -ItemType Directory -Path (Join-Path $temp "glyphraft-clean-$([guid]::NewGuid())")
     $dirs += $clean.FullName
     Copy-Item $exe "$clean\glyphraft-gguf.exe"
-    & "$root\verify\gguf_cli.ps1" -Tools $Tools -Exe "$clean\glyphraft-gguf.exe"
+    & "$root\verify\gguf_cli.ps1" -Tools $Tools -Program "$clean\glyphraft-gguf.exe"
     if (!$?) { throw 'gguf_cli.ps1 failed against the release exe' }
 
     # Notice against the build inputs.

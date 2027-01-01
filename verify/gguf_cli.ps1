@@ -1,8 +1,8 @@
 # Run the built glyphraft-gguf in new processes and check the one status line it prints on standard
 # output, its reason codes, its exit status and that no refusal leaves OUT or a temporary file.
 # Needs only the pinned tools: no llama.cpp and no Python. See docs/gguf.md#status-line.
-# With -Exe it checks that program instead of building one, as verify/release_exe.ps1 does for the release.
-param([string]$Tools = "$PSScriptRoot\..\.tools", [string]$Exe = '')
+# With -Program it checks that program instead of building one, as verify/release_exe.ps1 does for the release.
+param([string]$Tools = "$PSScriptRoot\..\.tools", [string]$Program = '')
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $Tools = (Resolve-Path -LiteralPath $Tools).Path
@@ -15,7 +15,7 @@ try {
     $env:BLOOD_CC = Join-Path $Tools 'llvm\bin\clang-23.exe'
     $env:LIB = "$msvc\lib\x64;$sdk\ucrt\x64;$sdk\um\x64;$env:LIB"
     $exe = "$dir\glyphraft-gguf.exe"
-    if ($Exe) { $exe = (Resolve-Path -LiteralPath $Exe).Path } else {
+    if ($Program) { $exe = (Resolve-Path -LiteralPath $Program).Path } else {
         blood build glyphraft_gguf.main --release -o $exe
         if ($LASTEXITCODE) { throw 'Build of glyphraft-gguf failed' }
     }

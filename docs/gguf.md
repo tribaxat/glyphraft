@@ -7,7 +7,7 @@ GlyphRaft writes a BloodTorch model as one GGUF file that llama.cpp runs with it
 runs\glyphraft-gguf.exe model.bt03 model.gguf
 ```
 
-In Blood, `glyphraft.save_gguf(checkpoint, out)` does the same, and `glyphraft.gguf_checkpoint(bytes)` returns the bytes.
+A tagged Windows build with a SHA-256 file and a notice is described in the [release guide](release.md). In Blood, `glyphraft.save_gguf(checkpoint, out)` does the same, and `glyphraft.gguf_checkpoint(bytes)` returns the bytes.
 
 ## What works
 
@@ -138,6 +138,7 @@ BloodTorch splits a text into pieces before it applies merges: an optional ASCII
 ```powershell
 pwsh -NoProfile -File build.ps1    # all tests, no Python
 pwsh -NoProfile -File verify/gguf_cli.ps1   # status line, reasons and leftovers of the built program, no llama.cpp
+pwsh -NoProfile -File verify/release_exe.ps1   # builds the release exe twice, compares hashes and the notice, see release.md
 pwsh -NoProfile -File verify/gguf.ps1 -LlamaBuild runs\gguf-check   # needs the llama.cpp build below
 ```
 
