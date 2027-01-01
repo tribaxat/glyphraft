@@ -214,15 +214,15 @@ test "tensors hold BloodTorch's weights with only query and key rows reordered" 
 }
 
 test "every head of wider models is reordered in the same way" {
-    // 16 heads, and 64 heads at the width of the largest model BloodTorch builds in one layer.
+    // 16 and 64 heads. Only these were checked: a 1-layer model can be about 3,500 wide (over 100 heads), too large for a test.
     check_tensors(bloodtorch.GPT { layers: 1, width: 512 },1024)?
     check_tensors(bloodtorch.GPT { layers: 1, width: 2048 },4096)?
 }
 
 priv fn check_tensors(g: bloodtorch.GPT, context: u64) needs { std.test.Asserts } fails { GgufError } {
-    // Distinct values everywhere: initial biases and norm offsets are all zero.
+    // Distinct bit patterns everywhere (f32 cannot count past 2^24): initial biases and norm offsets are all zero.
     let p = g.init(11)
-    for i in 0..p.len() { p[i] = i.to_f32() }
+    for i in 0..p.len() { p[i] = std.f32.from_bits((i+0x3f000000).to_u32()) }
     let file = gguf_checkpoint(versioned(g,p,context).view_of())?
     assert walk(file.view_of()).key("gptneox.context_length") == context
     assert walk(file.view_of()).key("gptneox.attention.head_count") == g.width/32
