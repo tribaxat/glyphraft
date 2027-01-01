@@ -264,6 +264,7 @@ pwsh -NoProfile -File verify/gguf_backends.ps1 -LlamaBuild runs\gguf-metal -Back
 | `defaults` | llama.cpp's own (F16) | llama.cpp's own (auto) | 1e-2 | 2e-2 |
 
 - **Tolerances.** They were written into the script and committed before the first comparison, and are never loosened. FP32 caches keep the 1e-3 of `gguf.ps1`, because two FP32 programs sum in different orders. F16 caches round every cached key and value with a relative error of up to 2^-11 = 4.9e-4. The model's largest logit is 16.0, and 4.9e-4 of 16 is 7.8e-3, so 7.8e-3 plus 1e-3 for the order, rounded up, gave 1e-2. A GPU gets twice that, because its matrix units may round the FP32 inputs of a product to TF32 or F16, which is the same relative error again, and it has its own `exp` and GELU. A NaN or an infinity counts as infinitely far, and the greedy continuations must be identical and hold at least 8 different tokens.
+- **F16 rows.** The three rows with F16 caches are judged against the 1e-2 and 2e-2 above. The script also prints a heuristic estimate of their error, for information only and never as a tolerance. See [Estimate for F16 caches](#estimate-for-f16-caches).
 - **Settings.** `llama_logits` takes the optional arguments `KV`, `FLASH` and `DEVICE`. `defaults` leaves both settings to llama.cpp, which resolves flash attention on its own. The script prints the lines of llama.cpp's log that say what it resolved: `flash_attn`, the size of the KV buffer and, on a GPU, the offloaded layers. A GPU row runs every layer on the named device, and `llama_logits` fails when no device matches.
 - **Wrong copies.** Every row runs the copy with the query and key rows in BloodTorch's order and the copy with `use_parallel_residual`. Both must fail the comparison, on every backend.
 - **Verdict.** Each row prints whether every logit is within its tolerance and whether the greedy continuation is identical, as two answers, and the script fails when either is no. A file that llama.cpp refuses to run under a setting is a failure of its own kind.
@@ -292,8 +293,8 @@ GPU backends, status on 1 January 2027:
 | Backend | Planned device | Status | What is needed |
 | --- | --- | --- | --- |
 | CPU | AMD Ryzen 7 5700X | Compared, see above | |
-| Vulkan | NVIDIA GeForce RTX 3090 (driver 32.0.16.2114) | Run on 1 January 2027: all five rows fail the GPU tolerances by 1.6 to 3.5 times, greedy output identical, see below | The Radeon 780M (on the laptop) was not run |
-| CUDA | NVIDIA GeForce RTX 3090 (driver 32.0.16.2114, CUDA Toolkit 13.5.79) | Compared, 4 of 5 rows outside their tolerance, see the [record](../benchmarks/gguf-cuda-rtx3090-9/README.md) | |
+| Vulkan | NVIDIA GeForce RTX 3090 (driver 32.0.16.2114) | Run on 1 January 2027: all five rows failed the GPU tolerances by 1.6 to 3.5 times, greedy output identical, see below. Rerun with the F16 estimate printed: all five rows still fail their declared tolerances, see [Estimate for F16 caches](#estimate-for-f16-caches) | The Radeon 780M (on the laptop) was not run |
+| CUDA | NVIDIA GeForce RTX 3090 (driver 32.0.16.2114, CUDA Toolkit 13.5.79) | Compared, 4 of 5 rows outside their tolerance, see the [record](../benchmarks/gguf-cuda-rtx3090-9/README.md). Rerun with the F16 estimate printed: the verdicts are unchanged, see [Estimate for F16 caches](#estimate-for-f16-caches) | |
 | Metal | Apple M1 | Deferred, not run | A Mac, and a build with `-DGGML_METAL=ON`. The owner deferred it behind the other work. A start on the Windows machine was refused, see [the record](../benchmarks/gguf-metal-m1-9/README.md) |
 
 Result of 1 January 2027 on Vulkan0, the RTX 3090 (Windows driver 32.0.16.2114), llama.cpp `08b5e678` built with `-DGGML_VULKAN=ON`, GlyphRaft `57901f4`, three identical runs: the largest distance over all 256 positions was 3.21e-2 for `fp32-caches` and `f16-caches` (tolerances 1e-2 and 2e-2) and 3.46e-2 for the three rows with flash attention (1e-2, 2e-2, 2e-2), so all five rows fail and the script exits with status 1. The distances at each single length stay at 8.2e-3 or less, the greedy continuation is identical in every row, flash attention with FP32 caches was not refused, and both wrong copies failed. The tolerances stay as declared. Record, protocol and raw output: [benchmarks/gguf-vulkan-rtx3090-9](../benchmarks/gguf-vulkan-rtx3090-9/README.md).
@@ -301,6 +302,66 @@ Result of 1 January 2027 on Vulkan0, the RTX 3090 (Windows driver 32.0.16.2114),
 CUDA result: `fp32-caches` 1.80e-2 (bound 1e-2), `f16-caches` 1.27e-1 (2e-2), `flash-fp32-caches` 1.72e-2 (1e-2), `flash-f16-caches` 1.72e-2 (2e-2, within) and `defaults` 1.27e-1 (2e-2), all greedy continuations identical. The figures are the largest distance over all 256 positions of one batch. On CUDA `defaults` resolves flash attention to disabled. The script exits 1 and the tolerances are unchanged, for the owner to decide. Three runs gave identical figures.
 
 The devices are the ones planned. Record the device name that llama.cpp prints when a row first runs. The GPU tolerances above were declared before any GPU run. The script refuses a GPU backend whose build folder was not configured for it and a CPU-only build given `-Backend vulkan`, `cuda` or `metal`, and the device selection of `llama_logits` ran on Vulkan0 and CUDA0 only. Metal has not run. Each GPU row must also be read for its log lines, because llama.cpp may refuse a combination such as FP32 caches with flash attention on a given device.
+
+### Estimate for F16 caches
+
+The tolerances of the F16 rows above failed on the CPU and on both GPUs, and their reasoning was a rule of thumb (4.9e-4 of the largest logit). `ggufcheck f16bound` (`verify/gguf/f16_bound.blood`) computes from the generated model and its forward pass in BloodTorch a heuristic estimate of how far F16 key and value caches can move the logits, and `gguf_backends.ps1` prints it and repeats it on a line per F16 row. **It is information only and is not a tolerance.** The owner decided on 1 January 2027 that the F16 rows keep their declared tolerances (1e-2 on the CPU, 2e-2 on a GPU, `$Fp16Declared` in the script) as the verdict, so they stay recorded failures where they exceed them, and that no tolerance is widened. [GlyphRaft #9](https://github.com/tribaxat/glyphraft/issues/9) stays open. No value of the estimate comes from llama.cpp's output.
+
+**Status: a heuristic estimate, not a proven bound.** It has no stated failure probability. It rests on two assumptions that are not proven (4 and 5 below), it was checked against the CPU arithmetic model only, and the choice of its design was made knowing the distances that the wrong copies produce (see assumption 4). The estimate shows that the F16 distances stay far below a wide ceiling. It does not show that the F16 path is tight or that the estimate covers every kernel, and it never decides a pass.
+
+**What is rounded.** llama.cpp's defaults store the key and value cache in F16, so the stored keys k_j and values v_j carry a relative error of at most u = 2^-11 = 4.88e-4 in every element. On the CPU at the tested revision the query and the probabilities stay F32 (the F16 row of ggml-cpu.c has ec_dot_type F32, and the flash attention kernel accumulates F16 values with ggml_vec_mad_f16_f32). Only this CPU arithmetic model was read. The CUDA and Vulkan kernels (flash attention tiles, possible F16 accumulation of scores or outputs, tensor core TF32 or F16 products) were not read. The bound gives the query q_t and the attention probabilities p_tj the same error u on every backend, on the assumption that this is no less than what a GPU kernel adds, and that makes the CPU bound somewhat looser. GPU coverage is an assumption, not a result: a GPU pass shows only that the distances were below the ceiling. An element below 2^-14 is an F16 subnormal, whose absolute error is at most 2^-25. The bound adds 2^-25 per element and per probability. Weights, the residual stream, the feed-forward block, the softmax and the logits stay F32 in both programs.
+
+**Assumptions.**
+
+1. The export is F32 and exact (the `fp32-caches` rows agree to 1.1e-4), so F16 rounding of the cache is the only source of difference that this bound covers. The order of summation is covered by the added FP32 tolerance.
+2. The stored keys and values are the ones BloodTorch computes (rotated keys, and the queries) for the same weights: the norms ‖q‖, ‖k‖, ‖v‖ and the attention probabilities p are measured in BloodTorch's forward pass over the 256 generated token IDs, never taken from llama.cpp.
+3. First order: the rounding errors are small against the activations, and terms of order u² (about 2e-7 relative) are dropped. The Jacobians are taken at BloodTorch's own activations: the layer normalization row, the GELU slope stored by the forward pass, and the attention probabilities.
+4. The 2^-11 errors are independent of the weights. Hoeffding's inequality says that a sum of independent errors e_i with |e_i| ≤ c_i stays within t·√(Σ c_i²) except with probability 2·exp(−t²/2). It applies to the last step only (the logit as a sum over the final stream), with t = 7.5. It does not give a failure probability for the chain: the errors enter each layer as a norm bound, and they are produced by the same weights that the gains are measured on, so they are not random against them. No probability is claimed. **How the design was chosen.** The worst case (every error at full size, in the worst direction, gains taken as spectral norms) gives 716 for 256 positions. That figure was compared with the distances that the wrong copies had already produced (13.8 to 18.8), found useless as a tolerance, and the RMS-gain design (assumption 5) was chosen instead. So the choice of method was informed by those distances, by order of magnitude, even though no value of the bound was fitted to them. The spectral computation was not kept: only its figure, 716, is recorded here, and the code is not in the repository.
+5. The error vector in the residual stream has no preferred direction against the weights of the next layers, so a linear map A changes its size by the root-mean-square gain ‖A‖_F/√n_in (n_in its number of inputs) instead of its largest singular value. This is a heuristic, not a proof: the error is produced by the same weights, and nothing was measured against BloodTorch with F16-rounded caches to check the direction. The tail factor 7.5 is applied once at the end and mostly cancels the 1/√64 of the RMS gain of a logit row, so it should not be read as a number of standard deviations of a measured spread. Errors that reach different positions share sources, so they are added as norms (triangle inequality), not in quadrature.
+6. Only this generated model (2 layers, width 64, two heads of 32 channels, context 256, rotary positions, GELU) is covered. The bound is not a claim about other models.
+
+**Formula.** Let E_l(t) be the bound on the size of the error of the residual stream at position t after layer l, with E_0 = 0. For layer l, head h and position t, let q, k_j, v_j be the stored vectors of 32 channels, p the attention probabilities of row t, s = 1/√32, K_t and V_t the largest ‖k_j‖ and ‖v_j‖ over j ≤ t, and G_q, G_k, G_v (t, h) the RMS gain of the query, key and value projection after the layer normalization Jacobian J_t (entry (r,k) of W·J is inv·(W_rk γ_k − a_r − unit_k b_r), the exact Jacobian of the normalization at row t). Then
+
+- error of the stored query: δq = G_q E_l-1(t) + u‖q‖ + 2^-25·√32;
+- error of the stored keys: δk = max over j ≤ t of (G_k(j) E_l-1(j) + u‖k_j‖ + 2^-25·√32);
+- error of a stored value: δv_j = G_v(j) E_l-1(j) + u‖v_j‖ + 2^-25·√32, and δv̄ = Σ_j p_tj δv_j;
+- change of every score: δa = s (δq K_t + ‖q‖ δk);
+- the softmax part of the change of the head output is Σ_j p_tj (δa_j − mean δa)(v_j − ȳ), at most 2 δa · D with the measured spread D = Σ_j p_tj ‖v_j − ȳ‖ and ȳ = Σ_j p_tj v_j;
+- the rounding of the probabilities costs u·Σ_j p_tj ‖v_j‖ + (t+1)·2^-25·V_t;
+- head output: δy_h = 2 δa · D + δv̄ + u·Σ_j p_tj ‖v_j‖ + (t+1)·2^-25·V_t;
+- E_mid(t) = E_l-1(t) + g_o · √(Σ_h δy_h²), with g_o the RMS gain of the output projection;
+- E_l(t) = g_mlp(t) · E_mid(t), with g_mlp(t) the RMS gain of I + W_down diag(GELU′) W_up J_t at row t.
+
+The bound on one logit is `B(t) = 7.5 · g_head(t) · E_L(t)`, with g_head(t) = max over the 257 logits j of ‖J_f,tᵀ h_j‖/√64, h_j the row of the output projection and J_f,t the Jacobian of the final normalization at row t. The estimate printed for all 256 positions is the largest B(t) over the positions. It is not a tolerance. For the prefix of length L the bound is B(L−1), because rows depend only on earlier rows.
+
+**Measured quantities** (the printed `f16_layer` and `f16_head` lines):
+
+| Quantity | Layer 0 | Layer 1 |
+| --- | --- | --- |
+| Largest ‖q‖, ‖k‖, ‖v‖ of a head | 9.51, 8.91, 2.92 | 10.90, 9.25, 3.77 |
+| Largest RMS gain of a QKV projection after the normalization | 4.44 | 2.45 |
+| RMS gain of the output projection | 0.157 | 0.224 |
+| Largest RMS gain of the feed-forward step | 2.20 | 1.58 |
+| Largest attention spread D | 2.32 | 2.39 |
+| Largest RMS gain of a logit row (final normalization and output projection) | 1.71 | |
+
+**Estimate per length** (`f16_bound length L`):
+
+| Length | 1 | 2 | 127 | 128 | 256 (last position) | All 256 positions |
+| --- | --- | --- | --- | --- | --- | --- |
+| Bound | 7.39e-3 | 1.70e-2 | 0.157 | 8.61e-2 | 0.717 | 1.380 |
+
+**Tolerance per row.** Unchanged: the F16 rows use 1e-2 (CPU) and 2e-2 (GPU), the rows `fp32-caches` and `flash-fp32-caches` 1e-3 (CPU) and 1e-2 (GPU). The estimate is a factor of about 11 to 110 above the distances seen (at most 1.27e-1, which is 9.2% of it) and 10 below the smallest distance of a wrong copy (13.8). It is not tightened or changed after a result. The per-length figures (7.4e-3 at length 1) are printed by `ggufcheck` and are not a verdict either. Every per-length distance in the record is inside its own figure.
+
+**Result against the declared tolerances** (1 January 2027, GlyphRaft `01c8f3d`; llama.cpp `08b5e678`, same builds as above; CPU twice, Vulkan0 and CUDA0 of the RTX 3090 three times each, identical figures; record [benchmarks/gguf-f16-bound-9](../benchmarks/gguf-f16-bound-9/README.md), whose verdicts were re-derived from its raw files without running llama.cpp again). The estimate for 256 positions is 1.380. Against the declared tolerances **2 of the 15 rows pass and 13 fail**:
+
+| Backend | Passing rows | Failing rows |
+| --- | --- | --- |
+| CPU | `fp32-caches` (1.10e-4 of 1e-3) | `f16-caches`, `flash-f16-caches`, `defaults` (1.25e-2 of 1e-2) and `flash-fp32-caches` (1.25e-2 of 1e-3) |
+| Vulkan0 | none | `fp32-caches` (3.21e-2 of 1e-2), `flash-fp32-caches` (3.46e-2 of 1e-2), `f16-caches` (3.21e-2 of 2e-2), `flash-f16-caches` and `defaults` (3.46e-2 of 2e-2) |
+| CUDA0 | `flash-f16-caches` (1.72e-2 of 2e-2) | `fp32-caches` (1.80e-2 of 1e-2), `flash-fp32-caches` (1.72e-2 of 1e-2), `f16-caches` and `defaults` (1.27e-1 of 2e-2) |
+
+Of the 9 F16 rows 1 passes and 8 fail. The greedy continuation is identical in every row, both wrong copies still fail every row, and the script exits with status 1 on all three backends. Metal on the M1 and Vulkan on the Radeon 780M stay deferred by the owner.
 
 ### BPE merges check
 

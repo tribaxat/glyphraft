@@ -43,18 +43,23 @@ if ($Backend -ne 'cpu') {
 #    units may round the FP32 inputs of a product to TF32 or F16, which is the same relative error of 2^-11 in every
 #    product as the F16 caches have, and GPUs use their own exp, tanh and GELU. A device that moves logits further
 #    than this is a finding, not a reason to change the number.
+#  - F16 caches, heuristic estimate (GlyphRaft #9, see docs/gguf.md): `ggufcheck f16bound` computes an estimate of the
+#    F16 error from the model. It is printed for every F16 row as information and takes no part in a verdict. The
+#    verdict of the F16 rows uses the declared 1e-2 and 2e-2 above, held as `$Fp16Declared`.
 # The four rows below differ only in the settings. `defaults` sets nothing and takes llama.cpp's own: F16 caches and
 # flash attention on auto, which resolves to on when the device supports it.
 $Gpu = $Backend -ne 'cpu'
 $Fp32Tolerance = if ($Gpu) { '0.01' } else { '0.001' }
-$Fp16Tolerance = if ($Gpu) { '0.02' } else { '0.01' }
+# Declared before the first GPU run (GlyphRaft #9) and the verdict of every F16 row. It failed on the F16 rows of the
+# CPU and of both GPUs (docs/gguf.md). The estimate of `ggufcheck f16bound` below is information only. Never loosen these.
+$Fp16Declared = if ($Gpu) { '0.02' } else { '0.01' }
 $Rows_ = @(
     # name, cache type, flash attention, tolerance
     @{ Name = 'fp32-caches'; Kv = 'f32'; Flash = 'off'; Tolerance = $Fp32Tolerance }
-    @{ Name = 'f16-caches'; Kv = 'f16'; Flash = 'off'; Tolerance = $Fp16Tolerance }
+    @{ Name = 'f16-caches'; Kv = 'f16'; Flash = 'off'; Tolerance = $Fp16Declared }
     @{ Name = 'flash-fp32-caches'; Kv = 'f32'; Flash = 'on'; Tolerance = $Fp32Tolerance }
-    @{ Name = 'flash-f16-caches'; Kv = 'f16'; Flash = 'on'; Tolerance = $Fp16Tolerance }
-    @{ Name = 'defaults'; Kv = 'default'; Flash = 'default'; Tolerance = $Fp16Tolerance }
+    @{ Name = 'flash-f16-caches'; Kv = 'f16'; Flash = 'on'; Tolerance = $Fp16Declared }
+    @{ Name = 'defaults'; Kv = 'default'; Flash = 'default'; Tolerance = $Fp16Declared }
 )
 if ($Rows) {
     foreach ($r in $Rows) { if ($Rows_.Name -notcontains $r) { throw "Unknown row $r" } }
@@ -92,6 +97,14 @@ try {
     if ($LASTEXITCODE) { throw 'Build of ggufcheck failed' }
     & $check make $dir
     if ($LASTEXITCODE) { throw 'Generating the models failed' }
+    $estimateLines = @(& $check f16bound "$dir\model.bt03" "$dir\ids.txt")
+    if ($LASTEXITCODE) { throw 'The F16 estimate could not be computed' }
+    $estimateLines
+    $all = @($estimateLines | Where-Object { $_ -match '^f16_bound all 256 (\S+)$' })
+    if ($all.Count -ne 1 -or $all[0] -notmatch '^f16_bound all 256 (\S+)$') { throw 'ggufcheck f16bound printed no estimate for 256 positions' }
+    $F16Estimate = [double]::Parse($Matches[1], [Globalization.CultureInfo]::InvariantCulture)
+    if (!($F16Estimate -gt 0) -or [double]::IsInfinity($F16Estimate)) { throw "The F16 estimate $F16Estimate is not a positive number" }
+    "F16 estimate $F16Estimate (heuristic, information only, not a tolerance). The F16 rows use the declared tolerance $Fp16Declared"
     $model = "$dir\model.gguf"
     & $export "$dir\model.bt03" $model 2>$null | Out-Null
     if ($LASTEXITCODE) { throw 'Export failed' }
@@ -132,6 +145,7 @@ try {
             $theirs = ($lines | Where-Object { $_ -like 'greedy llama.cpp *' }) -replace '^greedy llama.cpp ', ''
             $within = $worst -le [double]::Parse($row.Tolerance, [Globalization.CultureInfo]::InvariantCulture)
             "verdict $($row.Name): largest logit distance $worst, tolerance $($row.Tolerance), within: $within, greedy identical: $($ours -eq $theirs)"
+            if ($row.Kv -ne 'f32') { "estimate $($row.Name): $F16Estimate, not a tolerance (largest logit distance $worst)" }
             if (!$within) { $failures += "$($row.Name): a logit moved by $worst, above the tolerance $($row.Tolerance)" }
             if ($ours -ne $theirs) { $failures += "$($row.Name): the greedy continuation differs" }
             if ($status -eq 1 -and $within -and $ours -eq $theirs) { $failures += "$($row.Name): ggufcheck reported a failure that the printed lines do not explain" }

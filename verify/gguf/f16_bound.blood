@@ -1,0 +1,219 @@
+namespace ggufcheck
+
+// A bound on how far llama.cpp's default F16 key and value caches can move the logits, computed from the
+// BloodTorch model itself and never from llama.cpp's output. The derivation and every assumption are in
+// docs/gguf.md#estimate-for-f16-caches. It is a first-order heuristic estimate, not a proven bound and with no
+// stated failure probability: the rounding errors enter as norm bounds, the gains are RMS gains of the model's own
+// Jacobians (they assume the error has no preferred direction against the weights), and F16_TAIL scales the result.
+
+// Unit roundoff of F16: 2^-11. A stored element below 2^-14 in magnitude is a subnormal, whose absolute error is at
+// most 2^-25 instead.
+const F16_U: f64 = 0.00048828125
+const F16_TINY: f64 = 0.0000000298023223876953125
+// Tail factor, applied once at the end. Hoeffding (a sum of independent errors e_i bounded by u_i stays within
+// t*sqrt(sum u_i^2) except with probability 2 exp(-t^2/2)) motivates it for the last step only. It is not a failure
+// probability for the whole chain.
+const F16_TAIL: f64 = 7.5
+
+fn f16_max(a: f64, b: f64) -> f64 { if a > b { a } else { b } }
+
+fn f16_norm(x: [f32], at: u64, n: u64) -> f64 {
+    let a: f64 = 0.0
+    for j in 0..n { a = a+x[at+j].to_f64()*x[at+j].to_f64() }
+    std.f64.sqrt(a)
+}
+
+// The Jacobian of a layer normalization row, transposed, times z: inv*(z_j*gamma_j - mean(..) - unit_j*(unit.(gamma z))/n).
+fn f16_ln_t(p: [f32], gamma: u64, unit: [f32], at: u64, inv: f64, z: [f64]) -> Vec<f64> {
+    let n = z.len()
+    let y = Vec.new<f64>()
+    let mean: f64 = 0.0
+    let d: f64 = 0.0
+    for j in 0..n {
+        let a = inv*p[gamma+j].to_f64()*z[j]
+        y.push(a)
+        mean = mean+a
+        d = d+unit[at+j].to_f64()*a
+    }
+    mean = mean/n.to_f64()
+    d = d/n.to_f64()
+    let out = Vec.new<f64>()
+    for j in 0..n { out.push(y[j]-mean-unit[at+j].to_f64()*d) }
+    out
+}
+
+// W J for rows row0..row0+rows of a weight matrix W (`inputs` columns) and the layer normalization Jacobian J at one
+// row: entry (r,k) is inv*(W_rk gamma_k - a_r - unit_k b_r) with a_r = sum_i W_ri gamma_i / n and
+// b_r = sum_i W_ri gamma_i unit_i / n.
+fn f16_times_ln(p: [f32], offset: u64, inputs: u64, row0: u64, rows: u64, gamma: u64, unit: [f32], at: u64, inv: f64) -> Vec<f64> {
+    let out = Vec.new<f64>()
+    for r in 0..rows {
+        let base = offset+(row0+r)*inputs
+        let a: f64 = 0.0
+        let b: f64 = 0.0
+        for i in 0..inputs {
+            let x = p[base+i].to_f64()*p[gamma+i].to_f64()
+            a = a+x
+            b = b+x*unit[at+i].to_f64()
+        }
+        a = a/inputs.to_f64()
+        b = b/inputs.to_f64()
+        for k in 0..inputs { out.push(inv*(p[base+k].to_f64()*p[gamma+k].to_f64()-a-unit[at+k].to_f64()*b)) }
+    }
+    out
+}
+
+// The gain of a linear map on an error of the same size in every direction: its Frobenius norm over the square
+// root of its number of inputs.
+fn f16_rms_gain(m: [f64], inputs: u64) -> f64 {
+    let s: f64 = 0.0
+    for x in m { s = s+x*x }
+    std.f64.sqrt(s/inputs.to_f64())
+}
+
+// The gain of rows row0..row0+rows of the QKV weight applied after the layer normalization at one row: the size
+// of a change of that projection per unit change of the residual stream at this row.
+fn f16_gain_head(p: [f32], qkv: u64, w: u64, row0: u64, rows: u64, gamma: u64, unit: [f32], at: u64, inv: f64) -> f64 {
+    f16_rms_gain(f16_times_ln(p,qkv,w,row0,rows,gamma,unit,at,inv),w)
+}
+
+// The gain of the residual step x -> x + down(gelu(up(norm(x)))) at one row: I + Wd diag(slope) Wu J. slope is
+// GELU's derivative at the row, as BloodTorch's forward pass stored it.
+fn f16_gain_mlp(p: [f32], up: u64, down: u64, w: u64, gamma: u64, unit: [f32], at: u64, inv: f64, slope: [f32], sat: u64) -> f64 {
+    let h = f16_times_ln(p,up,w,0,4*w,gamma,unit,at,inv)
+    for r in 0..(4*w) { for k in 0..w { h[r*w+k] = h[r*w+k]*slope[sat+r].to_f64() } }
+    let m = Vec.new<f64>()
+    for i in 0..w {
+        for k in 0..w {
+            let a: f64 = if i == k { 1.0 } else { 0.0 }
+            for r in 0..(4*w) { a = a+p[down+i*4*w+r].to_f64()*h[r*w+k] }
+            m.push(a)
+        }
+    }
+    f16_rms_gain(m,w)
+}
+
+// One bound per position t of `input`: the largest distance any logit of row t can move when every stored key
+// and value (and the query and the attention probabilities that meet them) carries F16 rounding. `report` gets
+// the measured quantities, one line per layer.
+fn f16_bounds(s: bloodtorch.TrainingState, input: [u64], mut report: Vec<str>) -> Vec<f64> {
+    let g = s.g
+    let p = s.p
+    let w = g.width
+    let hd: u64 = 32
+    let heads = w/hd
+    let n = input.len()
+    let pred = g.forward(p,input,n)
+    let scale: f64 = 1.0/std.f64.sqrt(hd.to_f64())
+    let u = F16_U
+    let tiny = F16_TINY*std.f64.sqrt(hd.to_f64())
+    // The bound on the distance of the residual stream at each row, entering the next layer.
+    let err = Vec.new<f64>()
+    for _ in 0..n { err.push(0.0) }
+    for l in 0..g.layers {
+        let b = g.block(l)
+        let c = pred.layers[l]
+        let wo = Vec.new<f64>()
+        for i in 0..(w*w) { wo.push(p[b.out.offset+i].to_f64()) }
+        let so = f16_rms_gain(wo,w)
+        // Gains of the query, key and value projections of each head at each row, and the norms of what is stored.
+        let gq = Vec.new<f64>()
+        let gk = Vec.new<f64>()
+        let gv = Vec.new<f64>()
+        for t in 0..n {
+            for h in 0..heads {
+                gq.push(f16_gain_head(p,b.qkv.offset,w,h*hd,hd,b.n1,c.n1.unit,t*w,c.n1.inv[t].to_f64()))
+                gk.push(f16_gain_head(p,b.qkv.offset,w,w+h*hd,hd,b.n1,c.n1.unit,t*w,c.n1.inv[t].to_f64()))
+                gv.push(f16_gain_head(p,b.qkv.offset,w,2*w+h*hd,hd,b.n1,c.n1.unit,t*w,c.n1.inv[t].to_f64()))
+            }
+        }
+        let dk_run = Vec.new<f64>()
+        let kmax = Vec.new<f64>()
+        let vmax = Vec.new<f64>()
+        for _ in 0..heads {
+            dk_run.push(0.0)
+            kmax.push(0.0)
+            vmax.push(0.0)
+        }
+        let qtop: f64 = 0.0
+        let ktop: f64 = 0.0
+        let vtop: f64 = 0.0
+        let gtop: f64 = 0.0
+        let mtop: f64 = 0.0
+        let spread_top: f64 = 0.0
+        let out = Vec.new<f64>()
+        for t in 0..n {
+            let row = t*3*w
+            let dy_sq: f64 = 0.0
+            for h in 0..heads {
+                let qn = f16_norm(c.att.qkv,row+h*hd,hd)
+                let kn = f16_norm(c.att.qkv,row+w+h*hd,hd)
+                kmax[h] = f16_max(kmax[h],kn)
+                vmax[h] = f16_max(vmax[h],f16_norm(c.att.qkv,row+2*w+h*hd,hd))
+                dk_run[h] = f16_max(dk_run[h],gk[t*heads+h]*err[t]+u*kn+tiny)
+                qtop = f16_max(qtop,qn)
+                ktop = f16_max(ktop,kn)
+                vtop = f16_max(vtop,vmax[h])
+                gtop = f16_max(gtop,f16_max(gq[t*heads+h],f16_max(gk[t*heads+h],gv[t*heads+h])))
+                // Mean value ybar = sum p_j v_j, and the measured spread sum p_j |v_j - ybar|, the mean |v_j|
+                // and the mean error of the stored values, all weighted with the attention probabilities.
+                let at = (t*heads+h)*n
+                let ybar = Vec.new<f64>()
+                for e in 0..hd { ybar.push(0.0) }
+                for j in 0..=t {
+                    let pj = c.att.probs[at+j].to_f64()
+                    for e in 0..hd { ybar[e] = ybar[e]+pj*c.att.qkv[j*3*w+2*w+h*hd+e].to_f64() }
+                }
+                let spread: f64 = 0.0
+                let vbar: f64 = 0.0
+                let dvbar: f64 = 0.0
+                for j in 0..=t {
+                    let pj = c.att.probs[at+j].to_f64()
+                    let dist: f64 = 0.0
+                    for e in 0..hd {
+                        let a = c.att.qkv[j*3*w+2*w+h*hd+e].to_f64()-ybar[e]
+                        dist = dist+a*a
+                    }
+                    spread = spread+pj*std.f64.sqrt(dist)
+                    let vn = f16_norm(c.att.qkv,j*3*w+2*w+h*hd,hd)
+                    vbar = vbar+pj*vn
+                    dvbar = dvbar+pj*(gv[j*heads+h]*err[j]+u*vn+tiny)
+                }
+                spread_top = f16_max(spread_top,spread)
+                // First-order change of the scores: the query and the keys both move.
+                let dq = gq[t*heads+h]*err[t]+u*qn+tiny
+                let da = scale*(dq*kmax[h]+qn*dk_run[h])
+                // dy = sum dp_j v_j + sum p_j dv_j. The softmax part is sum p_j (da_j - mean da)(v_j - ybar), at
+                // most 2 da spread. The rounding of the probabilities is u sum p_j |v_j| and the subnormals add
+                // (t+1) 2^-25 |v|max.
+                let dy = 2.0*da*spread+u*vbar+(t+1).to_f64()*F16_TINY*vmax[h]+dvbar
+                dy_sq = dy_sq+dy*dy
+            }
+            let mid = err[t]+so*std.f64.sqrt(dy_sq)
+            let gm = f16_gain_mlp(p,b.up.offset,b.down.offset,w,b.n2,c.n2.unit,t*w,c.n2.inv[t].to_f64(),c.slope,t*4*w)
+            mtop = f16_max(mtop,gm)
+            out.push(mid*gm)
+        }
+        for t in 0..n { err[t] = out[t] }
+        report.push("f16_layer $l largest_q $qtop largest_k $ktop largest_v $vtop rms_gain_out $so largest_projection_gain $gtop largest_mlp_step_gain $mtop largest_attention_spread $spread_top")
+    }
+    let gammaf = g.start(g.layers)
+    let result = Vec.new<f64>()
+    let htop: f64 = 0.0
+    for t in 0..n {
+        // One logit is h_j . (J y), so its change is at most |J^T h_j| times the change of the stream.
+        let top: f64 = 0.0
+        for j in 0..g.vocab {
+            let hj = Vec.new<f64>()
+            for e in 0..w { hj.push(p[j*w+e].to_f64()) }
+            let jh = f16_ln_t(p,gammaf,pred.last.unit,t*w,pred.last.inv[t].to_f64(),hj)
+            let sq: f64 = 0.0
+            for x in jh { sq = sq+x*x }
+            top = f16_max(top,std.f64.sqrt(sq/w.to_f64()))
+        }
+        htop = f16_max(htop,top)
+        result.push(F16_TAIL*top*err[t])
+    }
+    report.push("f16_head largest_logit_row_gain $htop")
+    result
+}
