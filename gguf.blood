@@ -346,7 +346,7 @@ enum Verdict { FullFidelity, RequestedBaseOnly, Unsupported }
 // "byte_tokens", "end_token", "bpe_merges", "rotary_positions", "absolute_positions",
 // "auxiliary_memory", "stored_context", "typed_text_input", "external_index",
 // "separate_adapter". An unknown name is data, not a silent omission. `present`: the source
-// or the host's declared inventory has it. `exported`: it appears in the target.
+// has it or is it, or the host's declared inventory has it. `exported`: it appears in the target.
 @derive(Eq, Show)
 struct Component { name: str, present: bool, exported: bool, detail: str = "" }
 
@@ -362,9 +362,11 @@ struct CompatibilityRequest { accept_base_only: bool = false, external_index: bo
 
 // What a conversion of `bytes` would preserve. `compatibility` never fails. For a file that
 // is not a BloodTorch model `source_kind` names it ("adapter", "document_index",
-// "imported_base", "paired_weights", "damaged"), the shape fields are zero and the
-// predictor components are all `present: false, exported: false`; a companion the host
-// declared stays `present: true, exported: false` so the manifest never drops it silently.
+// "imported_base", "paired_weights", "damaged"), the shape fields are zero and nothing is
+// exported. A standalone index is its own `external_index` and an adapter its own
+// `separate_adapter`, both `present: true` without a declaration, and so is a companion the
+// host declared. Every other component is `present: false`, with a `detail` when the
+// contents were not read.
 // For a parsed checkpoint every canonical component appears, with `present` and `exported`
 // reflecting the source, the declared companions and the conversion outcome. `reason` is
 // empty unless `verdict` is `Unsupported` (`needs_consent` when consent is all that is
@@ -390,14 +392,17 @@ struct Compatibility {
 }
 
 // A Compatibility of a non-model file or a file that could not be parsed. Every canonical
-// component is emitted with `present: false`, except a host-declared companion which is
-// present and not exported, so the host sees the full list and no companion is dropped.
+// component is emitted and none is exported. Present are the component the file itself is
+// (a standalone index or adapter) and every companion the host declared. The contents of a
+// base, a paired or a damaged file are not read, so its absent components say so.
 priv fn refused_kind(kind: str, reason: str, request: CompatibilityRequest) -> Compatibility {
     let c = Vec.new<Component>()
     for n in COMPONENT_NAMES {
-        let present = (n == "external_index" && request.external_index) || (n == "separate_adapter" && request.separate_adapter)
-        let detail = if present { "host-declared companion; no GGUF target" } else { "" }
-        c.push(Component { name: n.clone(), present, exported: false, detail })
+        let detected = (n == "external_index" && kind == "document_index") || (n == "separate_adapter" && kind == "adapter")
+        let declared = (n == "external_index" && request.external_index) || (n == "separate_adapter" && request.separate_adapter)
+        let unread = kind != "document_index" && kind != "adapter"
+        let detail = if detected { "the source file itself; no GGUF target" } else if declared { "host-declared companion; no GGUF target" } else if unread { "file contents not read" } else { "" }
+        c.push(Component { name: n.clone(), present: detected || declared, exported: false, detail })
     }
     Compatibility {
         version: MANIFEST_VERSION, source_kind: kind.clone(), architecture: "",
