@@ -196,6 +196,27 @@ priv fn Walk.has(w: Walk, name: str) -> bool {
     false
 }
 
+priv fn check_gguf_merged_tokens(w: Walk, products: [str], merges: [str]) needs { std.test.Asserts } {
+    assert products.len() == merges.len()
+    assert w.typed("tokenizer.ggml.bos_token_id",4) == 256 && w.typed("tokenizer.ggml.eos_token_id",4) == 256
+    assert !w.has("tokenizer.ggml.pre") && w.typed("glyphraft.tokenizer.typed_text",7) == 0
+    assert w.text("glyphraft.tokenizer.pre_split") == std.bytes.of_str("bloodtorch")
+    let tokens = w.keys[w.index("tokenizer.ggml.tokens")]
+    let types = w.keys[w.index("tokenizer.ggml.token_type")]
+    let ranks = w.keys[w.index("tokenizer.ggml.merges")]
+    let want = printable_bytes()
+    want.push(std.bytes.of_str("<|endoftext|>"))
+    for name in products { want.push(std.bytes.of_str(name)) }
+    assert tokens.kind == 9 && tokens.element == 8 && tokens.items.len() == want.len()
+    for i in 0..want.len() {
+        if tokens.items[i] != want[i] { std.test.fail_msg("wrong GGUF text for token $i") }
+    }
+    assert types.kind == 9 && types.element == 5 && types.numbers.len() == 257+products.len()
+    for i in 0..types.numbers.len() { assert types.numbers[i] == (if i == 256 { 3u64 } else { 1u64 }) }
+    assert ranks.kind == 9 && ranks.element == 8 && ranks.items.len() == merges.len()
+    for i in 0..merges.len() { assert ranks.items[i] == std.bytes.of_str(merges[i]) }
+}
+
 priv fn refusal(bytes: [u8]) -> str {
     try { let _ = gguf_checkpoint(bytes)?; "ok" } catch {
         GgufError.Checkpoint { .. } => "Checkpoint", GgufError.Memory => "Memory",

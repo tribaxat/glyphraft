@@ -6,14 +6,16 @@ generate two CPU models in memory. Both have two layers, width 64, two heads,
 PyTorch. Use `identity_parameters()` with either of these inputs.
 
 - `identity_source(p,false)` builds the [GPT-2](gpt2.md) configuration, vocabulary,
-  merges and 28 [safetensors](safetensors.md) entries. BloodTorch reads the
-  resulting BTP1 model. A separate JSON and byte reader checks every exported
+  merges and 28 [safetensors](safetensors.md) entries. `parse_source` in
+  [gpt2_tests.blood](../gpt2_tests.blood) imports them through `Gpt2.parse`.
+  BloodTorch reads the resulting BTP1 model. A separate JSON and byte reader checks every exported
   name, F32 shape, span and payload against the generated entries.
 - `identity_checkpoint(p)` builds a rotary BloodTorch checkpoint using the same
   parameters up to the position table. The independent reader in
   [gguf_tests.blood](../gguf_tests.blood) checks all 28 [GGUF](gguf.md#layout)
   tensors, including the second copy of the tied table and the query and key
-  row permutation. The test also reads the token texts, types and ranked merges.
+  row permutation. `check_gguf_merged_tokens` checks the token texts, types,
+  ranked merges, boundary IDs and BloodTorch pre-split metadata.
 
 ## Expected fingerprints
 
@@ -50,13 +52,17 @@ choice before predicting the next.
 | --- | --- | --- | --- |
 | 1 | 0, 1 | 97, 259 | 97, 259 |
 | 127 | 126, 127 | 97, 259 | 97, 97 |
+| 128 | 127 | 97 | 97 |
+
+The full prompt ends with 259 at row 127. The two-step probe reaches that
+row with 97 instead, exposing the effect of the learned position.
 
 The controls require `Unmapped` for two norm tensors reading the same range,
 `TokenId` for a repeated file ID and `Checkpoint` for a one-byte truncation.
 Skipping a square transpose must change the weight fingerprint and move a
 known element. Replacing the third merge must change the tokenizer fingerprint
-and the IDs for ` abc`. Empty prompts and continuations that would read past
-row 127 must stop before inference.
+and the IDs for ` abc`. Empty prompts, 129-token prompts, zero steps and
+continuations that would read past row 127 must stop before inference.
 
 ## CPU verification
 
@@ -68,6 +74,8 @@ pwsh -NoProfile -File build.ps1
 .tools\bin\blood.exe test -k "interchange identity"
 ```
 
-No measured run was supplied for these fixtures. Record the tested commit,
-commands, exit codes, discovered and executed counts, and any failures with
-the fingerprints above when CPU results are available.
+The first coordinator run of `pwsh -NoProfile -File build.ps1` exited 1
+during type checking. Three tests called private methods on `Source` or
+`Walk` from a different file. The tests now use shared functions in the
+files that define those types. The run supplied no revision or test counts.
+The fingerprints and IDs above are expectations pending a fresh CPU run.

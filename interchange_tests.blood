@@ -143,7 +143,10 @@ priv fn check_identity_probes(s: bloodtorch.TrainingState, last: u64) needs { st
     check_identity_tokens(s.tok)
     assert (identity_continuation(s,1,2) ?? Vec.new<u64>()) == [97u64,259].to_vec()
     assert (identity_continuation(s,127,2) ?? Vec.new<u64>()) == [97u64,last].to_vec()
+    assert (identity_continuation(s,128,1) ?? Vec.new<u64>()) == [97u64].to_vec()
     assert !identity_continuation(s,0,1).is_some()
+    assert !identity_continuation(s,129,1).is_some()
+    assert !identity_continuation(s,128,0).is_some()
     assert !identity_continuation(s,127,3).is_some()
 }
 
@@ -152,7 +155,7 @@ priv fn check_identity_probes(s: bloodtorch.TrainingState, last: u64) needs { st
 test "interchange identity covers safetensors and frozen native weights" {
     let p = identity_parameters()
     let src = identity_source(p,false)
-    let m = src.model()?
+    let m = parse_source(src)?
     let state = bloodtorch.frozen_model(m.btp1().view_of(),7)?
     assert state.tok.external && state.g.absolute_head == 32
     assert state.p.len() == 124928 && parameter_crc(state.p) == 0x5faa6784u32
@@ -194,18 +197,7 @@ test "interchange identity covers the rotary checkpoint and GGUF token and tenso
     let w = walk(file.view_of())
     check_gguf_tensors(identity_graph(),p[0..SHARED_COUNT],file,w,128)
     assert w.infos.len() == 28
-    assert w.typed("tokenizer.ggml.bos_token_id",4) == 256 && w.typed("tokenizer.ggml.eos_token_id",4) == 256
-    assert !w.has("tokenizer.ggml.pre") && w.typed("glyphraft.tokenizer.typed_text",7) == 0
-    let tokens = w.keys[w.index("tokenizer.ggml.tokens")]
-    let types = w.keys[w.index("tokenizer.ggml.token_type")]
-    let ranks = w.keys[w.index("tokenizer.ggml.merges")]
-    let want = printable_bytes()
-    for name in ["<|endoftext|>","ab","abc","\u{120}abc"] { want.push(std.bytes.of_str(name)) }
-    assert tokens.kind == 9 && tokens.element == 8 && tokens.items == want
-    assert types.kind == 9 && types.element == 5 && types.numbers.len() == 260
-    for i in 0..260u64 { assert types.numbers[i] == (if i == 256 { 3u64 } else { 1u64 }) }
-    assert ranks.kind == 9 && ranks.element == 8 && ranks.items.len() == 3
-    for i in 0..3u64 { assert ranks.items[i] == std.bytes.of_str(IDENTITY_MERGES[i]) }
+    check_gguf_merged_tokens(w,["ab","abc","\u{120}abc"],IDENTITY_MERGES)
 }
 
 test "interchange identity detects a duplicate mapping and a missed square transpose" {
@@ -220,8 +212,8 @@ test "interchange identity detects a duplicate mapping and a missed square trans
     assert first == g.vocab*g.width
 
     let p = identity_parameters()
-    assert same_bits(identity_source(p,false).model()?.state.p,p)
-    let bad = identity_source(p,true).model()?
+    assert same_bits(parse_source(identity_source(p,false))?.state.p,p)
+    let bad = parse_source(identity_source(p,true))?
     assert bad.state.p.len() == p.len() && parameter_crc(bad.state.p) != parameter_crc(p)
     let at = g.block(1).out.offset
     assert bad.state.p[at+1].to_bits() == p[at+64].to_bits() && !same_bits(bad.state.p,p)
