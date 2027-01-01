@@ -276,11 +276,19 @@ priv fn is_index(bytes: [u8]) -> bool {
     try { let _ = bloodtorch.unpack_index(bytes,std.bytes.load_u32_le(bytes,4).to_u64())?; true } catch { _ => false }
 }
 
+// True for the four-byte tag of a translation readout with at least one byte of payload.
+// A file that is only the tag carries no adapter contents, so it is not an adapter.
+priv fn is_bta1(bytes: [u8]) -> bool {
+    bytes.len() > 4 && std.bytes.load_u32_le(bytes,0) == TAG_BTA1
+}
+
 // The longest JSON text that is parsed to recognize an adapter.
 priv const MAX_ADAPTER_JSON: u64 = 67108864
 
-// True for the JSON text of a rank-four adapter: one valid object whose only `rank` is the
-// number 4. Any other JSON text is not confirmed as an adapter. Other keys are not checked.
+// True for the JSON text of a rank-four adapter: one valid object with exactly one top-level
+// `rank` that is the number 4 and, when a `model_type` key is present, a non-empty string
+// value that is not the sentinel "unknown". The sentinel and a missing identity are not
+// confirmed as an adapter; they are damaged. Other keys are not checked.
 priv fn is_json_adapter(bytes: [u8]) -> bool {
     if bytes.len() == 0 || bytes.len() > MAX_ADAPTER_JSON || bytes[0] != 0x7b { return false }
     let doc = try { std.json.Doc.parse_bytes_with(bytes,std.json.ParseOptions { max_depth: 16, surrogates: .Reject })? } catch { _ => return false }
@@ -288,15 +296,21 @@ priv fn is_json_adapter(bytes: [u8]) -> bool {
     if !root.is_object() { return false }
     let ranks: u64 = 0
     let four = false
+    let model_types: u64 = 0
+    let identified = false
     let fields = root.fields()
     while fields.next(root) is .Some(f) {
         let key = f.key_str()
         if key == "rank" {
             ranks = ranks+1
             four = (f.value.as_u64() ?? 0) == 4
+        } else if key == "model_type" {
+            model_types = model_types+1
+            let text = f.value.as_str() ?? ""
+            identified = !text.is_empty() && text != "unknown"
         }
     }
-    ranks == 1 && four
+    ranks == 1 && four && (model_types == 0 || (model_types == 1 && identified))
 }
 
 // Names the BloodTorch files that are not a model to export: by their tag, by the metadata
@@ -305,7 +319,7 @@ priv fn foreign(bytes: [u8]) fails { GgufError } {
     if bytes.len() >= 4 {
         let tag = std.bytes.load_u32_le(bytes,0)
         if tag == TAG_BTP1 { fail GgufError.ImportedBase }
-        if tag == TAG_BTA1 || is_json_adapter(bytes) { fail GgufError.Adapter }
+        if is_bta1(bytes) || is_json_adapter(bytes) { fail GgufError.Adapter }
         if tag == TAG_BTV1 { fail GgufError.PairedWeights }
     }
     if is_index(bytes) { fail GgufError.DocumentIndex }
@@ -509,7 +523,7 @@ fn compatibility(bytes: [u8], request: CompatibilityRequest) -> Compatibility {
     if bytes.len() >= 4 {
         let tag = std.bytes.load_u32_le(bytes,0)
         if tag == TAG_BTP1 { return refused_kind("imported_base","imported_base",UNREAD,request) }
-        if tag == TAG_BTA1 || is_json_adapter(bytes) { return refused_kind("adapter","adapter","",request) }
+        if is_bta1(bytes) || is_json_adapter(bytes) { return refused_kind("adapter","adapter","",request) }
         if tag == TAG_BTV1 { return refused_kind("paired_weights","visual_parts_missing",UNREAD,request) }
         // No checkpoint starts with '{'. The manifest says that the text was looked at and not recognized.
         if bytes[0] == 0x7b { return refused_kind("damaged","damaged","starts like JSON text, without valid rank-four adapter metadata",request) }

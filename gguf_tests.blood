@@ -571,6 +571,9 @@ test "files that are not a model are refused by kind, and a damaged model is sti
     assert refusal(broken.view_of()) == "Checkpoint"
     assert refusal(tagged("BT03",3).view_of()) == "Checkpoint"
     assert refusal(good[0..8]) == "Checkpoint"
+    // A BTA1 tag with no payload and the "unknown" JSON sentinel are not adapters.
+    assert refusal(tagged("BTA1",0).view_of()) == "Checkpoint"
+    assert refusal(std.bytes.of_str("{\"model_type\":\"unknown\",\"rank\":4}").view_of()) == "Checkpoint"
 }
 
 test "a full disk leaves no export and no temporary file, and has its own reason" {
@@ -835,8 +838,8 @@ test "files that are not a model inspect by kind and a standalone index or adapt
 }
 
 test "JSON text inspects as an adapter only with valid rank-four metadata" {
-    // Valid controls: the rank alone, and among other keys, which are not checked.
-    for text in ["{\"rank\":4}","{\"name\":\"a\",\"rank\":4,\"values\":[0.5,-1]}"] {
+    // Valid controls: the rank alone, among other keys that are not checked, and with a named model_type.
+    for text in ["{\"rank\":4}","{\"name\":\"a\",\"rank\":4,\"values\":[0.5,-1]}","{\"model_type\":\"bloodtorch-adapter\",\"rank\":4}"] {
         let bytes = std.bytes.of_str(text)
         let m = compatibility(bytes.view_of(),no_request())
         assert_components_complete(m)
@@ -844,8 +847,9 @@ test "JSON text inspects as an adapter only with valid rank-four metadata" {
         assert m.component("separate_adapter").present && !m.component("separate_adapter").exported
         assert refusal(bytes.view_of()) == "Adapter"
     }
-    // Unrelated objects, another or repeated rank, a rank of the wrong type or place, and malformed text.
-    for text in ["{\"model_type\":\"unknown\"}","{\"a\":1}","{\"rank\":8}","{\"rank\":\"4\"}","{\"rank\":null}","{\"rank\":4,\"rank\":4}","{\"adapter\":{\"rank\":4}}","{\"rank\":4","{\"rank\":4}{","{rank:4}","{{{{"] {
+    // Unrelated objects, the "unknown" sentinel or an empty model_type next to a valid rank, a wrong-typed
+    // model_type, another or repeated rank, a rank of the wrong type or place, and malformed text.
+    for text in ["{\"model_type\":\"unknown\"}","{\"model_type\":\"unknown\",\"rank\":4}","{\"model_type\":\"\",\"rank\":4}","{\"model_type\":4,\"rank\":4}","{\"model_type\":\"bloodtorch-adapter\",\"model_type\":\"bloodtorch-adapter\",\"rank\":4}","{\"a\":1}","{\"rank\":8}","{\"rank\":\"4\"}","{\"rank\":null}","{\"rank\":4,\"rank\":4}","{\"adapter\":{\"rank\":4}}","{\"rank\":4","{\"rank\":4}{","{rank:4}","{{{{"] {
         let bytes = std.bytes.of_str(text)
         let m = compatibility(bytes.view_of(),no_request())
         assert_components_complete(m)
@@ -886,4 +890,18 @@ test "corrupted metadata and an unknown architecture inspect as damaged and list
     // An index that fails its checks is not detected as a component, and the manifest says it was not read.
     assert !bi.component("external_index").present && !bi.component("external_index").detail.is_empty()
     assert_components_complete(bi)
+    // A BTA1 file with no payload is damaged, not a separate adapter: identity was not confirmed.
+    let stub = compatibility(tagged("BTA1",0).view_of(),no_request())
+    assert stub.source_kind == "damaged" && stub.reason == "damaged" && stub.verdict == Verdict.Unsupported
+    assert !stub.component("separate_adapter").present && !stub.component("separate_adapter").exported
+    assert_components_complete(stub)
+    // The same stub with a companion declaration still lists it as a host-declared companion, not silently dropped.
+    let stub_companion = compatibility(tagged("BTA1",0).view_of(),CompatibilityRequest { separate_adapter: true })
+    assert stub_companion.source_kind == "damaged" && stub_companion.component("separate_adapter").present
+    assert !stub_companion.component("separate_adapter").exported
+    // JSON with the "unknown" sentinel inspects as damaged, with the same detail as any unrecognized JSON.
+    let unknown_json = compatibility(std.bytes.of_str("{\"model_type\":\"unknown\",\"rank\":4}").view_of(),no_request())
+    assert unknown_json.source_kind == "damaged" && unknown_json.reason == "damaged"
+    assert !unknown_json.component("separate_adapter").present
+    assert_components_complete(unknown_json)
 }
