@@ -13,7 +13,7 @@ Applies to `verify/`. Follow the [root guide](../AGENTS.md). Run `bootstrap.ps1`
 | `fixtures/gpt2-tiny` or its generator | `python -I verify/gpt2_reference.py check` | Python 3 | Yes |
 | The GPT-2 reference itself | `python -I verify/gpt2_reference.py selftest` | Python 3 | Yes |
 | Tokenizer, weight mapping or the BloodTorch pin | `published.ps1 -Model <folder> -Python <python.exe>` | A downloaded GPT-2 small, transformers and PyTorch | No |
-| GGUF export, `glyphraft-gguf` or the BloodTorch pin | `gguf.ps1 -LlamaBuild <folder>` | The [llama.cpp build](../docs/gguf.md#llamacpp) at the pinned revision. Also runs on Linux and macOS with PowerShell 7 and Blood on the PATH, not yet run there | No |
+| GGUF export, `glyphraft-gguf` or the BloodTorch pin | `gguf.ps1 -LlamaBuild <folder>` | The [llama.cpp build](../docs/gguf.md#llamacpp) at the pinned revision. Written to run on Linux and macOS with PowerShell 7 and Blood on the PATH, untested there | No |
 | GGUF export of larger models, longer contexts and training files, and the memory of the export | `gguf_large.ps1 -LlamaBuild <folder>`, or `gguf_large.ps1 -ExportOnly` without llama.cpp | The same build. `-ExportOnly` needs only the pinned tools and about 25 minutes of training | No |
 | BPE merges in the GGUF export, or its token texts and rule | `gguf_merges.ps1 -LlamaBuild <folder>` | The same build. `-GreedyOnly` needs only `llama-tokenize` and `llama-server` of any build, and compares less | No |
 

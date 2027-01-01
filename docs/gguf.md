@@ -154,15 +154,15 @@ cmake -S verify/gguf -B runs\gguf-check -G "Visual Studio 17 2022" -A x64 -DLLAM
 cmake --build runs\gguf-check --config Release --target llama_logits llama-tokenize --parallel 8
 ```
 
-erify/gguf.ps1 also runs on Linux and macOS with PowerShell 7 and a Blood toolchain on the PATH or in .tools/bin (`bootstrap.ps1` installs only the Windows one). It picks file names and paths by platform and changes nothing in the export. Build llama.cpp there with a single-configuration generator:
+`verify/gguf.ps1` is written to run on Linux and macOS with PowerShell 7 and a Blood toolchain on the PATH or in .tools/bin (`bootstrap.ps1` installs only the Windows one). It picks file names and paths by platform and changes nothing in the export. Build llama.cpp there with a single-configuration generator:
 
 ```sh
-cmake -S verify/gguf -B runs/gguf-check -DCMAKE_BUILD_TYPE=Release -DLLAMA_CPP="C:\Projects\glyphraft\runs\wt-gguf-unix-11/runs/llama.cpp"
+cmake -S verify/gguf -B runs/gguf-check -DCMAKE_BUILD_TYPE=Release -DLLAMA_CPP="$PWD/runs/llama.cpp"
 cmake --build runs/gguf-check --target llama_logits llama-tokenize --parallel 8
 pwsh -NoProfile -File verify/gguf.ps1 -LlamaBuild runs/gguf-check
 ```
 
-Record the operating system, compiler, CMake and llama.cpp revisions with each result. On macOS the CMake file turns Metal and BLAS off, but llama.cpp's own Accelerate option stays on, so the sums may differ from Linux. The tolerance stays 1e-3.
+Record the operating system, compiler, CMake and llama.cpp revisions with each result. On macOS the CMake file turns Metal, BLAS and Accelerate off so that both sides use the same CPU path. The tolerance stays 1e-3.
 
 The script trains a model of 2 layers and width 64 for 300 steps on one sentence repeated to 256 tokens, so its predictions depend on the text. It exports the model with the program, then:
 
@@ -181,9 +181,9 @@ On 31 December 2026 the check passed on one Windows 11 laptop with GlyphRaft at 
 - **Greedy output.** Both continued the sentence with the same 64 tokens.
 - **Sensitivity.** Without the reordering the logits moved by up to 18.8, and with parallel residuals by up to 13.8. Both continuations differed from the first token.
 
-On 1 January 2027, after the script was made portable for [#11](https://github.com/tribaxat/glyphraft/issues/11), the same Windows check passed again on GlyphRaft 94616a plus this change and a llama.cpp  8b5e678f2 CPU build (largest distance over all positions 1.1e-4, both wrong copies failed). **Not run on Linux or macOS:** the Linux machine had no CMake, compiler or PowerShell 7, and no Mac was available, so the portable paths are untested.
+On 1 January 2027, after the script was made portable for [#11](https://github.com/tribaxat/glyphraft/issues/11), the Windows check passed again on Windows 11 10.0.26300 with GlyphRaft `f94616a` plus this change, BloodTorch v0.6.2 (`694d7033`), the llama.cpp CPU build of `08b5e678f21599aaee453a555ee0007fb18d773e`, CMake 3.31.6 (Visual Studio 2022) and MSVC 14.44 (compiler 19.44.35229). The largest distance over all positions of the batch was 1.1e-4 (`0.0001103878`, logits up to 16.0) and both wrong copies failed. **Not run on Linux or macOS:** the local Linux distribution had no CMake, C++ compiler or PowerShell 7, and no Mac was available, so the portable paths are untested.
 
-Not checked, each with its own issue: llama.cpp's default F16 caches, flash attention and GPU backends ([#9](https://github.com/tribaxat/glyphraft/issues/9)), larger models, longer contexts and training files in llama.cpp ([#10](https://github.com/tribaxat/glyphraft/issues/10), see below), CI and macOS ([#11](https://github.com/tribaxat/glyphraft/issues/11)), and quantized copies ([#12](https://github.com/tribaxat/glyphraft/issues/12)).
+Not checked, each with its own issue: llama.cpp's default F16 caches, flash attention and GPU backends ([#9](https://github.com/tribaxat/glyphraft/issues/9)), larger models, longer contexts and training files in llama.cpp ([#10](https://github.com/tribaxat/glyphraft/issues/10), see below), Linux, macOS and CI ([#11](https://github.com/tribaxat/glyphraft/issues/11)), and quantized copies ([#12](https://github.com/tribaxat/glyphraft/issues/12)).
 
 ### Larger and longer models
 

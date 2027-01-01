@@ -1,6 +1,6 @@
 # Export a generated BloodTorch model to GGUF, load it in llama.cpp and compare predictions.
 # Needs the llama.cpp build of verify/gguf/CMakeLists.txt, see docs/gguf.md. No Python.
-# Runs on Windows, Linux and macOS. Elsewhere it uses `blood` from .tools/bin or the PATH.
+# Written for Windows, Linux and macOS; only Windows has been run. Elsewhere it uses `blood` from .tools/bin or the PATH.
 param(
     [Parameter(Mandatory)][string]$LlamaBuild,
     [string]$Tools = "$PSScriptRoot/../.tools"
