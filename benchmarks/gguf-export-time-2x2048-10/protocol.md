@@ -8,6 +8,6 @@ Written before the first run.
 
 **Conditions.** Clean checkout, revision recorded. Nothing else started by this session while a run is going. CPU load and the busiest processes are read before and after and stored in `machine.txt`. The script has no idle guard and none is added. Page cache is not flushed, so the checkpoint is freshly written and warm. No GPU and no llama.cpp is used, so no `gpu` lock is needed. The peak working set is about 2 GiB, far below 12 GB, and no file exceeds 4 GB, so no `bigmem` lock is needed.
 
-**Expected.** Between 3 and 6 s, as in the earlier unquiet runs of docs/gguf.md. Spread between runs of up to 20%.
+**Expected.** Between 3 and 6 s, as in the earlier unquiet runs of docs/gguf.md (now docs/gguf-verification.md). Spread between runs of up to 20%.
 
 **Reporting.** All five times, minimum, median and maximum. A failed run is kept with its output. One machine, one disk, one build.

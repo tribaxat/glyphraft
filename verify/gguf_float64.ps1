@@ -1,11 +1,11 @@
 # Finds which side of a batch distance between BloodTorch and llama.cpp is off, with a float64 forward pass of the
 # same checkpoint (verify/gguf/float64.blood). Protocol: benchmarks/gguf-float64-cause-35/protocol.md, written before
-# the first run. Needs the llama.cpp build of verify/gguf/CMakeLists.txt, see docs/gguf.md. No Python.
+# the first run. Needs the llama.cpp build of verify/gguf/CMakeLists.txt, see docs/gguf-verification.md. No Python.
 #   -Rows     names of the rows, all by default. 2x64 and 4x128 calibrate the reference (its checks 1 to 4).
 #   -WorkDir  a folder that keeps the checkpoints, GGUF files and llama.cpp's logits, and reuses them on a later run.
 #             The default is a new temporary folder that is removed at the end.
 # Exit 0 when the calibration rows pass every check of the protocol and the wrong copies of the trained row fail,
-# 1 when one does not. The three rows of docs/gguf.md that exceed their tolerance are measured, not judged: their
+# 1 when one does not. The three rows of docs/gguf-verification.md that exceed their tolerance are measured, not judged: their
 # outcome is printed by the rule of the protocol and does not change the exit status.
 param(
     [Parameter(Mandatory)][string]$LlamaBuild,
@@ -21,7 +21,7 @@ $logits = Get-ChildItem -LiteralPath $LlamaBuild -Recurse -Filter llama_logits.e
 if (!$logits) { throw "llama_logits.exe missing below $LlamaBuild" }
 
 # The rows of verify/gguf_large.ps1 with the same shapes, steps and lengths, plus the small model of verify/gguf.ps1.
-# Named is the position of the largest distance in docs/gguf.md, Was the distance of that run.
+# Named is the position of the largest distance in docs/gguf-verification.md, Was the distance of that run.
 $Rows_ = @(
     @{ Name = '2x64'; Layers = 2; Width = 64; Stored = 256; Steps = 300; Length = 256; Calibration = $true; Tolerance = '0.001' }
     @{ Name = '4x128'; Layers = 4; Width = 128; Stored = 256; Steps = 300; Length = 256; Calibration = $true; Tolerance = '0.001' }

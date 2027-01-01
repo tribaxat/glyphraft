@@ -14,7 +14,7 @@ Protocol: [protocol.md](protocol.md). It was written after the CUDA build and be
 | `flash-f16-caches` | 1.0e-3 | 2.1e-4 | 1.3e-4 | 6.8e-4 | 1.3e-3 | 1.72e-2 | 2e-2 | yes | identical |
 | `defaults` | 1.0e-3 | 3.1e-4 | 1.1e-3 | 6.9e-4 | 9.7e-3 | 1.27e-1 | 2e-2 | **no** | identical |
 
-- The per-length figures are at most 9.7e-3. What fails is the largest distance over all 256 positions of one batch, as on Vulkan (see the [GGUF guide](../../docs/gguf.md#default-caches-flash-attention-and-gpus)). The position was not looked up.
+- The per-length figures are at most 9.7e-3. What fails is the largest distance over all 256 positions of one batch, as on Vulkan (see the [GGUF guide](../../docs/gguf-verification.md#default-caches-flash-attention-and-gpus)). The position was not looked up.
 - `f16-caches` is the worst row: 1.27e-1, 6.4 times its 2e-2 bound and ten times the CPU's 1.25e-2 for the same row. FP32 caches stay 1.8 times over their bound, and flash attention brings the distance down to 1.72e-2, inside 2e-2 only for the F16 bound. So `flash-f16-caches` is the only passing row, with a margin of 1.16.
 - `defaults` does **not** enable flash attention on this device: llama.cpp logged `Flash Attention not supported, set to disabled` (`layer 0 is assigned to device CUDA0 but Flash Attention is assigned to device CPU`), although `flash_attn = enabled` ran on CUDA0 when forced by the flash rows. `defaults` therefore equals `f16-caches`, not `flash-f16-caches`, and a user of the defaults gets the worst figure. The cause was not investigated.
 - llama.cpp offloaded 3 of 3 layers to CUDA0 in every row and did not refuse flash attention with FP32 caches (`flash-fp32-caches` ran with a KV buffer of 0.25 MiB against 0.12 MiB with F16).

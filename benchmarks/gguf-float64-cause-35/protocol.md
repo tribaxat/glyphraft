@@ -1,6 +1,6 @@
 # Protocol: the cause of three batch distances, with a float64 reference (GlyphRaft #35)
 
-Written and committed before the first float64 run. Nothing below was chosen after seeing a float64 number. The three distances of [GlyphRaft #10](https://github.com/tribaxat/glyphraft/issues/10) were seen before (they are in [docs/gguf.md](../../docs/gguf.md#larger-and-longer-models)), the float64 values were not.
+Written and committed before the first float64 run. Nothing below was chosen after seeing a float64 number. The three distances of [GlyphRaft #10](https://github.com/tribaxat/glyphraft/issues/10) were seen before (they are in [docs/gguf-verification.md](../../docs/gguf-verification.md#larger-and-longer-models)), the float64 values were not.
 
 ## Question
 

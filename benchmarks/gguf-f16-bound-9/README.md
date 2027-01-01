@@ -1,6 +1,6 @@
 # The backends check with an F16 estimate for information (GlyphRaft #9)
 
-Protocol: [protocol.md](protocol.md). Estimate, derivation and assumptions: [GGUF guide](../../docs/gguf.md#estimate-for-f16-caches). This is a correctness check: no timing was taken.
+Protocol: [protocol.md](protocol.md). Estimate, derivation and assumptions: [GGUF guide](../../docs/gguf-verification.md#estimate-for-f16-caches). This is a correctness check: no timing was taken.
 
 ## Result
 
@@ -46,7 +46,7 @@ Distances of the F16 rows at some lengths (largest of the positions of that leng
 
 ## Reading the result
 
-- The estimate was checked against the CPU arithmetic model only ([status](../../docs/gguf.md#estimate-for-f16-caches)). It would not catch a small fault in the F16 path, and it was chosen knowing the wrong copies' distances. It is not a reason to pass a row.
+- The estimate was checked against the CPU arithmetic model only ([status](../../docs/gguf-verification.md#estimate-for-f16-caches)). It would not catch a small fault in the F16 path, and it was chosen knowing the wrong copies' distances. It is not a reason to pass a row.
 - `defaults` on CUDA0 again resolves flash attention to disabled (`Flash Attention not supported, set to disabled`) and equals `f16-caches`. On Vulkan0 it resolves flash attention to enabled and equals the flash rows. The CPU resolves to the same figures as flash.
 - The position of the largest distance and the cause of the GPU figures were not investigated.
 - Three runs on each GPU and two on the CPU gave identical figures.

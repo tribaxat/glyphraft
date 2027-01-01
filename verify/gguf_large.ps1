@@ -1,6 +1,6 @@
 # Export generated BloodTorch models of other sizes and contexts to GGUF, measure the export, and compare
 # llama.cpp's predictions with BloodTorch's. Needs the llama.cpp build of verify/gguf/CMakeLists.txt, see
-# docs/gguf.md. No Python. Complements verify/gguf.ps1, which stays the check of the 2x64 model.
+# docs/gguf-verification.md. No Python. Complements verify/gguf.ps1, which stays the check of the 2x64 model.
 #   -ExportOnly  generates, exports and measures without llama.cpp, so -LlamaBuild is not needed.
 #   -Rows        names of the rows to run, all by default.
 #   -Batch       micro-batch size of llama.cpp for the batch of all positions (default: one micro-batch).
@@ -33,7 +33,7 @@ if (!$ExportOnly) {
 # 4096, random weights; the 2,048-wide row scaled by depth and context): the distance of a residual stream that
 # sums 24 layers instead of 2 grows with sqrt(24/2) = 3.5, and attention sums of up to 4096 terms instead of 1024
 # with sqrt(4) = 2. 6e-3 * 3.5 * 2 = 4.2e-2, rounded up to 5e-2. The trained 2x2048 row exceeds its own 6e-3,
-# see docs/gguf.md, so this bound has no support from trained weights and a pass says little about them.
+# see docs/gguf-verification.md, so this bound has no support from trained weights and a pass says little about them.
 $Rows_ = @(
     # name, layers, width, stored context, training steps, IDs, tolerance, wrong copies (both or none)
     @{ Name = '4x128'; Layers = 4; Width = 128; Stored = 256; Steps = 300; Length = 256; Tolerance = '0.001'; Wrong = $true }
@@ -47,7 +47,7 @@ $Rows_ = @(
     @{ Name = '2x2048-64-heads'; Layers = 2; Width = 2048; Stored = 1024; Steps = 80; Length = 1024; Tolerance = '0.006'; Wrong = $true }
     # The same shape untrained: random weights, as the 1.28-billion row has, at a scale BloodTorch builds.
     @{ Name = '2x2048-random-weights'; Layers = 2; Width = 2048; Stored = 1024; Steps = 0; Length = 1024; Tolerance = '0.006'; Wrong = $true; Varied = '2' }
-    # The 1.28-billion row of GlyphRaft #10, run only when named. BloodTorch v0.6.2 refuses the shape, see docs/gguf.md.
+    # The 1.28-billion row of GlyphRaft #10, run only when named. BloodTorch v0.6.2 refuses the shape, see docs/gguf.md and docs/gguf-verification.md.
     @{ Name = '24x2048-random-weights'; Layers = 24; Width = 2048; Stored = 4096; Steps = 0; Length = 4096; Tolerance = '0.05'; Wrong = $false; Varied = '2'; Only = $true }
 )
 $Varied = '8'

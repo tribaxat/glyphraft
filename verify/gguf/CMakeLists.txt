@@ -1,9 +1,9 @@
 # Builds llama.cpp from a separate source folder and the comparison program of
-# verify/gguf.ps1. llama.cpp is never a dependency of GlyphRaft. See docs/gguf.md.
+# verify/gguf.ps1. llama.cpp is never a dependency of GlyphRaft. See docs/gguf-verification.md.
 cmake_minimum_required(VERSION 3.14)
 project(glyphraft_gguf_check C CXX)
 
-set(LLAMA_CPP "" CACHE PATH "llama.cpp source folder at the revision in docs/gguf.md")
+set(LLAMA_CPP "" CACHE PATH "llama.cpp source folder at the revision in docs/gguf-verification.md")
 if(NOT EXISTS "${LLAMA_CPP}/include/llama.h")
     message(FATAL_ERROR "Set LLAMA_CPP to a llama.cpp source folder")
 endif()

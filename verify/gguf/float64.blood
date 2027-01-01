@@ -1,7 +1,7 @@
 namespace ggufcheck
 
 // A forward pass of a BloodTorch GPT in float64, for finding which side of a distance between BloodTorch and
-// llama.cpp is off (docs/gguf.md#larger-and-longer-models, protocol in
+// llama.cpp is off (docs/gguf-verification.md#larger-and-longer-models, protocol in
 // benchmarks/gguf-float64-cause-35/protocol.md). It reads the checkpoint's FP32 weights exactly, computes every
 // position of one batch in f64 and takes no value from BloodTorch's forward pass. Layout: embedding and output
 // head, then per block two layer norms, the query-key-value, output, up and down projections (weights row by

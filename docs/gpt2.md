@@ -82,6 +82,8 @@ Import holds the file, its tensors and the converted model in memory at the same
 
 `Gpt2.save` writes the four files with Hugging Face names and layouts, the original token numbering and 128 positions. It refuses a folder that already has one of them. The check comes before the first write, so do not export to one folder from two processes at once: their files could mix. `config.json` is written last, so an interrupted export does not load. `Gpt2.btp1` returns the bytes of a BTP1 file for the BloodTorch CPU worker's `base` field.
 
+The identity fixtures that this import and the [GGUF export](gguf.md) share are in [Interchange fixtures](interchange.md).
+
 ## Verification
 
 ```powershell

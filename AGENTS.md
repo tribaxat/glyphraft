@@ -2,6 +2,7 @@
 
 Owner: tribaxat. GlyphRaft reads local model weights, configurations and tokenizers and turns them into validated BloodTorch models. It also writes BloodTorch models as GGUF files for llama.cpp, with typed text exact only for byte-level models. It is a Blood library with one command-line program, `glyphraft-gguf`.
 Work from the active checkout root. Before editing a directory, read its local guide.
+A limit given with a task, such as what you may edit or run, can only narrow what this guide allows. It never lifts an ask-first rule. Report what you could not run or change.
 
 | Scope | Local rules |
 | --- | --- |
@@ -20,13 +21,8 @@ Run in PowerShell 7.
 | Quick type check | `pwsh -NoProfile -File build.ps1 -CheckOnly` |
 | Type check and all tests | `pwsh -NoProfile -File build.ps1` |
 | Matching tests, for example merges | `.tools\bin\blood.exe test -k merges` after the session setup below |
-| Export and import in new processes | `pwsh -NoProfile -File verify/roundtrip.ps1` |
-| GGUF export against llama.cpp | `pwsh -NoProfile -File verify/gguf.ps1 -LlamaBuild runs\gguf-check` after the [llama.cpp build](docs/gguf.md#llamacpp) |
-| GGUF predictions with F16 caches, flash attention or on a GPU | `pwsh -NoProfile -File verify/gguf_backends.ps1 -LlamaBuild runs\gguf-check`, with `-Backend vulkan -Device Vulkan0` (or `cuda`, `metal`) for a GPU. It exits 1 on the CPU and on the RTX 3090 (Vulkan0 and CUDA0) while a row is outside its declared tolerance, see the [GGUF guide](docs/gguf.md#default-caches-flash-attention-and-gpus) |
-| Release exe built twice, its hash and notice | `pwsh -NoProfile -File verify/release_exe.ps1` (`-Release` for a release, see the [release guide](docs/release.md)) |
-| Larger and longer GGUF exports, training files, export memory | `pwsh -NoProfile -File verify/gguf_large.ps1 -LlamaBuild runs\gguf-check`, or `-ExportOnly` without llama.cpp |
-| Float64 reference for a batch distance to llama.cpp | `pwsh -NoProfile -File verify/gguf_float64.ps1 -LlamaBuild runs\gguf-check` (`-Rows 2x64,4x128` for the quick checks of the reference) |
-| Quantized copies of a GGUF export against BloodTorch | `pwsh -NoProfile -File verify/quantized.ps1 -LlamaBuild runs\gguf-check` after the [llama.cpp build](docs/gguf.md#llamacpp) with the `llama-quantize` target |
+
+The other checks, with their flags, inputs and conditions, are in the [verification guide](verify/AGENTS.md).
 
 `build.ps1` sets the compiler paths only for its own run. To call `blood.exe` directly, set them once per session:
 
@@ -85,7 +81,13 @@ Review independently of the implementation. Apply both reviews when scopes overl
 
 ## Easy to miss
 
-- **Moving the BloodTorch pin.** The commit is in `package.blood`, `package.lock`, `verify/roundtrip/package.blood`, `verify/published/package.blood` and `verify/gguf/package.blood`. The version is also named in `README.md`, `ROADMAP.md`, `docs/gpt2.md` and `docs/gguf.md`. A move is a dependency change, so ask first. Edit the four `package.blood` files, run `.tools\bin\blood.exe pkg lock` and commit the new `package.lock`. The command can take minutes without output. `pkg fetch`, which CI runs, refuses a pin that differs from the lock.
+- **Moving the BloodTorch pin.** A move is a dependency change, so ask first. Then follow these steps.
+  - Find every place of the old revision with `git grep` for its full hash. Records of earlier runs use the short form and stay.
+  - Edit the revision in the six `package.blood` files: the root, `verify/roundtrip`, `verify/stream`, `verify/published`, `verify/gguf` and `verify/quantized`.
+  - Run `.tools\bin\blood.exe pkg lock`. It can take minutes without output.
+  - Commit the new `package.lock`. `pkg fetch`, which CI runs, refuses a pin that differs from the lock.
+  - Change the version and revision in `THIRD-PARTY-NOTICES.md` in the same commit.
+  - Update the version where it is named as the current one: `README.md`, `ROADMAP.md`, `docs/gpt2.md`, `docs/gguf.md` and comments in `gguf.blood` and `verify/gguf_large.ps1`. Keep the records of earlier runs.
 - **Generated fixtures.** `verify/gpt2_reference.py write` creates `fixtures/gpt2-tiny`. Never edit those files by hand. `REFERENCE` in `safetensors_tests.blood` must equal the output of `verify/reference.py`.
 - **Two token numberings.** `Bpe.encode` returns BloodTorch's IDs. Use `Bpe.to_file` before comparing with a file or another program.
 - **Two builds at once.** A second Blood build in the same checkout stops the first with `source was superseded by a newer owner`. Run checks that build one after another, or in separate worktrees.
@@ -96,6 +98,8 @@ Review independently of the implementation. Apply both reviews when scopes overl
 
 - [GPT-2 import](docs/gpt2.md) for supported settings, limits, the tokenizer and its checks.
 - [GGUF export](docs/gguf.md) for supported models, the command line, the layout and what is lost.
+- [GGUF verification](docs/gguf-verification.md) for the checks, the tested llama.cpp revision, tolerances and recorded results.
+- [Interchange fixtures](docs/interchange.md) for the identity fixtures that the GPT-2 import and the GGUF export share.
 - [Release executable](docs/release.md) for the hash, the notice and the tag and release steps.
 - [Safetensors files](docs/safetensors.md) for the format, limits and errors.
 - [Roadmap](ROADMAP.md) for the issues and their order.

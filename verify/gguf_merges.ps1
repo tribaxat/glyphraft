@@ -1,6 +1,6 @@
 # Export a generated BloodTorch model with BPE merges to GGUF and compare its token IDs and
 # predictions with llama.cpp. Needs llama-tokenize, and llama_logits for the predictions,
-# from the llama.cpp build of verify/gguf/CMakeLists.txt, see docs/gguf.md. No Python.
+# from the llama.cpp build of verify/gguf/CMakeLists.txt, see docs/gguf-verification.md. No Python.
 #
 #   1. The export succeeds with a warning, and an export of two tokens with the same text
 #      is refused with status 1 and leaves nothing.

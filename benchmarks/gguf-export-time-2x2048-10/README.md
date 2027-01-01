@@ -14,7 +14,7 @@ Protocol: [protocol.md](protocol.md), written and committed before the first run
 | 4 | 1.3 | 4% |
 | 5 | 1.4 | 3% |
 
-Peak working set 2,063 MiB (5.34 x checkpoint) and peak commit 2,066 MiB in every run. The earlier 3.3 to 6.0 s in [docs/gguf.md](../../docs/gguf.md) came from a machine with other jobs running. It differs by 2.5 to 4 times from the times here, so the disk and the other jobs of that time mattered much.
+Peak working set 2,063 MiB (5.34 x checkpoint) and peak commit 2,066 MiB in every run. The earlier 3.3 to 6.0 s in [docs/gguf-verification.md](../../docs/gguf-verification.md) came from a machine with other jobs running. It differs by 2.5 to 4 times from the times here, so the disk and the other jobs of that time mattered much.
 
 Raw output: `run-1.log` to `run-5.log` (lines with local paths removed). Load: `load.txt`. Machine: `machine.txt`.
 

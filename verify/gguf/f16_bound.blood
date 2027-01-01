@@ -2,7 +2,7 @@ namespace ggufcheck
 
 // A bound on how far llama.cpp's default F16 key and value caches can move the logits, computed from the
 // BloodTorch model itself and never from llama.cpp's output. The derivation and every assumption are in
-// docs/gguf.md#estimate-for-f16-caches. It is a first-order heuristic estimate, not a proven bound and with no
+// docs/gguf-verification.md#estimate-for-f16-caches. It is a first-order heuristic estimate, not a proven bound and with no
 // stated failure probability: the rounding errors enter as norm bounds, the gains are RMS gains of the model's own
 // Jacobians (they assume the error has no preferred direction against the weights), and F16_TAIL scales the result.
 

@@ -1,6 +1,6 @@
 # Export a generated BloodTorch model to GGUF and compare llama.cpp's predictions with BloodTorch's under the
 # cache and attention settings that gguf.ps1 does not use (F16 caches, flash attention, llama.cpp's own defaults),
-# on the CPU or one named GPU device. Needs the llama.cpp build of verify/gguf/CMakeLists.txt, see docs/gguf.md.
+# on the CPU or one named GPU device. Needs the llama.cpp build of verify/gguf/CMakeLists.txt, see docs/gguf-verification.md.
 # No Python. Complements gguf.ps1, which stays the check with FP32 caches and flash attention off.
 #   -LlamaBuild  the build folder. A GPU backend needs a build made with -DGGML_CUDA=ON, -DGGML_VULKAN=ON or -DGGML_METAL=ON.
 #   -Backend     cpu (default), vulkan, cuda or metal. The build folder's CMakeCache.txt must have that backend on.
@@ -36,14 +36,14 @@ if ($Backend -ne 'cpu') {
 #    online softmax, which changes the order again but not the precision.
 #  - F16 caches on the CPU: 1e-2. Keys and values rounded to F16 carry a relative error of up to 2^-11 = 4.9e-4 in
 #    every element, and flash attention rounds the queries to F16 as well. The generated model's largest logit is
-#    about 16 (docs/gguf.md), and 4.9e-4 of 16 is 7.8e-3. Adding the 1e-3 of the summation order gives 8.8e-3,
+#    about 16 (docs/gguf-verification.md), and 4.9e-4 of 16 is 7.8e-3. Adding the 1e-3 of the summation order gives 8.8e-3,
 #    rounded up to 1e-2. The early run with random weights moved a first-position logit by 8.7e-4, with logits far
 #    smaller than 16.
 #  - A GPU: twice the CPU figure for the same cache type, 1e-2 with FP32 caches and 2e-2 with F16 caches. GPU matrix
 #    units may round the FP32 inputs of a product to TF32 or F16, which is the same relative error of 2^-11 in every
 #    product as the F16 caches have, and GPUs use their own exp, tanh and GELU. A device that moves logits further
 #    than this is a finding, not a reason to change the number.
-#  - F16 caches, heuristic estimate (GlyphRaft #9, see docs/gguf.md): `ggufcheck f16bound` computes an estimate of the
+#  - F16 caches, heuristic estimate (GlyphRaft #9, see docs/gguf-verification.md): `ggufcheck f16bound` computes an estimate of the
 #    F16 error from the model. It is printed for every F16 row as information and takes no part in a verdict. The
 #    verdict of the F16 rows uses the declared 1e-2 and 2e-2 above, held as `$Fp16Declared`.
 # The four rows below differ only in the settings. `defaults` sets nothing and takes llama.cpp's own: F16 caches and
@@ -51,7 +51,7 @@ if ($Backend -ne 'cpu') {
 $Gpu = $Backend -ne 'cpu'
 $Fp32Tolerance = if ($Gpu) { '0.01' } else { '0.001' }
 # Declared before the first GPU run (GlyphRaft #9) and the verdict of every F16 row. It failed on the F16 rows of the
-# CPU and of both GPUs (docs/gguf.md). The estimate of `ggufcheck f16bound` below is information only. Never loosen these.
+# CPU and of both GPUs (docs/gguf-verification.md). The estimate of `ggufcheck f16bound` below is information only. Never loosen these.
 $Fp16Declared = if ($Gpu) { '0.02' } else { '0.01' }
 $Rows_ = @(
     # name, cache type, flash attention, tolerance

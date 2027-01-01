@@ -1,5 +1,5 @@
 # Quantize GGUF exports of two generated models with llama-quantize, run the copies in
-# llama.cpp and compare their predictions with BloodTorch's. See docs/gguf.md.
+# llama.cpp and compare their predictions with BloodTorch's. See docs/gguf-verification.md.
 # Needs the llama.cpp build of verify/gguf/CMakeLists.txt with llama_logits and llama-quantize. No Python.
 param(
     [Parameter(Mandatory)][string]$LlamaBuild,
