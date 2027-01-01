@@ -317,14 +317,22 @@ fn io_reason(kind: std.sys.IoKind, input_gone: bool) -> str {
     }
 }
 
+// Reads one checkpoint and returns its GGUF bytes and the number of BPE merges: above 0,
+// typed text gets other IDs in llama.cpp. Nothing is written.
+fn export_gguf(checkpoint: str) -> (Vec<u8>, u64) needs { std.sys.Fs } fails { GgufError, std.sys.IoError } {
+    let bytes = std.sys.Fs.read_regular_bounded(checkpoint,MAX_CHECKPOINT)?
+    convert(bytes.view_of())?
+}
+
 // Reads one checkpoint and writes one GGUF file. `out` appears only complete: the
 // bytes go to a new temporary file beside it, which is synced and then linked as
 // `out`. The link fails if `out` exists, even one another process created meanwhile.
 // Returns the number of BPE merges: above 0, typed text gets other IDs in llama.cpp.
+// A killed process leaves the temporary file. glyphraft-gguf writes with its own
+// delete-on-close file instead, see cli/temp_file.blood.
 fn save_gguf(checkpoint: str, out: str) -> u64 needs { std.sys.Fs } fails { GgufError, std.sys.IoError } {
     if std.sys.Fs.exists(out)? { fail std.sys.io(std.sys.IoKind.Exists,out) }
-    let bytes = std.sys.Fs.read_regular_bounded(checkpoint,MAX_CHECKPOINT)?
-    let made = convert(bytes.view_of())?
+    let made = export_gguf(checkpoint)?
     let file = made.0
     let seed = std.sys.Fs.temp_seed(out)
     let temp = "$out.${seed.0}.${seed.1}.tmp"

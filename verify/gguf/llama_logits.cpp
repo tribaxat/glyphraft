@@ -1,8 +1,9 @@
 // Comparison program for verify/gguf.ps1. It links llama.cpp and is not part of GlyphRaft.
 //
-//   llama_logits MODEL IDS LOGITS LAST PROMPT STEPS GREEDY
+//   llama_logits MODEL IDS LOGITS LAST PROMPT STEPS GREEDY [UBATCH]
 //
-// Reads token IDs, one per line, from IDS and processes them in one batch. Writes the
+// Reads token IDs, one per line, from IDS and processes them in one batch, split into micro-batches of
+// UBATCH tokens when given (default: one), to show whether the micro-batch size moves the logits. Writes the
 // logits of every position to LOGITS as little-endian float32, position by position.
 // For each of the lengths 1, 2, 127, 128 and all IDs that fits and is longer than the
 // one before, processes that many IDs in a new context and writes the logits of its
@@ -24,11 +25,11 @@ static int fail(const char * message) {
     return 1;
 }
 
-static llama_context * make_context(llama_model * model, int n) {
+static llama_context * make_context(llama_model * model, int n, int ubatch = 0) {
     llama_context_params p = llama_context_default_params();
     p.n_ctx = n;
     p.n_batch = n;
-    p.n_ubatch = n;
+    p.n_ubatch = ubatch > 0 && ubatch < n ? ubatch : n;
     p.n_threads = 4;
     p.n_threads_batch = 4;
     p.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED;
@@ -59,7 +60,8 @@ static std::vector<int32_t> process(llama_context * ctx, const std::vector<llama
 }
 
 int main(int argc, char ** argv) {
-    if (argc != 8) { return fail("usage: llama_logits MODEL IDS LOGITS LAST PROMPT STEPS GREEDY"); }
+    if (argc != 8 && argc != 9) { return fail("usage: llama_logits MODEL IDS LOGITS LAST PROMPT STEPS GREEDY [UBATCH]"); }
+    const int ubatch = argc == 9 ? (int) std::strtol(argv[8], nullptr, 10) : 0;
     std::vector<llama_token> ids;
     {
         std::ifstream in(argv[2]);
@@ -75,7 +77,7 @@ int main(int argc, char ** argv) {
     if (!model) { return fail("model refused"); }
     const int32_t vocab = llama_vocab_n_tokens(llama_model_get_vocab(model));
 
-    llama_context * ctx = make_context(model, (int) ids.size());
+    llama_context * ctx = make_context(model, (int) ids.size(), ubatch);
     if (!ctx) { return fail("context refused"); }
     const std::vector<int32_t> at = process(ctx, ids, 0, ids.size());
     if (at.size() != ids.size()) { return fail("batch refused"); }
