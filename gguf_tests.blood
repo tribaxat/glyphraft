@@ -371,22 +371,32 @@ priv fn check_gguf_tensors(g: bloodtorch.GPT, p: [f32], file: Vec<u8>, w: Walk, 
     assert checked == w.infos.len()
 }
 
-// The manifest of a training checkpoint names `source` as its weights, and a fresh reader finds
-// `want` in every tensor of the export. Returns the detail of the component "weights".
-priv fn check_weight_source(bytes: [u8], g: bloodtorch.GPT, want: [f32], source: str) -> str needs { std.test.Asserts } fails { GgufError, std.Malformed } {
+// The manifest of a training checkpoint names `source` as its weights and describes them as
+// `described`, and a fresh reader finds `want` in every tensor of the export. The description
+// `other`, of the weights that are not exported, must be found as false.
+priv fn check_weight_source(bytes: [u8], g: bloodtorch.GPT, want: [f32], source: str, described: str, other: str) needs { std.test.Asserts } fails { GgufError, std.Malformed } {
     let m = compatibility(bytes,no_request())
     assert_components_complete(m)
     assert m.verdict == Verdict.FullFidelity && m.weight_source == source
     let weights = m.component("weights")
-    assert weights.present && weights.exported && !weights.detail.is_empty()
+    assert weights.present && weights.exported
+    if weights.detail != described { std.test.fail_msg("$source weights are described as \"${weights.detail}\"") }
     let file = gguf_checkpoint(bytes,no_request())?
     assert_reader_matches(m,no_request(),bytes,file.view_of())?
     check_gguf_tensors(g,want,file,walk(file.view_of()),m.context)
+    let swapped = compatibility(bytes,no_request())
+    assert swapped.components[0].name == "weights"
+    swapped.components[0].detail = other.clone()
+    check_reported(swapped,no_request(),bytes,file.view_of(),"weights detail")?
     // Without consent nothing is exported, and the manifest still names the same weights and adds the cause.
-    let silent = compatibility(bytes,CompatibilityRequest { external_index: true })
+    let index = CompatibilityRequest { external_index: true }
+    let silent = compatibility(bytes,index)
     assert silent.reason == "needs_consent" && !silent.component("weights").exported
-    assert silent.weight_source == source && silent.component("weights").detail == "${weights.detail}; not exported, the conversion is refused: needs_consent"
-    weights.detail.clone()
+    assert silent.weight_source == source && silent.component("weights").detail == "$described; not exported, the conversion is refused: needs_consent"
+    check_refusal_reported(silent,index,bytes,"")?
+    let refused = compatibility(bytes,index)
+    refused.components[0].detail = "$other; not exported, the conversion is refused: needs_consent"
+    check_refusal_reported(refused,index,bytes,"weights detail")?
 }
 
 test "a training checkpoint exports its moving average, and inspects with the weights it exports" {
@@ -406,9 +416,11 @@ test "a training checkpoint exports its moving average, and inspects with the we
         let b = gguf_checkpoint(averaged.view_of(),no_request())?
         assert same_bits(walk(b.view_of()).tensor(b.view_of(),"token_embd.weight"),s.average[0..table])
         // Every weight and its average have opposite signs, so a tensor from the wrong set fails.
-        let plain_detail = check_weight_source(plain.view_of(),g,s.p.view_of(),"stored")?
-        let averaged_detail = check_weight_source(averaged.view_of(),g,s.average.view_of(),"moving_average")?
-        assert plain_detail != averaged_detail
+        // The descriptions are written out here, next to the weights that the tensors must hold.
+        let only = "the stored weights, the only set in the checkpoint"
+        let average = "the moving average; the final training weights stay in the checkpoint"
+        check_weight_source(plain.view_of(),g,s.p.view_of(),"stored",only,average)?
+        check_weight_source(averaged.view_of(),g,s.average.view_of(),"moving_average",average,only)?
         // A file cut inside its header is damaged, and the manifest names no weights for it.
         let cut = compatibility(averaged[0..8],no_request())
         assert cut.source_kind == "damaged" && cut.weight_source == "" && !cut.component("weights").present
@@ -958,9 +970,49 @@ priv fn source_has(name: str, source: bloodtorch.TrainingState, stored: bool, re
     true
 }
 
+// The description that a component must have, written out here and chosen from the restored checkpoint,
+// its header and the request, not from the manifest's other fields. `refused` is the reason of a
+// refusal, or "" when a file is written: only then may a description speak of the target.
+priv fn expected_detail(name: str, source: bloodtorch.TrainingState, averaged: bool, stored: bool, request: CompatibilityRequest, refused: str) -> str {
+    let merges = source.tok.merges.len()
+    let writes = refused.is_empty()
+    let cause = if writes { "" } else { "; not exported, the conversion is refused: $refused" }
+    if name == "weights" {
+        if averaged { return "the moving average; the final training weights stay in the checkpoint$cause" }
+        return "the stored weights, the only set in the checkpoint$cause"
+    }
+    if name == "byte_tokens" {
+        if writes { return "tokens 0 to 255, one for each byte, in GPT-2's printable form" }
+        return "tokens 0 to 255, one for each byte$cause"
+    }
+    if name == "end_token" { return "<|endoftext|> as token 256$cause" }
+    if name == "bpe_merges" && merges > 0 { return "$merges merges as tokens 257..256+$merges$cause" }
+    if name == "rotary_positions" && source.g.absolute_head == 0 { return "32-channel heads, base 10000$cause" }
+    if name == "absolute_positions" && source.g.absolute_head != 0 { return "no llama.cpp target" }
+    if name == "auxiliary_memory" && source.g.memory { return "no llama.cpp target" }
+    if name == "stored_context" {
+        // A stored context that is exported is the plain case and has no description.
+        if stored && writes { return "" }
+        if stored { return "the context stored in the checkpoint$cause" }
+        if writes { return "legacy checkpoint with no stored context; the target uses the 128 default" }
+        return "legacy checkpoint with no stored context; 128 is only the default"
+    }
+    if name == "typed_text_input" {
+        if merges > 0 {
+            if writes { return "no llama.cpp rule splits text like BloodTorch does before its merges; pass token IDs" }
+            return "no llama.cpp rule splits text like BloodTorch does before its merges$cause"
+        }
+        if writes { return "one token for each byte of any text; the same IDs under the gpt-2 rule for UTF-8 text with special-token parsing off" }
+        return "one token for each byte of any text$cause"
+    }
+    if name == "external_index" && request.external_index { return "host-declared companion; no GGUF target" }
+    if name == "separate_adapter" && request.separate_adapter { return "host-declared companion; no GGUF target" }
+    ""
+}
+
 // The first declaration in the manifest of a refused checkpoint that the checkpoint or the request
-// contradicts, or "". Nothing is written, so no component is exported and there is no target. A
-// component that is present and stays behind needs a detail that says so.
+// contradicts, or "". Nothing is written, so no component is exported and there is no target. Each
+// detail must describe the source and name the manifest's reason as the cause.
 priv fn Compatibility.refusal_fault(m: Compatibility, request: CompatibilityRequest, checkpoint: [u8]) -> str fails { std.Malformed } {
     let header = bloodtorch.snapshot_header(mut std.bytes.Reader.new(checkpoint))?
     let source = bloodtorch.restore_training(checkpoint,1,false)?
@@ -971,6 +1023,7 @@ priv fn Compatibility.refusal_fault(m: Compatibility, request: CompatibilityRequ
         if c.present != source_has(c.name,source,stored,request) { return "${c.name} present" }
         if c.exported { return "${c.name} exported" }
         if c.present && c.detail.is_empty() { return "${c.name} detail" }
+        if c.detail != expected_detail(c.name,source,header.averaged,stored,request,m.reason) { return "${c.name} detail" }
     }
     if m.target_graph != "" { return "target_graph" }
     if m.precision != "" { return "precision" }
@@ -984,7 +1037,8 @@ priv fn Compatibility.refusal_fault(m: Compatibility, request: CompatibilityRequ
 // `exported` with what the reader finds, so "absent" and "present but lost" stay apart. The merges
 // and their token texts are compared with the checkpoint one by one, before the declarations, and
 // so are the shape, the graph settings and the tokenizer settings. Then come the fields that
-// describe the source, the components and last the verdict.
+// describe the source, the components with their descriptions, the conditions for typed text and last
+// the verdict.
 priv fn Compatibility.disagreement(m: Compatibility, request: CompatibilityRequest, checkpoint: [u8], bytes: [u8]) -> str needs { std.test.Asserts } fails { std.Malformed } {
     let w = walk(bytes)
     let header = bloodtorch.snapshot_header(mut std.bytes.Reader.new(checkpoint))?
@@ -1011,7 +1065,11 @@ priv fn Compatibility.disagreement(m: Compatibility, request: CompatibilityReque
         let found = if c.name == "stored_context" { stored && w.has_number("gptneox.context_length",4,header.context) } else { w.holds(c.name) }
         if c.present != present { return "${c.name} present" }
         if c.exported != found { return "${c.name} exported" }
+        if c.detail != expected_detail(c.name,source,header.averaged,stored,request,"") { return "${c.name} detail" }
     }
+    // Typed text that the reader finds is exact only under both conditions. Without it there is none.
+    let conditions = if w.holds("typed_text_input") { ["utf8_text","special_token_parsing_off"].to_vec() } else { Vec.new<str>() }
+    if m.typed_text_conditions != conditions { return "typed_text_conditions" }
     // The file exists, so the verdict permits it. Merges lose typed text and a declared companion
     // stays behind, so only an export without both is full fidelity.
     let loses = merges > 0 || request.external_index || request.separate_adapter
@@ -1042,8 +1100,6 @@ priv fn assert_reader_matches(m: Compatibility, request: CompatibilityRequest, c
     for x in w.infos { assert x.kind == 0 } // 0 is FP32
     // The declared rotation is the one the reader looks for in `holds`.
     assert m.component("rotary_positions").detail == "32-channel heads, base 10000"
-    // In a written file exact typed text always comes with its conditions, and lost typed text has none.
-    assert m.typed_text_conditions.is_empty() != m.component("typed_text_input").exported
 }
 
 test "a byte-level checkpoint with no companions inspects as FullFidelity and the manifest matches a fresh reader" {
@@ -1176,7 +1232,25 @@ test "the fresh reader finds every false declaration when a manifest inspects a 
                 let got = bad.disagreement(pair.1,checkpoint,file.view_of())?
                 if got != want { std.test.fail_msg("$want was reported as \"$got\"") }
             }
+            let described = compatibility(checkpoint,pair.1)
+            described.components[i].detail = "another description"
+            check_reported(described,pair.1,checkpoint,file.view_of(),"${good.components[i].name} detail")?
         }
+        // Both conditions belong to exact typed text, in the legacy file too, and none to lost typed text.
+        let exact = good.component("typed_text_input").exported
+        for utf8 in [false,true] {
+            for parsing_off in [false,true] {
+                let bad = compatibility(checkpoint,pair.1)
+                bad.typed_text_conditions = Vec.new<str>()
+                if utf8 { bad.typed_text_conditions.push("utf8_text") }
+                if parsing_off { bad.typed_text_conditions.push("special_token_parsing_off") }
+                let want = if utf8 == exact && parsing_off == exact { "" } else { "typed_text_conditions" }
+                check_reported(bad,pair.1,checkpoint,file.view_of(),want)?
+            }
+        }
+        let extra = compatibility(checkpoint,pair.1)
+        extra.typed_text_conditions.push("another_condition")
+        check_reported(extra,pair.1,checkpoint,file.view_of(),"typed_text_conditions")?
         // Every other verdict is found too, with the components left right. So is a reason next to a file.
         for verdict in [Verdict.FullFidelity,Verdict.RequestedBaseOnly,Verdict.Unsupported] {
             let bad = compatibility(checkpoint,pair.1)
@@ -1276,6 +1350,9 @@ test "a refused checkpoint inspects with its whole inventory, and every false de
             let promised = compatibility(checkpoint,pair.1)
             promised.components[i].exported = true
             check_refusal_reported(promised,pair.1,checkpoint,"${good.components[i].name} exported")?
+            let described = compatibility(checkpoint,pair.1)
+            described.components[i].detail = "another description"
+            check_refusal_reported(described,pair.1,checkpoint,"${good.components[i].name} detail")?
             if good.components[i].present {
                 let silent = compatibility(checkpoint,pair.1)
                 silent.components[i].detail = ""
