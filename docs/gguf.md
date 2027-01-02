@@ -108,7 +108,11 @@ What the run covers:
 
 - **Fixtures.** Generated in `gguf_tests.blood`, no files: models of 2 layers and width 64 with the fixed seeds 3, 5, 7 and 9, vocabulary 257, 260 (3 merges) and 261 (4 merges, two with the same text), a model of the same size with auxiliary memory (seed 3), an external index without rows, JSON texts, and stubs with the tags `BTP1`, `BTA1` and `BTV1`.
 - **Tolerances.** None. Every manifest check is an exact comparison.
-- **Failures.** None in this run. A later review found that at this revision the two paths disagreed on a memory checkpoint truncated after its valid header: the conversion refused it as `aux_memory` from the header alone, and the inspection reported `damaged`. The conversion now restores the file first, so both report `damaged`, and a ninth manifest test cuts a BT03 and a BT02 file at three places with the complete files as controls. The first `build.ps1` run with that test, at `70bf994`, exited 1 with `picked=112 executed=112 passed=111 failed=1`: the test made its legacy file with `bloodtorch.encode`, which stops the program for a model with auxiliary memory, so none of its checks ran. The test now writes the BT02 header through `bloodtorch.Snapshot`. No passing run is recorded for this change yet.
+- **Failures.** None in this run. A later review read from the source that at this revision the conversion judged auxiliary memory from the header before it restored the file, while the inspection restored it first, so the two could disagree on a truncated memory checkpoint. The conversion now restores the file first, so both report `damaged`, and a ninth manifest test cuts a BT03 and a BT02 file at three places with the complete files as controls.
+- **Failed runs of the ninth test.** Two `build.ps1` runs exited 1 with `picked=112 executed=112 passed=111 failed=1`, both from the test itself:
+  - At `70bf994` the test made its legacy file with `bloodtorch.encode`, which stops the program for a model with auxiliary memory, so none of its checks ran. It now writes the BT02 header through `bloodtorch.Snapshot`.
+  - In the next run the test read the header of a cut file with `bloodtorch.snapshot_header` and expected success. That call returned `std.Malformed`, so BloodTorch's header reader itself refuses at least one of the cut files. The output does not say which one. The test now reads the header of the complete file and compares the header bytes of each cut file with a header written alone.
+  - No passing run is recorded for this change yet.
 
 ## Layout
 
