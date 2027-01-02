@@ -108,7 +108,7 @@ What the run covers:
 
 - **Fixtures.** Generated in `gguf_tests.blood`, no files: models of 2 layers and width 64 with the fixed seeds 3, 5, 7 and 9, vocabulary 257, 260 (3 merges) and 261 (4 merges, two with the same text), a model of the same size with auxiliary memory (seed 3), an external index without rows, JSON texts, and stubs with the tags `BTP1`, `BTA1` and `BTV1`.
 - **Tolerances.** None. Every manifest check is an exact comparison.
-- **Failures.** None in this run. A later review found that at this revision the two paths disagreed on a memory checkpoint truncated after its valid header: the conversion refused it as `aux_memory` from the header alone, and the inspection reported `damaged`. The conversion now restores the file first, so both report `damaged`, and a ninth manifest test cuts a BT03 and a legacy file at three places with the complete files as controls. No recorded run yet covers this change.
+- **Failures.** None in this run. A later review found that at this revision the two paths disagreed on a memory checkpoint truncated after its valid header: the conversion refused it as `aux_memory` from the header alone, and the inspection reported `damaged`. The conversion now restores the file first, so both report `damaged`, and a ninth manifest test cuts a BT03 and a BT02 file at three places with the complete files as controls. The first `build.ps1` run with that test, at `70bf994`, exited 1 with `picked=112 executed=112 passed=111 failed=1`: the test made its legacy file with `bloodtorch.encode`, which stops the program for a model with auxiliary memory, so none of its checks ran. The test now writes the BT02 header through `bloodtorch.Snapshot`. No passing run is recorded for this change yet.
 
 ## Layout
 

@@ -154,6 +154,16 @@ priv fn versioned(g: bloodtorch.GPT, p: [f32], context: u64) -> Vec<u8> {
     std.bytes.Bytes.into_vec(move b)
 }
 
+// An inference file without a stored context. bloodtorch.encode takes only byte-level models
+// without memory and stops the program for others, so the header comes from the Snapshot.
+priv fn legacy(g: bloodtorch.GPT, p: [f32]) -> Vec<u8> {
+    let s = bloodtorch.Snapshot { g, resume: false, averaged: false, versioned: false, context: 128 }
+    let b = std.bytes.Bytes.new()
+    s.header(mut b)
+    for x in p { b.push_u32_le(x.to_bits()) }
+    std.bytes.Bytes.into_vec(move b)
+}
+
 // An inference file with BPE merges, as BloodTorch writes it: header, merges, weights.
 priv fn merged(g: bloodtorch.GPT, merges: [bloodtorch.Merge], p: [f32], context: u64) -> Vec<u8> {
     let s = bloodtorch.Snapshot { g, resume: false, averaged: false, versioned: true, context }
@@ -831,12 +841,16 @@ test "auxiliary memory and duplicate tokens inspect as Unsupported by cause" {
 test "a truncated auxiliary memory checkpoint inspects as damaged and the conversion refuses it as damaged" {
     let memory = bloodtorch.GPT { layers: 2, width: 64, memory: true }
     let p = memory.init(3)
-    // A versioned file (BT03) and a legacy one, each a header and then the weights.
-    for file in [versioned(memory,p,128),bloodtorch.encode(memory,p)] {
+    // A versioned file (BT03) and a legacy one (BT02), each a header and then the weights.
+    for pair in [("BT03",versioned(memory,p,128)),("BT02",legacy(memory,p))] {
+        let file = pair.1.view_of()
+        assert file[0..4] == std.bytes.of_str(pair.0).view_of()
         // The complete file is the control: both paths name the memory.
-        let whole = compatibility(file.view_of(),no_request())
+        let whole = compatibility(file,no_request())
         assert whole.reason == "aux_memory" && whole.memory && whole.component("auxiliary_memory").present
-        assert refusal(file.view_of()) == "Memory"
+        // Only the versioned file stores its context.
+        assert whole.context == 128 && whole.component("stored_context").present == (pair.0 == "BT03")
+        assert refusal(file) == "Memory"
         // Cut right after the header, after one weight and one byte before the end.
         let header = file.len()-4*p.len()
         for end in [header,header+4,file.len()-1] {
