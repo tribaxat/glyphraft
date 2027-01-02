@@ -446,6 +446,10 @@ priv fn needs_base_only(merges: u64, request: CompatibilityRequest) -> bool {
 // reflecting the source, the declared companions and the conversion outcome. `reason` is
 // empty unless `verdict` is `Unsupported` (`needs_consent` when consent is all that is
 // missing; otherwise the refusal from the status-line table).
+// `weight_source` names the weights that the component "weights" stands for, the ones an export
+// writes: "moving_average" for a training file with a moving average, whose final weights then
+// stay behind, and "stored" for every other checkpoint, which has one set. It is "" when no
+// checkpoint was read.
 @derive(Eq, Show)
 struct Compatibility {
     version: u64,
@@ -459,6 +463,7 @@ struct Compatibility {
     memory: bool,
     absolute_positions: bool,
     imported_tokenizer: bool,
+    weight_source: str,
     target_graph: str,
     precision: str,
     components: Vec<Component>,
@@ -482,7 +487,7 @@ priv fn refused_kind(kind: str, reason: str, absent: str, request: Compatibility
         version: MANIFEST_VERSION, source_kind: kind.clone(), architecture: "",
         layers: 0, width: 0, vocab: 0, merges: 0, context: 0,
         memory: false, absolute_positions: false, imported_tokenizer: false,
-        target_graph: "", precision: "",
+        weight_source: "", target_graph: "", precision: "",
         components: c, verdict: Verdict.Unsupported, reason: reason.clone()
     }
 }
@@ -505,7 +510,9 @@ priv fn is_legacy_checkpoint(bytes: [u8]) -> bool {
     b0 == 0x42 && b1 == 0x54 && (b2 == 0x30 || b2 == 0x52) && (b3 == 0x31 || b3 == 0x32)
 }
 
-priv fn describe(g: bloodtorch.GPT, s: bloodtorch.TrainingState, context: u64, context_stored: bool, refusal: str, request: CompatibilityRequest) -> Compatibility {
+// `averaged`: the file holds a moving average, which the restore for an export selects
+// instead of the final weights.
+priv fn describe(g: bloodtorch.GPT, s: bloodtorch.TrainingState, averaged: bool, context: u64, context_stored: bool, refusal: str, request: CompatibilityRequest) -> Compatibility {
     let merges = s.tok.merges.len()
     let rotary = g.absolute_head == 0
     let converts = refusal.is_empty()
@@ -514,7 +521,8 @@ priv fn describe(g: bloodtorch.GPT, s: bloodtorch.TrainingState, context: u64, c
     let full_fidelity = converts && !base_only_needed
     let writes = full_fidelity || consented
     let c = Vec.new<Component>()
-    c.push(Component { name: "weights", present: true, exported: writes, detail: "" })
+    let weights_detail = if averaged { "the moving average; the final training weights are not exported" } else { "the stored weights, the only set in the checkpoint" }
+    c.push(Component { name: "weights", present: true, exported: writes, detail: weights_detail })
     c.push(Component { name: "byte_tokens", present: true, exported: writes, detail: "256 printable GPT-2 bytes" })
     c.push(Component { name: "end_token", present: true, exported: writes, detail: "<|endoftext|> as token 256" })
     c.push(Component { name: "bpe_merges", present: merges > 0, exported: merges > 0 && writes, detail: if merges > 0 { "$merges merges as tokens 257..256+$merges" } else { "" } })
@@ -540,6 +548,7 @@ priv fn describe(g: bloodtorch.GPT, s: bloodtorch.TrainingState, context: u64, c
         layers: g.layers, width: g.width, vocab: g.vocab,
         merges, context,
         memory: g.memory, absolute_positions: !rotary, imported_tokenizer: s.tok.external,
+        weight_source: if averaged { "moving_average" } else { "stored" },
         target_graph: if writes { "gptneox" } else { "" },
         precision: if writes { "fp32" } else { "" },
         components: c, verdict, reason: reported_reason
@@ -595,7 +604,7 @@ priv fn describe_bytes(bytes: [u8], request: CompatibilityRequest) -> Compatibil
             if !mapped { refusal = "unmapped" }
         }
     }
-    describe(g,s,context,context_stored,refusal,request)
+    describe(g,s,header.averaged,context,context_stored,refusal,request)
 }
 
 // Also exposed so a host can cross-check the manifest version it was built against.

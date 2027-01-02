@@ -353,7 +353,25 @@ priv fn check_gguf_tensors(g: bloodtorch.GPT, p: [f32], file: Vec<u8>, w: Walk, 
     assert checked == w.infos.len()
 }
 
-test "a training checkpoint exports its moving average" {
+// The manifest of a training checkpoint names `source` as its weights, and a fresh reader finds
+// `want` in every tensor of the export. Returns the detail of the component "weights".
+priv fn check_weight_source(bytes: [u8], g: bloodtorch.GPT, want: [f32], source: str) -> str needs { std.test.Asserts } fails { GgufError } {
+    let m = compatibility(bytes,no_request())
+    assert_components_complete(m)
+    assert m.verdict == Verdict.FullFidelity && m.weight_source == source
+    let weights = m.component("weights")
+    assert weights.present && weights.exported && !weights.detail.is_empty()
+    let file = gguf_checkpoint(bytes,no_request())?
+    assert_reader_matches(m,file.view_of())
+    check_gguf_tensors(g,want,file,walk(file.view_of()),m.context)
+    // Without consent nothing is exported, and the manifest still names the same weights.
+    let silent = compatibility(bytes,CompatibilityRequest { external_index: true })
+    assert silent.reason == "needs_consent" && !silent.component("weights").exported
+    assert silent.weight_source == source && silent.component("weights").detail == weights.detail
+    weights.detail.clone()
+}
+
+test "a training checkpoint exports its moving average, and inspects with the weights it exports" {
     // BTR1 and BTR2 hold a preset shape, BTR3 another shape.
     for g in [byte_model(),bloodtorch.GPT { layers: 1, width: 96 }] {
         let s = bloodtorch.TrainingState.configured(g,bloodtorch.Tokenizer.restore(Vec.new<bloodtorch.Merge>().view_of())?,3)?
@@ -369,6 +387,13 @@ test "a training checkpoint exports its moving average" {
         assert same_bits(walk(a.view_of()).tensor(a.view_of(),"token_embd.weight"),s.p[0..table])
         let b = gguf_checkpoint(averaged.view_of(),no_request())?
         assert same_bits(walk(b.view_of()).tensor(b.view_of(),"token_embd.weight"),s.average[0..table])
+        // Every weight and its average have opposite signs, so a tensor from the wrong set fails.
+        let plain_detail = check_weight_source(plain.view_of(),g,s.p.view_of(),"stored")?
+        let averaged_detail = check_weight_source(averaged.view_of(),g,s.average.view_of(),"moving_average")?
+        assert plain_detail != averaged_detail
+        // A file cut inside its header is damaged, and the manifest names no weights for it.
+        let cut = compatibility(averaged[0..8],no_request())
+        assert cut.source_kind == "damaged" && cut.weight_source == "" && !cut.component("weights").present
     }
 }
 
@@ -767,6 +792,8 @@ test "a byte-level checkpoint with no companions inspects as FullFidelity and th
     assert m.layers == g.layers && m.width == g.width && m.vocab == 257
     assert m.merges == 0 && m.context == 256
     assert !m.memory && !m.absolute_positions && !m.imported_tokenizer
+    // An inference file holds one set of weights.
+    assert m.weight_source == "stored"
     assert m.target_graph == "gptneox" && m.precision == "fp32"
     // Every listed component is in the one form or the other: present+exported, or absent.
     for c in m.components {
@@ -1060,7 +1087,7 @@ test "files that are not a model inspect by kind and a standalone index or adapt
         let m = compatibility(pair.1.view_of(),no_request())
         assert_components_complete(m)
         assert m.source_kind == pair.0 && m.verdict == Verdict.Unsupported
-        assert m.architecture == "" && m.target_graph == "" && m.precision == ""
+        assert m.architecture == "" && m.weight_source == "" && m.target_graph == "" && m.precision == ""
         assert m.layers == 0 && m.width == 0 && m.vocab == 0 && m.merges == 0 && m.context == 0
         // Only the detected component is present, and the unread kinds say why the rest is absent.
         let own = own_component(pair.0)
