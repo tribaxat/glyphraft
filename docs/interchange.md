@@ -66,7 +66,9 @@ continuations that would read past row 127 must stop before inference.
 
 ## CPU verification
 
-Run from the checkout root after the [Blood session setup](../AGENTS.md#commands).
+To reproduce the checks, run these from the checkout root after the
+[Blood session setup](../AGENTS.md#commands). The first runs every test of the
+package, the second lists the tests, and the third runs the four identity tests.
 
 ```powershell
 pwsh -NoProfile -File build.ps1
@@ -75,19 +77,24 @@ pwsh -NoProfile -File build.ps1
 ```
 
 **Recorded run, 2 January 2027.** GlyphRaft
-`3ec25072069474e3572ea5433a394f5ac5709dbd`, BloodTorch v0.6.2, CPU only. The
-coordinator ran both commands, and neither had a failed test:
+`fd0a3b8c1b11da5553bf63935bf5e710e8aec0ad`, BloodTorch v0.6.2, CPU only. Two
+runs of the coordinator covered identity tests, and neither had a failed test.
+Only the first is a command of the block above:
 
 - `pwsh -NoProfile -File build.ps1`, exit 0:
-  `ok listed=0 picked=119 executed=119 passed=119 failed=0 skipped=0 refused=0`.
+  `ok listed=0 picked=120 executed=120 passed=120 failed=0 skipped=0 refused=0`.
   It runs every test of the package, so the four tests above and their
   fingerprints, IDs and controls are part of this count.
 - The coordinator's own script `focused-tests.ps1`, not in this repository,
   for the tests that the work on
   [#24](https://github.com/tribaxat/glyphraft/issues/24) added or changed, exit 0:
-  `ok listed=0 picked=28 executed=28 passed=28 failed=0 skipped=0 refused=0`.
-  It names `interchange identity covers the rotary checkpoint and GGUF token and
-  tensor tables`. The other three identity tests ran only in `build.ps1`.
+  `ok listed=0 picked=29 executed=29 passed=29 failed=0 skipped=0 refused=0`.
+  Its selection holds one identity test, `interchange identity covers the rotary
+  checkpoint and GGUF token and tensor tables`. The other three ran only in
+  `build.ps1`.
+
+The record has no separate result for the command with
+`-k "interchange identity"`, which selects all four.
 
 Every identity check is exact, so no tolerance applies. The
 [GGUF guide](gguf.md#consent) has the full record of this revision with the
