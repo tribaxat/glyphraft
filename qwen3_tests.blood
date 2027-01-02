@@ -398,14 +398,24 @@ test "qwen3 refuses a linked shard and reads the regular file in its place" {
 
 test "qwen3 tells a file of the folder by its resolved path" {
     assert is_child("/models","/models/a.json","a.json")
-    // Backslashes. Nothing looks at the start of the path, so no drive is needed here. On
-    // Windows the tests that open a folder resolve real paths with a drive.
-    assert is_child("models","models\\a.json","a.json")
-    // A root that already ends in a backslash, as the root of a drive does.
-    assert is_child("models\\","models\\a.json","a.json")
-    for found in ["modelz\\a.json","models\\b.json","models\\sub\\a.json","models-a.json"] {
-        if is_child("models",found,"a.json") { std.test.fail_msg("accepted $found") }
+    // Windows: a drive, the root of a drive and a path that starts with backslashes.
+    let drive = "C:"
+    assert is_child("${drive}\\models","${drive}\\models\\a.json","a.json")
+    assert is_child("${drive}\\","${drive}\\a.json","a.json")
+    assert is_child("\\\\host\\models","\\\\host\\models\\a.json","a.json")
+    for tail in ["modelz\\a.json","models\\b.json","models\\sub\\a.json","models-a.json"] {
+        if is_child("${drive}\\models","${drive}\\$tail","a.json") { std.test.fail_msg("accepted $tail") }
     }
+    // Elsewhere a backslash belongs to the name, so these are files beside the folder.
+    assert !is_child("/models","/models\\a.json","a.json")
+    assert !is_child("/models\\","/models\\a.json","a.json")
+    // A colon in second place is no drive after a slash.
+    assert !is_child("/:models","/:models\\a.json","a.json")
+    // Genuine children of folders with the same unusual names.
+    assert is_child("/models\\","/models\\/a.json","a.json")
+    assert is_child("/:models","/:models/a.json","a.json")
+    // Neither form of an absolute path: only the slash counts.
+    assert !is_child("models","models\\a.json","a.json")
     assert is_child("/","/a.json","a.json")
     assert is_child("/mod\u{e9}les","/mod\u{e9}les/a.json","a.json")
     // Another folder, also of the same length, a folder below, another name and the folder itself.

@@ -300,15 +300,23 @@ priv fn shard_index(bytes: [u8], wanted: [Weight], total: u64) -> ShardIndex fai
 
 // ---- Links ----
 
-priv fn is_separator(c: u8) -> bool { c == 47 || c == 92 }
+// A resolved path is absolute, so its start tells the host: a drive or a backslash on
+// Windows, a slash elsewhere. Any other start gets the stricter rule without backslashes.
+priv fn is_windows_path(root: str) -> bool {
+    root.len() > 1 && root.byte(0) != 47 && (root.byte(0) == 92 || root.byte(1) == 58)
+}
+
+// A backslash separates names on Windows only. Elsewhere it is an ordinary character of a name.
+priv fn is_separator(c: u8, windows: bool) -> bool { c == 47 || (windows && c == 92) }
 
 // True if the resolved path `found` is `file` directly in the resolved folder `root`.
 priv fn is_child(root: str, found: str, file: str) -> bool {
+    let windows = is_windows_path(root)
     let n = root.len()
     // The root of a drive or file system already ends in a separator.
-    if n > 0 && is_separator(root.byte(n-1)) { n = n-1 }
+    if n > 0 && is_separator(root.byte(n-1),windows) { n = n-1 }
     // The separator at n is checked first, so both slices below start and end at a whole character.
-    if found.len() != n+1+file.len() || !is_separator(found.byte(n)) { return false }
+    if found.len() != n+1+file.len() || !is_separator(found.byte(n),windows) { return false }
     found[0..n] == root[0..n] && found[(n+1)..found.len()] == file
 }
 

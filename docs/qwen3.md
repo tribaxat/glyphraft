@@ -101,6 +101,7 @@ Settings fail with `ConfigError`, damaged shards with `SafetensorsError` and a m
 - Every link is refused, also one that stays inside the folder. A model folder made of links, such as a download cache, must be copied to real files first.
 - The folder itself may be reached through a link.
 - A hard link is an ordinary file of the folder and is not noticed.
+- A backslash separates folders only on Windows, recognized by a resolved folder that starts with a drive or a backslash. Elsewhere it is part of a name, so a link from `/models/config.json` to the file `/models\config.json` is refused.
 - On Windows the file name on disk must have the same case as in the index if the system resolves it to the stored case.
 
 ### Changes while in use
@@ -118,20 +119,24 @@ The tests in [qwen3_tests.blood](../qwen3_tests.blood) generate all inputs and n
 
 - **Sharded fixture.** `qwen3_source()` builds 24 tensors in 3 shards: 2 layers, width 20, 4 query heads, 2 shared heads of width 8, hidden width 24 and 40 tokens. Its 7,652 BF16 values have the bits 0, 1, 2 and so on in file order, 15,304 bytes in total. That formula and the table `qwen3_tiny_table()` identify the fixture. Each tensor is read back from its shard and compared byte by byte.
 - **Refusals.** Missing, repeated, misplaced and unknown tensors, out-of-range offsets, cut and extended files, unsafe paths, irregular shard names, wrong types and wrong shapes, each beside a valid control. The shapes include keys without grouping, a norm over all heads and a transposed projection.
-- **Links.** The package cannot create a symbolic link, so the filesystem layer in [safetensors_files_tests.blood](../safetensors_files_tests.blood) simulates one: the second shard resolves to and opens a file in another folder. That target is a valid shard with one changed byte. The same folder with the regular file is the control. A link made by the operating system is not tested. The comparison of resolved paths is also tested on text alone, with both separators, for the same name in the folder and for other folders and names.
+- **Links.** The package cannot create a symbolic link, so the filesystem layer in [safetensors_files_tests.blood](../safetensors_files_tests.blood) simulates one: the second shard resolves to and opens a file in another folder. That target is a valid shard with one changed byte. The same folder with the regular file is the control. A link made by the operating system is not tested. The comparison of resolved paths is also tested on text alone, with Windows and POSIX paths, for the same name in the folder, for other folders and names, and for a POSIX file beside the folder whose name contains a backslash.
 - **Real dimensions.** Headers for all 398 tensors in 3 shards are built as text, without payload, and pass the same functions with the pinned configuration. The names and shapes come from a separate table in the tests.
 
 The small fixture passes through the private function behind `Qwen3.open`, which takes the expected configuration. The public function accepts the pinned model only, and a test confirms that it refuses the fixture.
 
-### Recorded run
+### Recorded runs
 
-Commit `ea9ef9442e58269d823fedceff006e0c17f0b138`, with the sharded fixture described above and exact comparisons:
+All with the sharded fixture described above and exact comparisons.
 
-| Command | Exit code | Time | Result |
-| --- | ---: | ---: | --- |
-| `pwsh -NoProfile -File build.ps1` | 0 | 85.5 s | 139 tests executed, 139 passed, 0 failed, 0 skipped |
-| The tests this import added, run alone by the project's coordinator | 0 | 5.0 s | 14 tests executed, 14 passed, 0 failed, 0 skipped |
+| Commit | Command | Exit code | Time | Result |
+| --- | --- | ---: | ---: | --- |
+| `375af182a3982542a8c9c5697a47db755661e88d` | `pwsh -NoProfile -File build.ps1` | 0 | 86.4 s | 142 tests executed, 142 passed, 0 failed, 0 skipped |
+| `ea9ef9442e58269d823fedceff006e0c17f0b138` | `pwsh -NoProfile -File build.ps1` | 0 | 85.5 s | 139 tests executed, 139 passed, 0 failed, 0 skipped |
+| `ea9ef9442e58269d823fedceff006e0c17f0b138` | The tests this import added, run alone by the project's coordinator | 0 | 5.0 s | 14 tests executed, 14 passed, 0 failed, 0 skipped |
 
-This run is older than the link check and the check of `architectures`. In that commit a linked shard was followed and a class of another family was ignored, which a review found. The run says nothing about the two checks.
+Reviews found faults that these passing runs did not show:
+
+- In `ea9ef94` a linked shard was followed and a class of another family in `architectures` was ignored. `375af18` has both checks.
+- In `375af18` the link check took a backslash for a separator on every system. On POSIX it therefore accepted a link to a file beside the folder, such as `/models\config.json`. The separator rule [above](#links) and its tests are newer than both commits, so no run in this table covers them.
 
 Not verified: the configuration, tensor names and shapes against the published model files. That needs the files of the model, and no test here downloads them.
