@@ -1,0 +1,469 @@
+namespace glyphraft
+
+// The pinned configuration as text, one setting per line.
+const QWEN3_CONFIG: str = "{\n\"architectures\":[\"Qwen3ForCausalLM\"],\n\"attention_bias\":false,\n\"attention_dropout\":0.0,\n\"bos_token_id\":151643,\n\"eos_token_id\":151645,\n\"head_dim\":128,\n\"hidden_act\":\"silu\",\n\"hidden_size\":2560,\n\"initializer_range\":0.02,\n\"intermediate_size\":9728,\n\"max_position_embeddings\":40960,\n\"max_window_layers\":36,\n\"model_type\":\"qwen3\",\n\"num_attention_heads\":32,\n\"num_hidden_layers\":36,\n\"num_key_value_heads\":8,\n\"rms_norm_eps\":1e-06,\n\"rope_scaling\":null,\n\"rope_theta\":1000000,\n\"sliding_window\":null,\n\"tie_word_embeddings\":true,\n\"torch_dtype\":\"bfloat16\",\n\"transformers_version\":\"4.51.0\",\n\"use_sliding_window\":false,\n\"vocab_size\":151936\n}"
+
+priv fn qwen3_config_outcome(text: str) -> str {
+    try { let _ = Qwen3Config.parse(std.bytes.of_str(text).view_of())?; "ok" } catch {
+        ConfigError.TooLong { .. } => "TooLong", ConfigError.Json { .. } => "Json", ConfigError.NotObject => "NotObject",
+        ConfigError.Duplicate { key } => "Duplicate $key", ConfigError.Missing { key } => "Missing $key",
+        ConfigError.Unknown { key } => "Unknown $key", ConfigError.Unsupported { key } => "Unsupported $key",
+        Qwen3Error.Architecture { model_type, excluded } => "Architecture $model_type $excluded", _ => "other",
+    }
+}
+
+// The pinned configuration with one fragment replaced.
+priv fn qwen3_config_case(from: str, to: str, want: str) needs { std.test.Asserts } {
+    if !QWEN3_CONFIG.contains(from) { std.test.fail_msg("base has no $from") }
+    let got = qwen3_config_outcome(QWEN3_CONFIG.replace(from,to))
+    if got != want { std.test.fail_msg("$from to $to: got $got, want $want") }
+}
+
+test "qwen3 accepts the pinned configuration" {
+    let c = Qwen3Config.parse(std.bytes.of_str(QWEN3_CONFIG).view_of())?
+    assert c == qwen3_4b()
+    assert c.layers == 36 && c.width == 2560 && c.hidden == 9728 && c.positions == 40960 && c.vocab == 151936
+    assert c.heads == 32 && c.groups == 8 && c.head == 128 && c.theta == 1000000 && c.epsilon == 0.000001
+    assert c.begin == 151643 && c.end == 151645
+    // Settings without an effect on predictions may differ or be absent.
+    qwen3_config_case("\"initializer_range\":0.02","\"use_cache\":false","ok")
+    qwen3_config_case("4.51.0","4.52.3","ok")
+}
+
+test "qwen3 names broader architecture families" {
+    qwen3_config_case("\"qwen3\"","\"qwen3_moe\"","Architecture qwen3_moe Excluded.MixtureOfExperts")
+    qwen3_config_case("\"qwen3\"","\"qwen3_next\"","Architecture qwen3_next Excluded.MixtureOfExperts")
+    qwen3_config_case("\"qwen3\"","\"qwen3_vl\"","Architecture qwen3_vl Excluded.Vision")
+    qwen3_config_case("\"qwen3\"","\"qwen3_vl_moe\"","Architecture qwen3_vl_moe Excluded.Vision")
+    qwen3_config_case("\"qwen3\"","\"qwen2\"","Architecture qwen2 Excluded.OtherFamily")
+    qwen3_config_case("\"qwen3\"","\"llama\"","Architecture llama Excluded.OtherFamily")
+    qwen3_config_case("\"qwen3\"","3","Unsupported model_type")
+    // The family is named although an unknown key comes first.
+    let moe = QWEN3_CONFIG.replace("\"qwen3\"","\"qwen3_moe\"").replace("\"architectures\"","\"num_experts\":128,\n\"architectures\"")
+    assert qwen3_config_outcome(moe) == "Architecture qwen3_moe Excluded.MixtureOfExperts"
+    // The same keys under the dense model type are still refused.
+    qwen3_config_case("\"architectures\"","\"num_experts\":128,\n\"architectures\"","Unknown num_experts")
+    qwen3_config_case("\"architectures\"","\"vision_config\":{},\n\"architectures\"","Unknown vision_config")
+}
+
+test "qwen3 refuses every changed setting" {
+    // Another dense size of the same family.
+    qwen3_config_case("\"hidden_size\":2560","\"hidden_size\":4096","Unsupported hidden_size")
+    qwen3_config_case("\"num_hidden_layers\":36","\"num_hidden_layers\":28","Unsupported num_hidden_layers")
+    qwen3_config_case("\"max_window_layers\":36","\"max_window_layers\":28","Unsupported max_window_layers")
+    qwen3_config_case("\"intermediate_size\":9728","\"intermediate_size\":12288","Unsupported intermediate_size")
+    qwen3_config_case("\"num_attention_heads\":32","\"num_attention_heads\":16","Unsupported num_attention_heads")
+    qwen3_config_case("\"num_key_value_heads\":8","\"num_key_value_heads\":32","Unsupported num_key_value_heads")
+    qwen3_config_case("\"head_dim\":128","\"head_dim\":80","Unsupported head_dim")
+    qwen3_config_case("\"max_position_embeddings\":40960","\"max_position_embeddings\":32768","Unsupported max_position_embeddings")
+    qwen3_config_case("\"vocab_size\":151936","\"vocab_size\":151669","Unsupported vocab_size")
+    qwen3_config_case("\"rope_theta\":1000000","\"rope_theta\":10000","Unsupported rope_theta")
+    qwen3_config_case("\"bos_token_id\":151643","\"bos_token_id\":null","Unsupported bos_token_id")
+    qwen3_config_case("\"eos_token_id\":151645","\"eos_token_id\":151643","Unsupported eos_token_id")
+    qwen3_config_case("1e-06","1e-05","Unsupported rms_norm_eps")
+    qwen3_config_case("\"silu\"","\"gelu\"","Unsupported hidden_act")
+    qwen3_config_case("\"bfloat16\"","\"float16\"","Unsupported torch_dtype")
+    qwen3_config_case("\"tie_word_embeddings\":true","\"tie_word_embeddings\":false","Unsupported tie_word_embeddings")
+    qwen3_config_case("\"attention_bias\":false","\"attention_bias\":true","Unsupported attention_bias")
+    qwen3_config_case("\"use_sliding_window\":false","\"use_sliding_window\":true","Unsupported use_sliding_window")
+    qwen3_config_case("\"rope_scaling\":null","\"rope_scaling\":{\"rope_type\":\"yarn\",\"factor\":4.0}","Unsupported rope_scaling")
+    qwen3_config_case("\"sliding_window\":null","\"sliding_window\":4096","Unsupported sliding_window")
+    qwen3_config_case("\"hidden_size\":2560","\"hidden_size\":18446744073709551615","Unsupported hidden_size")
+    qwen3_config_case("\"hidden_size\":2560","\"hidden_size\":\"2560\"","Unsupported hidden_size")
+}
+
+test "qwen3 refuses missing, repeated and malformed settings" {
+    for key in ["model_type","num_hidden_layers","max_window_layers","hidden_size","intermediate_size","num_attention_heads",
+        "num_key_value_heads","head_dim","max_position_embeddings","vocab_size","rope_theta","bos_token_id","eos_token_id",
+        "rms_norm_eps","hidden_act","torch_dtype","tie_word_embeddings","attention_bias","use_sliding_window","rope_scaling",
+        "sliding_window"] {
+        // Renaming the key to an ignored one leaves it missing.
+        qwen3_config_case("\"$key\"","\"use_cache\"","Missing $key")
+    }
+    qwen3_config_case("\"initializer_range\":0.02","\"hidden_size\":2560","Duplicate hidden_size")
+    qwen3_config_case("\"initializer_range\":0.02","\"quantization_config\":{}","Unknown quantization_config")
+    assert qwen3_config_outcome("[]") == "NotObject"
+    assert qwen3_config_outcome("${QWEN3_CONFIG}x") == "Json"
+    assert qwen3_config_outcome("$QWEN3_CONFIG${std.text.repeat(" ",1048576)}") == "TooLong"
+}
+
+// ---- Generated fixture ----
+
+// Tensor names and literal shapes, written out apart from `Qwen3Config.weights` and in
+// another order. A vector has zero columns.
+priv fn qwen3_table(layers: u64, vocab: u64, width: u64, rows: [(str, u64, u64)]) -> Vec<Weight> {
+    let out = Vec.new<Weight>()
+    out.push(weight("model.norm.weight",[width],false))
+    out.push(weight("model.embed_tokens.weight",[vocab,width],false))
+    for i in 0..layers {
+        for r in rows {
+            let name = "model.layers.$i.${r.0}.weight"
+            if r.2 == 0 { out.push(weight(name,[r.1],false)) } else { out.push(weight(name,[r.1,r.2],false)) }
+        }
+    }
+    out
+}
+
+priv fn qwen3_tiny_table() -> Vec<Weight> {
+    qwen3_table(2,40,20,[
+        ("self_attn.q_proj",32,20),("self_attn.k_proj",16,20),("self_attn.v_proj",16,20),("self_attn.o_proj",20,32),
+        ("self_attn.q_norm",8,0),("self_attn.k_norm",8,0),
+        ("mlp.gate_proj",24,20),("mlp.up_proj",24,20),("mlp.down_proj",20,24),
+        ("input_layernorm",20,0),("post_attention_layernorm",20,0)])
+}
+
+priv fn qwen3_full_table() -> Vec<Weight> {
+    qwen3_table(36,151936,2560,[
+        ("self_attn.q_proj",4096,2560),("self_attn.k_proj",1024,2560),("self_attn.v_proj",1024,2560),("self_attn.o_proj",2560,4096),
+        ("self_attn.q_norm",128,0),("self_attn.k_norm",128,0),
+        ("mlp.gate_proj",9728,2560),("mlp.up_proj",9728,2560),("mlp.down_proj",2560,9728),
+        ("input_layernorm",2560,0),("post_attention_layernorm",2560,0)])
+}
+
+// The same structure at a size a test can write: 4 query heads share 2 key and value
+// heads of width 8, and 4*8 differs from the width 20 as it does in the real model.
+priv fn qwen3_tiny() -> Qwen3Config {
+    Qwen3Config {
+        layers: 2, width: 20, hidden: 24, heads: 4, groups: 2, head: 8,
+        positions: 64, vocab: 40, theta: 1000000, epsilon: 0.000001, begin: 38, end: 39
+    }
+}
+
+priv fn qwen3_tiny_config() -> str {
+    QWEN3_CONFIG.replace("\"num_hidden_layers\":36","\"num_hidden_layers\":2").replace("\"max_window_layers\":36","\"max_window_layers\":2")
+        .replace("\"hidden_size\":2560","\"hidden_size\":20").replace("\"intermediate_size\":9728","\"intermediate_size\":24")
+        .replace("\"num_attention_heads\":32","\"num_attention_heads\":4").replace("\"num_key_value_heads\":8","\"num_key_value_heads\":2")
+        .replace("\"head_dim\":128","\"head_dim\":8").replace("40960","64").replace("151936","40").replace("151643","38").replace("151645","39")
+}
+
+// Tensor j of n is in shard j*3/n.
+priv fn qwen3_index(list: [Weight], total: u64) -> str {
+    let out = "{\"metadata\":{\"total_size\":$total},\"weight_map\":{"
+    for j in 0..list.len() {
+        if j > 0 { out.push(",") }
+        let shard = j*3/list.len()+1
+        out.push("\"${list[j].name}\":\"model-0000$shard-of-00003.safetensors\"")
+    }
+    out.push("}}")
+    out
+}
+
+priv struct Qwen3Source { config: str, index: str, shards: Vec<Safetensors> }
+
+// 7,652 BF16 values. Value v of the whole fixture has the bits v, so each one is unique.
+priv fn qwen3_source() -> Qwen3Source {
+    let list = qwen3_tiny_table()
+    let shards = Vec.new<Safetensors>()
+    let v: u64 = 0
+    for s in 0..3 {
+        let entries = Vec.new<Entry>()
+        for j in 0..list.len() {
+            if j*3/list.len() != s { continue }
+            let n: u64 = 1
+            for d in list[j].shape { n = n*d }
+            let data = std.bytes.Bytes.new()
+            for _ in 0..n {
+                data.push_byte((v%256).to_u8())
+                data.push_byte((v/256).to_u8())
+                v = v+1
+            }
+            entries.push(Entry { name: list[j].name.clone(), dtype: .BF16, shape: list[j].shape.clone(), data: std.bytes.Bytes.into_vec(move data) })
+        }
+        shards.push(Safetensors { entries, metadata: Vec.new<Pair>() })
+    }
+    Qwen3Source { config: qwen3_tiny_config(), index: qwen3_index(list,15304), shards }
+}
+
+priv fn shard_path(dir: str, number: u64) -> str { std.path.join(dir,"model-0000$number-of-00003.safetensors") }
+
+priv fn write_qwen3(dir: str, f: Qwen3Source) needs { std.sys.Fs } fails { SafetensorsError, std.sys.IoError } {
+    std.sys.Fs.write(std.path.join(dir,"config.json"),std.bytes.of_str(f.config))?
+    std.sys.Fs.write(std.path.join(dir,"model.safetensors.index.json"),std.bytes.of_str(f.index))?
+    for s in 0..f.shards.len() { std.sys.Fs.write(shard_path(dir,s+1),encode(f.shards[s])?)? }
+}
+
+priv fn qwen3_open_outcome(dir: str) -> str needs { std.sys.Fs } {
+    try { let _ = open_qwen3(dir,qwen3_tiny())?; "ok" } catch {
+        Qwen3Error.Missing { name } => "Missing $name", Qwen3Error.Unknown { name } => "Unknown $name",
+        Qwen3Error.Misplaced { name, file } => "Misplaced $name $file",
+        Qwen3Error.Type { name } => "Type $name", Qwen3Error.Shape { name } => "Shape $name",
+        Qwen3Error.TiedOutput => "TiedOutput", Qwen3Error.TotalSize { .. } => "TotalSize",
+        ConfigError.Unsupported { key } => "Unsupported $key",
+        SafetensorsError.Duplicate { name } => "file Duplicate $name", SafetensorsError.Truncated { .. } => "file Truncated",
+        SafetensorsError.Trailing { .. } => "file Trailing", SafetensorsError.Overlap { .. } => "file Overlap",
+        SafetensorsError.Gap { .. } => "file Gap", SafetensorsError.Limit { .. } => "file Limit",
+        std.sys.IoError { .. } => "io", _ => "other",
+    }
+}
+
+// Writes the whole fixture, so a case never sees the damage of the one before it.
+priv fn qwen3_case(dir: str, label: str, f: Qwen3Source, want: str) needs { std.sys.Fs, std.test.Asserts } fails { SafetensorsError, std.sys.IoError } {
+    write_qwen3(dir,f)?
+    let got = qwen3_open_outcome(dir)
+    if got != want { std.test.fail_msg("$label: got $got, want $want") }
+}
+
+test "qwen3 tensor names and shapes match the written-out tables" {
+    let full = qwen3_full_table()
+    let list = qwen3_4b().weights()
+    assert list.len() == 398 && full.len() == 398
+    for w in list {
+        let k = find_weight(full,w.name) ?? { std.test.fail_msg("extra ${w.name}"); 0 }
+        if full[k] != w { std.test.fail_msg("${w.name} differs") }
+    }
+    // 4,022,468,096 parameters at two bytes each. The token table counts once.
+    assert qwen3_4b().total_size() == 8044936192
+    let small = qwen3_tiny_table()
+    let tiny = qwen3_tiny().weights()
+    assert tiny.len() == 24 && small.len() == 24 && qwen3_tiny().total_size() == 15304
+    for w in tiny {
+        let k = find_weight(small,w.name) ?? { std.test.fail_msg("extra ${w.name}"); 0 }
+        if small[k] != w { std.test.fail_msg("${w.name} differs") }
+    }
+}
+
+test "qwen3 opens a generated sharded folder and reads each tensor from its shard" {
+    provide { std.sys.Host } {
+    let dir = std.r#test.TempDir.with_prefix("glyphraft")?.keep()
+    let f = qwen3_source()
+    write_qwen3(dir,f)?
+    let m = open_qwen3(dir,qwen3_tiny())?
+    assert m.config == qwen3_tiny() && m.files.len() == 3 && m.tensors.len() == 24
+    assert m.files[2] == "model-00003-of-00003.safetensors"
+    let bytes: u64 = 0
+    for k in 0..m.tensors.len() {
+        let e = m.entry(k)?
+        assert e.name == m.tensors[k].name && e.dtype == DType.BF16 && e.shape == m.tensors[k].shape
+        let s = m.placed[k]
+        let i = find_entry(f.shards[s].entries,e.name) ?? { std.test.fail_msg("${e.name} is not in shard $s"); 0 }
+        if e.data != f.shards[s].entries[i].data { std.test.fail_msg("${e.name} has other bytes") }
+        bytes = bytes+e.data.len()
+    }
+    assert bytes == 15304
+    // The public entry point takes the pinned model only.
+    let pinned = try { let _ = Qwen3.open(dir)?; "ok" } catch { ConfigError.Unsupported { .. } => "refused", _ => "other" }
+    assert pinned == "refused"
+    std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+test "qwen3 refuses shards with missing, extra or misplaced tensors" {
+    provide { std.sys.Host } {
+    let dir = std.r#test.TempDir.with_prefix("glyphraft")?.keep()
+    let ok = qwen3_source()
+    qwen3_case(dir,"valid",ok,"ok")?
+    let less = ok.clone()
+    less.shards[2].entries.truncate(7)
+    qwen3_case(dir,"last tensor missing",less,"Missing model.layers.1.post_attention_layernorm.weight")?
+    let more = ok.clone()
+    more.shards[1].entries.push(entry(0,"model.layers.1.mlp.experts.0.up_proj.weight",.BF16,[24,20]))
+    qwen3_case(dir,"expert tensor",more,"Unknown model.layers.1.mlp.experts.0.up_proj.weight")?
+    let head = ok.clone()
+    head.shards[1].entries.push(entry(0,"lm_head.weight",.BF16,[40,20]))
+    qwen3_case(dir,"separate output table",head,"TiedOutput")?
+    // A second copy in another shard, after and before the shard that owns the tensor.
+    let late = ok.clone()
+    late.shards[2].entries.push(ok.shards[0].entries[0].clone())
+    qwen3_case(dir,"copy in a later shard",late,"Misplaced model.norm.weight model-00003-of-00003.safetensors")?
+    let early = ok.clone()
+    early.shards[0].entries.push(ok.shards[2].entries[0].clone())
+    qwen3_case(dir,"copy in an earlier shard",early,"Misplaced model.layers.1.self_attn.o_proj.weight model-00001-of-00003.safetensors")?
+    qwen3_case(dir,"valid again",ok,"ok")?
+    std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+test "qwen3 refuses tensors of another type or shape" {
+    provide { std.sys.Host } {
+    let dir = std.r#test.TempDir.with_prefix("glyphraft")?.keep()
+    let ok = qwen3_source()
+    // F16 has the same size, so only the type gives it away.
+    let half = ok.clone()
+    half.shards[0].entries[1].dtype = .F16
+    qwen3_case(dir,"F16",half,"Type model.embed_tokens.weight")?
+    let flipped = ok.clone()
+    flipped.shards[0].entries[2].shape = [20u64,32].to_vec()
+    qwen3_case(dir,"transposed queries",flipped,"Shape model.layers.0.self_attn.q_proj.weight")?
+    // Keys with a head of their own for every query head.
+    let wide = ok.clone()
+    wide.shards[0].entries[3] = entry(0,"model.layers.0.self_attn.k_proj.weight",.BF16,[32,20])
+    qwen3_case(dir,"ungrouped keys",wide,"Shape model.layers.0.self_attn.k_proj.weight")?
+    // A norm over all query channels instead of one head.
+    let norm = ok.clone()
+    norm.shards[0].entries[6] = entry(0,"model.layers.0.self_attn.q_norm.weight",.BF16,[32])
+    qwen3_case(dir,"norm over all heads",norm,"Shape model.layers.0.self_attn.q_norm.weight")?
+    let column = ok.clone()
+    column.shards[0].entries[0].shape = [20u64,1].to_vec()
+    qwen3_case(dir,"norm of rank two",column,"Shape model.norm.weight")?
+    std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+test "qwen3 refuses damaged shard files and ranges" {
+    provide { std.sys.Host } {
+    let dir = std.r#test.TempDir.with_prefix("glyphraft")?.keep()
+    let ok = qwen3_source()
+    write_qwen3(dir,ok)?
+    let path = shard_path(dir,1)
+    let whole_file = encode(ok.shards[0])?
+    std.sys.Fs.write(path,whole_file.slice(0,whole_file.len()-1))?
+    assert qwen3_open_outcome(dir) == "file Truncated"
+    let long = whole_file.clone()
+    long.push(0)
+    std.sys.Fs.write(path,long)?
+    assert qwen3_open_outcome(dir) == "file Trailing"
+    let norm = "\"model.norm.weight\":"
+    std.sys.Fs.write(path,file("{$norm${info("BF16","[20]","0","40")},$norm${info("BF16","[20]","40","80")}}",80))?
+    assert qwen3_open_outcome(dir) == "file Duplicate model.norm.weight"
+    std.sys.Fs.write(path,file("{$norm${info("BF16","[20]","40","80")}}",80))?
+    assert qwen3_open_outcome(dir) == "file Gap"
+    std.sys.Fs.write(path,file("{$norm${info("BF16","[20]","0","40")},\"b\":${info("BF16","[20]","20","60")}}",60))?
+    assert qwen3_open_outcome(dir) == "file Overlap"
+    // The header claims bytes past the end of the file, then past every limit.
+    std.sys.Fs.write(path,file("{$norm${info("BF16","[20]","0","40")}}",8))?
+    assert qwen3_open_outcome(dir) == "file Truncated"
+    std.sys.Fs.write(path,file("{$norm${info("BF16","[20]","18446744073709551575","18446744073709551615")}}",40))?
+    assert qwen3_open_outcome(dir) == "file Limit"
+    std.sys.Fs.write(path,whole_file)?
+    assert qwen3_open_outcome(dir) == "ok"
+    std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+test "qwen3 checks the configuration and the index before it opens a shard" {
+    provide { std.sys.Host } {
+    let dir = std.r#test.TempDir.with_prefix("glyphraft")?.keep()
+    assert qwen3_open_outcome(dir) == "io"
+    let f = qwen3_source()
+    f.shards = Vec.new<Safetensors>()
+    // No shard exists. Only the last case gets far enough to look for one.
+    qwen3_case(dir,"configuration",Qwen3Source { config: f.config.replace("\"silu\"","\"gelu\""), ..f.clone() },"Unsupported hidden_act")?
+    qwen3_case(dir,"total size",Qwen3Source { index: f.index.replace("15304","15302"), ..f.clone() },"TotalSize")?
+    qwen3_case(dir,"no shard",f,"io")?
+    std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+// ---- Shard index ----
+
+priv fn qwen3_kind(e: Qwen3Error) -> str {
+    match e {
+        .Architecture { .. } => "Architecture", .IndexTooLong { .. } => "IndexTooLong", .IndexJson { .. } => "IndexJson",
+        .IndexNotObject => "IndexNotObject", .IndexField { key } => "IndexField $key",
+        .TotalSize { expected, actual } => "TotalSize $expected $actual",
+        .UnsafePath { .. } => "UnsafePath", .ShardName { file: name } => "ShardName $name",
+        .Duplicate { name } => "Duplicate $name", .Missing { name } => "Missing $name", .Unknown { name } => "Unknown $name",
+        .Misplaced { name, .. } => "Misplaced $name", .Type { name } => "Type $name", .Shape { name } => "Shape $name",
+        .TiedOutput => "TiedOutput",
+    }
+}
+
+priv fn qwen3_index_outcome(text: str) -> str {
+    let c = qwen3_tiny()
+    try { let _ = shard_index(std.bytes.of_str(text).view_of(),c.weights(),c.total_size())?; "ok" } catch { e => qwen3_kind(e) }
+}
+
+// The valid index with one fragment replaced.
+priv fn qwen3_index_case(from: str, to: str, want: str) needs { std.test.Asserts } {
+    let base = qwen3_index(qwen3_tiny_table(),15304)
+    if !base.contains(from) { std.test.fail_msg("index has no $from") }
+    let got = qwen3_index_outcome(base.replace(from,to))
+    if got != want { std.test.fail_msg("$from to $to: got $got, want $want") }
+}
+
+const QWEN3_NORM: str = "\"model.norm.weight\":\"model-00001-of-00003.safetensors\""
+
+test "qwen3 index tensors are exactly those of the model" {
+    qwen3_index_case("{\"metadata\"","{\"metadata\"","ok")
+    qwen3_index_case("$QWEN3_NORM,","","Missing model.norm.weight")
+    qwen3_index_case("$QWEN3_NORM,","$QWEN3_NORM,$QWEN3_NORM,","Duplicate model.norm.weight")
+    // A repeat that appears only after unescaping, and one that names another shard.
+    qwen3_index_case("$QWEN3_NORM,","$QWEN3_NORM,\"model.nor\\u006d.weight\":\"model-00002-of-00003.safetensors\",","Duplicate model.norm.weight")
+    qwen3_index_case("model.layers.1.mlp.up_proj.weight","model.layers.2.mlp.up_proj.weight","Unknown model.layers.2.mlp.up_proj.weight")
+    qwen3_index_case("$QWEN3_NORM,","$QWEN3_NORM,\"model.visual.proj.weight\":\"model-00001-of-00003.safetensors\",","Unknown model.visual.proj.weight")
+    qwen3_index_case("$QWEN3_NORM,","$QWEN3_NORM,\"lm_head.weight\":\"model-00001-of-00003.safetensors\",","TiedOutput")
+}
+
+test "qwen3 index refuses unsafe and irregular shard paths" {
+    // The JSON text of each path. A backslash is escaped once for JSON.
+    for path in ["../model-00001-of-00003.safetensors","/model-00001-of-00003.safetensors","sub/model-00001-of-00003.safetensors",
+        "..\\\\model-00001-of-00003.safetensors","C:model-00001-of-00003.safetensors","model-00001-of-00003.safetensors:x",
+        "..","",".hidden","a..b","model-00001-of-00003.safetensors\\u0000","model 1.safetensors","\\u00e9.safetensors"] {
+        qwen3_index_case(QWEN3_NORM,"\"model.norm.weight\":\"$path\"","UnsafePath")
+    }
+    qwen3_index_case(QWEN3_NORM,"\"model.norm.weight\":\"consolidated.safetensors\"","ShardName consolidated.safetensors")
+    // Two of three shards named, a fourth of three, and a count that does not fit.
+    qwen3_index_case("model-00003-of","model-00002-of","ShardName model-00001-of-00003.safetensors")
+    qwen3_index_case(QWEN3_NORM,"\"model.norm.weight\":\"model-00004-of-00003.safetensors\"","ShardName model-00001-of-00003.safetensors")
+    qwen3_index_case("of-00003","of-00004","ShardName model-00001-of-00004.safetensors")
+}
+
+test "qwen3 index refuses a wrong total and malformed fields" {
+    qwen3_index_case("15304","15302","TotalSize 15304 15302")
+    qwen3_index_case("15304","18446744073709551615","TotalSize 15304 18446744073709551615")
+    qwen3_index_case("15304","\"15304\"","IndexField total_size")
+    qwen3_index_case("15304","-1","IndexField total_size")
+    qwen3_index_case("\"total_size\":15304","","IndexField total_size")
+    qwen3_index_case("\"total_size\":15304","\"total_size\":15304,\"total_size\":15304","IndexField total_size")
+    qwen3_index_case("\"total_size\":15304","\"total_size\":15304,\"format\":\"pt\"","IndexField format")
+    qwen3_index_case("\"metadata\":{\"total_size\":15304},","","IndexField metadata")
+    qwen3_index_case("\"metadata\"","\"extra\"","IndexField extra")
+    qwen3_index_case("{\"metadata\"","{\"weight_map\":{},\"metadata\"","IndexField weight_map")
+    qwen3_index_case(QWEN3_NORM,"\"model.norm.weight\":1","IndexField model.norm.weight")
+    qwen3_index_case(QWEN3_NORM,"\"model.norm.weight\":[[]]","IndexJson")
+    assert qwen3_index_outcome("{\"metadata\":{\"total_size\":15304}}") == "IndexField weight_map"
+    assert qwen3_index_outcome("{\"metadata\":{\"total_size\":15304},\"weight_map\":[]}") == "IndexField weight_map"
+    assert qwen3_index_outcome("[]") == "IndexNotObject"
+    assert qwen3_index_outcome("") == "IndexJson"
+    let base = qwen3_index(qwen3_tiny_table(),15304)
+    assert qwen3_index_outcome("$base${std.text.repeat(" ",1048576-base.len())}") == "ok"
+    assert qwen3_index_outcome("$base${std.text.repeat(" ",1048577-base.len())}") == "IndexTooLong"
+}
+
+// ---- Real dimensions ----
+
+// The header text of one of three shards with consecutive ranges. No payload exists.
+priv fn qwen3_header(list: [Weight], shard: u64) -> str {
+    let out = "{".clone()
+    let at: u64 = 0
+    for j in 0..list.len() {
+        if j*3/list.len() != shard { continue }
+        let n: u64 = 2
+        let dims = std.bytes.Bytes.new()
+        for i in 0..list[j].shape.len() {
+            if i > 0 { dims.push_str(",") }
+            dims.push_u64(list[j].shape[i])
+            n = n*list[j].shape[i]
+        }
+        let shape = "[${dims.to_str() ?? ""}]"
+        if at > 0 { out.push(",") }
+        let end = at+n
+        out.push("\"${list[j].name}\":${info("BF16",shape,"$at","$end")}")
+        at = end
+    }
+    out.push("}")
+    out
+}
+
+test "qwen3 inventory holds at the real dimensions without any payload" {
+    let c = qwen3_4b()
+    let wanted = c.weights()
+    let list = qwen3_full_table()
+    let map = shard_index(std.bytes.of_str(qwen3_index(list,8044936192)).view_of(),wanted,c.total_size())?
+    let count: u64 = 0
+    let bytes: u64 = 0
+    for s in 0..3 {
+        let l = layout(std.bytes.of_str(qwen3_header(list,s)).view_of(),MAX_FILE_DATA)?
+        let found = check_shard(l.raws,s,map.files[s],wanted,map.placed)?
+        count = count+found.len()
+        bytes = bytes+l.end
+    }
+    assert count == 398 && bytes == 8044936192
+    // One key projection without grouping changes the verdict of its shard.
+    let bad = list.clone()
+    let k = find_weight(bad,"model.layers.0.self_attn.k_proj.weight") ?? 0
+    bad[k].shape = [4096u64,2560].to_vec()
+    let l = layout(std.bytes.of_str(qwen3_header(bad,0)).view_of(),MAX_FILE_DATA)?
+    let r = try { let _ = check_shard(l.raws,0,map.files[0],wanted,map.placed)?; "ok" } catch { e => qwen3_kind(e) }
+    assert r == "Shape model.layers.0.self_attn.k_proj.weight"
+}

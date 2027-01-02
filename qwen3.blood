@@ -1,0 +1,336 @@
+namespace glyphraft
+
+// Local import of one pinned dense text model, Qwen3-4B, up to the checked tensor
+// inventory of its shards. Rules, limits and errors: docs/qwen3.md.
+const MAX_SHARD_INDEX: u64 = 1048576
+
+// Why a `model_type` other than "qwen3" is outside this import.
+@derive(Copy, Eq, Show)
+enum Excluded { MixtureOfExperts, Vision, OtherFamily }
+
+@derive(Eq, Show)
+enum Qwen3Error {
+    Architecture { model_type: str, excluded: Excluded },
+    IndexTooLong { length: u64 },
+    IndexJson { at: u64 },
+    IndexNotObject,
+    // A missing, repeated, unknown or mistyped field of the shard index.
+    IndexField { key: str },
+    TotalSize { expected: u64, actual: u64 },
+    UnsafePath { file: str },
+    ShardName { file: str },
+    Duplicate { name: str },
+    Missing { name: str },
+    Unknown { name: str },
+    // `file` holds a tensor that the index places in another shard.
+    Misplaced { name: str, file: str },
+    Type { name: str },
+    Shape { name: str },
+    // A separate output table. The model reuses the token table.
+    TiedOutput
+}
+
+// `heads` query heads share `groups` key and value heads, each `head` wide.
+// `head` is its own setting: heads*head is 4096 in Qwen3-4B, not the width 2560.
+@derive(Copy, Eq, Show)
+struct Qwen3Config {
+    layers: u64, width: u64, hidden: u64, heads: u64, groups: u64, head: u64,
+    positions: u64, vocab: u64, theta: u64, epsilon: f32, begin: u64, end: u64
+}
+
+// The only configuration that is accepted.
+fn qwen3_4b() -> Qwen3Config {
+    Qwen3Config {
+        layers: 36, width: 2560, hidden: 9728, heads: 32, groups: 8, head: 128,
+        positions: 40960, vocab: 151936, theta: 1000000, epsilon: 0.000001, begin: 151643, end: 151645
+    }
+}
+
+// ---- Configuration ----
+
+// Training, bookkeeping and cache settings. Class heads named in `architectures`
+// bring their own tensors, which the inventory refuses.
+priv fn qwen3_ignored(key: str) -> bool {
+    for k in ["architectures","attention_dropout","initializer_range","transformers_version","use_cache"] {
+        if k == key { return true }
+    }
+    false
+}
+
+priv fn excluded_by(model_type: str) -> Excluded {
+    if model_type.contains("_vl") || model_type.contains("omni") { return Excluded.Vision }
+    if model_type.contains("moe") || model_type == "qwen3_next" { return Excluded.MixtureOfExperts }
+    Excluded.OtherFamily
+}
+
+priv fn repeated(keys: [str]) -> Option<str> {
+    let sorted = Vec.new<str>()
+    for k in keys { sorted.push(k.clone()) }
+    sorted.sort()
+    for i in 1..sorted.len() {
+        if sorted[i] == sorted[i-1] { return .Some(sorted[i].clone()) }
+    }
+    .None
+}
+
+priv fn exactly(v: std.json.DocNode, key: str, want: u64) fails { ConfigError } {
+    let got = whole(v,key)?
+    require(got == want,key)?
+}
+
+// Accepts config.json only if every setting equals `want`. The family is judged
+// first, so a broader model is named as such and not by its first unknown key.
+priv fn check_qwen3_config(bytes: [u8], want: Qwen3Config) fails { ConfigError, Qwen3Error } {
+    if bytes.len() > MAX_CONFIG { fail ConfigError.TooLong { length: bytes.len() } }
+    let doc = try { std.json.Doc.parse_bytes_with(bytes,std.json.ParseOptions { max_depth: 16, surrogates: .Reject })? } catch {
+        std.json.Bad { at, .. } => fail ConfigError.Json { at }
+    }
+    let root = doc.root()
+    if !root.is_object() { fail ConfigError.NotObject }
+    let keys = Vec.new<str>()
+    let names = root.fields()
+    while names.next(root) is .Some(f) {
+        let key = f.key_str()
+        if key == "model_type" {
+            let found = f.value.as_str() ?? { fail ConfigError.Unsupported { key } }
+            if found != "qwen3" { fail Qwen3Error.Architecture { model_type: found.clone(), excluded: excluded_by(found) } }
+        }
+        keys.push(key)
+    }
+    if repeated(keys) is .Some(key) { fail ConfigError.Duplicate { key: key.clone() } }
+    let fields = root.fields()
+    while fields.next(root) is .Some(f) {
+        let key = f.key_str()
+        let v = f.value
+        if key == "num_hidden_layers" || key == "max_window_layers" { exactly(v,key,want.layers)? }
+        else if key == "hidden_size" { exactly(v,key,want.width)? }
+        else if key == "intermediate_size" { exactly(v,key,want.hidden)? }
+        else if key == "num_attention_heads" { exactly(v,key,want.heads)? }
+        else if key == "num_key_value_heads" { exactly(v,key,want.groups)? }
+        else if key == "head_dim" { exactly(v,key,want.head)? }
+        else if key == "max_position_embeddings" { exactly(v,key,want.positions)? }
+        else if key == "vocab_size" { exactly(v,key,want.vocab)? }
+        else if key == "rope_theta" { exactly(v,key,want.theta)? }
+        else if key == "bos_token_id" { exactly(v,key,want.begin)? }
+        else if key == "eos_token_id" { exactly(v,key,want.end)? }
+        else if key == "rms_norm_eps" { require((v.as_f64() ?? 0.0).to_f32() == want.epsilon,key)? }
+        else if key == "hidden_act" { require((v.as_str() ?? "") == "silu",key)? }
+        else if key == "torch_dtype" { require((v.as_str() ?? "") == "bfloat16",key)? }
+        else if key == "tie_word_embeddings" { require(v.as_bool() ?? false,key)? }
+        else if key == "attention_bias" || key == "use_sliding_window" { require(!(v.as_bool() ?? true),key)? }
+        else if key == "rope_scaling" || key == "sliding_window" { require(v.is_null(),key)? }
+        else if key != "model_type" && !qwen3_ignored(key) { fail ConfigError.Unknown { key } }
+    }
+    for k in ["model_type","num_hidden_layers","max_window_layers","hidden_size","intermediate_size","num_attention_heads",
+        "num_key_value_heads","head_dim","max_position_embeddings","vocab_size","rope_theta","bos_token_id","eos_token_id",
+        "rms_norm_eps","hidden_act","torch_dtype","tie_word_embeddings","attention_bias","use_sliding_window","rope_scaling",
+        "sliding_window"] {
+        if !keys.contains(k) { fail ConfigError.Missing { key: k.clone() } }
+    }
+}
+
+fn Qwen3Config.parse(bytes: [u8]) -> Qwen3Config fails { ConfigError, Qwen3Error } {
+    let c = qwen3_4b()
+    check_qwen3_config(bytes,c)?
+    c
+}
+
+// Every tensor of the model. Matrices are stored as [outputs, inputs], so none is
+// swapped. The token table is also the output projection and appears once.
+fn Qwen3Config.weights(c: Qwen3Config) -> Vec<Weight> {
+    let w = c.width
+    let queries = c.heads*c.head
+    let shared = c.groups*c.head
+    let out = Vec.new<Weight>()
+    out.push(weight("model.embed_tokens.weight",[c.vocab,w],false))
+    for i in 0..c.layers {
+        out.push(weight("model.layers.$i.input_layernorm.weight",[w],false))
+        out.push(weight("model.layers.$i.self_attn.q_proj.weight",[queries,w],false))
+        out.push(weight("model.layers.$i.self_attn.k_proj.weight",[shared,w],false))
+        out.push(weight("model.layers.$i.self_attn.v_proj.weight",[shared,w],false))
+        out.push(weight("model.layers.$i.self_attn.o_proj.weight",[w,queries],false))
+        // One gain per channel of a head, used by every head.
+        out.push(weight("model.layers.$i.self_attn.q_norm.weight",[c.head],false))
+        out.push(weight("model.layers.$i.self_attn.k_norm.weight",[c.head],false))
+        out.push(weight("model.layers.$i.post_attention_layernorm.weight",[w],false))
+        out.push(weight("model.layers.$i.mlp.gate_proj.weight",[c.hidden,w],false))
+        out.push(weight("model.layers.$i.mlp.up_proj.weight",[c.hidden,w],false))
+        out.push(weight("model.layers.$i.mlp.down_proj.weight",[w,c.hidden],false))
+    }
+    out.push(weight("model.norm.weight",[w],false))
+    out
+}
+
+// Payload bytes of all tensors at two bytes per BF16 value.
+fn Qwen3Config.total_size(c: Qwen3Config) -> u64 {
+    let total: u64 = 0
+    for w in c.weights() {
+        let n: u64 = 2
+        for d in w.shape { n = n*d }
+        total = total+n
+    }
+    total
+}
+
+// ---- Shard index ----
+
+priv fn find_weight(wanted: [Weight], name: str) -> Option<u64> {
+    for k in 0..wanted.len() {
+        if wanted[k].name == name { return .Some(k) }
+    }
+    .None
+}
+
+priv fn unexpected(name: str) -> Qwen3Error {
+    if name == "lm_head.weight" { Qwen3Error.TiedOutput } else { Qwen3Error.Unknown { name: name.clone() } }
+}
+
+// A plain file name: no separator, drive, stream, parent or hidden name.
+priv fn is_plain(file: str) -> bool {
+    if file.len() == 0 || file.byte(0) == 46 || file.contains("..") { return false }
+    for i in 0..file.len() {
+        let c = file.byte(i)
+        let letter = (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+        if !letter && !(c >= 48 && c <= 57) && c != 45 && c != 46 && c != 95 { return false }
+    }
+    true
+}
+
+// A shard number with five digits.
+priv fn five_digits(n: u64) -> str {
+    let s = "$n"
+    while s.len() < 5 { s = "0$s" }
+    s
+}
+
+// `files` are the shards in order and `placed[k]` is the shard of wanted tensor k.
+priv struct ShardIndex { files: Vec<str>, placed: Vec<u64> }
+
+// Checks the whole index before any shard is opened: the tensors are exactly
+// `wanted`, the shards exactly 1 to N of N, and the size is `total` bytes.
+priv fn shard_index(bytes: [u8], wanted: [Weight], total: u64) -> ShardIndex fails { Qwen3Error } {
+    if bytes.len() > MAX_SHARD_INDEX { fail Qwen3Error.IndexTooLong { length: bytes.len() } }
+    let doc = try { std.json.Doc.parse_bytes_with(bytes,std.json.ParseOptions { max_depth: 2, surrogates: .Reject })? } catch {
+        std.json.Bad { at, .. } => fail Qwen3Error.IndexJson { at }
+    }
+    let root = doc.root()
+    if !root.is_object() { fail Qwen3Error.IndexNotObject }
+    let keys = Vec.new<str>()
+    let size: Option<u64> = .None
+    let names = Vec.new<str>()
+    let files = Vec.new<str>()
+    let fields = root.fields()
+    while fields.next(root) is .Some(f) {
+        let key = f.key_str()
+        let v = f.value
+        if (key != "metadata" && key != "weight_map") || !v.is_object() || keys.contains(key) { fail Qwen3Error.IndexField { key } }
+        let inner = v.fields()
+        while inner.next(v) is .Some(x) {
+            let name = x.key_str()
+            if key == "metadata" {
+                if name != "total_size" || size.is_some() { fail Qwen3Error.IndexField { key: name } }
+                let n = x.value.as_u64() ?? { fail Qwen3Error.IndexField { key: name } }
+                size = .Some(n)
+            } else {
+                let file = x.value.as_str() ?? { fail Qwen3Error.IndexField { key: name } }
+                files.push(file.clone())
+                names.push(name)
+            }
+        }
+        keys.push(key)
+    }
+    for k in ["metadata","weight_map"] {
+        if !keys.contains(k) { fail Qwen3Error.IndexField { key: k.clone() } }
+    }
+    let actual = size ?? { fail Qwen3Error.IndexField { key: "total_size" } }
+    for file in files {
+        if !is_plain(file) { fail Qwen3Error.UnsafePath { file: file.clone() } }
+    }
+    if repeated(names) is .Some(name) { fail Qwen3Error.Duplicate { name: name.clone() } }
+    let from = Vec.filled<u64>(wanted.len(),UNSET)
+    for i in 0..names.len() {
+        let k = find_weight(wanted,names[i]) ?? { fail unexpected(names[i]) }
+        from[k] = i
+    }
+    for k in 0..wanted.len() {
+        if from[k] == UNSET { fail Qwen3Error.Missing { name: wanted[k].name.clone() } }
+    }
+    if actual != total { fail Qwen3Error.TotalSize { expected: total, actual } }
+    let sorted = files.clone()
+    sorted.sort()
+    let shards = Vec.new<str>()
+    for i in 0..sorted.len() {
+        if i == 0 || sorted[i] != sorted[i-1] { shards.push(sorted[i].clone()) }
+    }
+    for i in 0..shards.len() {
+        let want = "model-${five_digits(i+1)}-of-${five_digits(shards.len())}.safetensors"
+        if shards[i] != want { fail Qwen3Error.ShardName { file: shards[i].clone() } }
+    }
+    let placed = Vec.filled<u64>(wanted.len(),0)
+    for k in 0..wanted.len() {
+        for s in 0..shards.len() {
+            if files[from[k]] == shards[s] { placed[k] = s }
+        }
+    }
+    ShardIndex { files: shards, placed }
+}
+
+// ---- Inventory ----
+
+// The checked header of shard `s` holds exactly the tensors that the index places
+// there, each in BF16 with its shape. Returns the wanted tensor of each slot.
+priv fn check_shard(slots: [Raw], s: u64, file: str, wanted: [Weight], placed: [u64]) -> Vec<u64> fails { Qwen3Error } {
+    let at = Vec.with_capacity<u64>(slots.len())
+    let seen = Vec.filled<bool>(wanted.len(),false)
+    for i in 0..slots.len() {
+        let r: view Raw = slots[i]
+        let k = find_weight(wanted,r.name) ?? { fail unexpected(r.name) }
+        if placed[k] != s { fail Qwen3Error.Misplaced { name: r.name.clone(), file: file.clone() } }
+        if r.dtype != .BF16 { fail Qwen3Error.Type { name: r.name.clone() } }
+        if r.shape != wanted[k].shape { fail Qwen3Error.Shape { name: r.name.clone() } }
+        seen[k] = true
+        at.push(k)
+    }
+    for k in 0..wanted.len() {
+        if placed[k] == s && !seen[k] { fail Qwen3Error.Missing { name: wanted[k].name.clone() } }
+    }
+    at
+}
+
+// The checked inventory of a local folder. No weight has been read. Tensor k is
+// `tensors[k]`, in slot `slots[k]` of `indexes[placed[k]]`.
+struct Qwen3 {
+    config: Qwen3Config, dir: str, tensors: Vec<Weight>, files: Vec<str>,
+    indexes: Vec<Index>, placed: Vec<u64>, slots: Vec<u64>
+}
+
+priv fn open_qwen3(dir: str, want: Qwen3Config) -> Qwen3 needs { std.sys.Fs }
+    fails { ConfigError, Qwen3Error, SafetensorsError, std.sys.IoError } {
+    let config = std.sys.Fs.read_regular_bounded(std.path.join(dir,"config.json"),MAX_CONFIG)?
+    check_qwen3_config(config.view_of(),want)?
+    let text = std.sys.Fs.read_regular_bounded(std.path.join(dir,"model.safetensors.index.json"),MAX_SHARD_INDEX)?
+    let wanted = want.weights()
+    let map = shard_index(text.view_of(),wanted,want.total_size())?
+    let indexes = Vec.new<Index>()
+    let slots = Vec.filled<u64>(wanted.len(),UNSET)
+    for s in 0..map.files.len() {
+        let ix = open_index(std.path.join(dir,map.files[s]))?
+        let found = check_shard(ix.slots,s,map.files[s],wanted,map.placed)?
+        for i in 0..found.len() { slots[found[i]] = i }
+        indexes.push(ix)
+    }
+    Qwen3 { config: want, dir: dir.clone(), tensors: wanted, files: map.files, indexes, placed: map.placed, slots }
+}
+
+// Reads config.json, model.safetensors.index.json and the header of each shard the
+// index names. No other file is opened and no payload byte is read.
+fn Qwen3.open(dir: str) -> Qwen3 needs { std.sys.Fs }
+    fails { ConfigError, Qwen3Error, SafetensorsError, std.sys.IoError } {
+    open_qwen3(dir,qwen3_4b())?
+}
+
+// Tensor `k` of `m.tensors`, read alone as BF16 bytes. The rules of `Index.entry` apply.
+fn Qwen3.entry(m: Qwen3, k: u64) -> Entry needs { std.sys.Fs } fails { SafetensorsError, std.sys.IoError } {
+    let s = m.placed[k]
+    m.indexes[s].entry(std.path.join(m.dir,m.files[s]),m.slots[k])?
+}

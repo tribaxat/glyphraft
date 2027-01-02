@@ -1,0 +1,108 @@
+# Qwen3-4B import
+
+`Qwen3.open` checks a local folder that holds the dense text model Qwen3-4B in sharded safetensors files. It returns an inventory: the place of every tensor, with its name, type and shape confirmed. `Qwen3.entry` then reads one tensor at a time. Files are untrusted data, and nothing in them is executed.
+
+```blood
+let m = glyphraft.Qwen3.open("path/to/qwen3-4b")?
+let table = m.entry(0)?   // model.embed_tokens.weight as BF16 bytes
+```
+
+## What works
+
+| Area | Supported | Refused or missing |
+| --- | --- | --- |
+| Model | The one configuration below | Every other size and family, including mixture-of-experts and vision models |
+| Files | `config.json`, `model.safetensors.index.json` and the shards it names | An unsharded `model.safetensors`. Any other file is never opened, also an extra shard that the index does not name |
+| Weights | BF16, returned as stored | F16, F32 and quantized weights. BF16 is not converted to F32 |
+| Use | Checking and reading tensors | Tokenizer, inference and training. The pinned BloodTorch v0.6.2 has no runtime for this model |
+
+General Qwen support ([#5](https://github.com/tribaxat/glyphraft/issues/5)) stays closed. This import belongs to [#21](https://github.com/tribaxat/glyphraft/issues/21).
+
+## Configuration
+
+`qwen3_4b()` in `qwen3.blood` is the pinned configuration. Each setting must be present with exactly this value.
+
+| Key | Value | Key | Value |
+| --- | --- | --- | --- |
+| `model_type` | `qwen3` | `rms_norm_eps` | 1e-6, compared as F32 |
+| `num_hidden_layers`, `max_window_layers` | 36 | `rope_theta` | 1000000, as an integer |
+| `hidden_size` | 2560 | `hidden_act` | `silu` |
+| `intermediate_size` | 9728 | `torch_dtype` | `bfloat16` |
+| `num_attention_heads` | 32 | `tie_word_embeddings` | `true` |
+| `num_key_value_heads` | 8 | `attention_bias`, `use_sliding_window` | `false` |
+| `head_dim` | 128 | `rope_scaling`, `sliding_window` | `null` |
+| `max_position_embeddings` | 40960 | `bos_token_id` | 151643 |
+| `vocab_size` | 151936 | `eos_token_id` | 151645 |
+
+`architectures`, `attention_dropout`, `initializer_range`, `transformers_version` and `use_cache` are ignored. Any other key fails with `Unknown`, for example `num_experts` or `vision_config` under the dense `model_type`.
+
+The family is judged before all other settings. A different `model_type` fails with `Architecture`, which carries the type and the reason:
+
+| Reason | `model_type` |
+| --- | --- |
+| `Vision` | Contains `_vl` or `omni` |
+| `MixtureOfExperts` | Contains `moe`, or is `qwen3_next` |
+| `OtherFamily` | Anything else, such as `qwen2` or `llama` |
+
+The tests hold the same values as text. They show that the parser enforces the table, not that the table equals a published file. Compare it with the `config.json` of the model you use.
+
+## Tensors
+
+The model has 398 tensors. Matrices are stored as [outputs, inputs], the order BloodTorch uses for its own weights, so none is transposed.
+
+| Tensor | Shape | Note |
+| --- | --- | --- |
+| `model.embed_tokens.weight` | [151936, 2560] | Also the output projection |
+| `model.layers.N.self_attn.q_proj.weight` | [4096, 2560] | 32 heads of 128 channels |
+| `model.layers.N.self_attn.k_proj.weight`, `v_proj.weight` | [1024, 2560] | 8 heads, each shared by 4 query heads |
+| `model.layers.N.self_attn.o_proj.weight` | [2560, 4096] | |
+| `model.layers.N.self_attn.q_norm.weight`, `k_norm.weight` | [128] | One gain per channel of a head, the same for all heads |
+| `model.layers.N.mlp.gate_proj.weight`, `up_proj.weight` | [9728, 2560] | |
+| `model.layers.N.mlp.down_proj.weight` | [2560, 9728] | |
+| `model.layers.N.input_layernorm.weight`, `post_attention_layernorm.weight` | [2560] | |
+| `model.norm.weight` | [2560] | |
+
+The shapes give 4,022,468,096 parameters and 8,044,936,192 bytes. The token table counts once. A `lm_head.weight` is refused with `TiedOutput` even if it is a copy, because checking that would mean reading both tables.
+
+## Order of the checks
+
+Every step finishes before the next one starts. Payload memory is allocated only by `Qwen3.entry`.
+
+1. `config.json`, at most 1 MiB and 16 levels deep.
+2. `model.safetensors.index.json`, at most 1 MiB and 2 levels deep. It has exactly `metadata` with `total_size` and `weight_map`.
+3. Each path is a plain file name of ASCII letters, digits, `-`, `_` and `.`. Separators, drives, streams, `..` and a leading dot fail with `UnsafePath`.
+4. The names are exactly the 398 tensors, once each, and `total_size` is the sum from the shapes.
+5. The shards are `model-0000I-of-0000N.safetensors` with every I from 1 to N, otherwise `ShardName`.
+6. For each shard, the [safetensors rules](safetensors.md#validation-order): ranges without gap or overlap that end exactly at the end of the file, at most 16 GiB for each file and 4 GiB for each tensor.
+7. Each shard holds exactly the tensors that the index places there, in BF16 and with the shapes above.
+
+| Error | Cause |
+| --- | --- |
+| `Architecture` | Another model family |
+| `IndexTooLong`, `IndexJson`, `IndexNotObject` | The index is too large or no JSON object |
+| `IndexField` | A missing, repeated, unknown or mistyped field of the index |
+| `UnsafePath`, `ShardName` | A path outside the folder or an irregular set of shards |
+| `TotalSize` | `total_size` differs from the size of the model |
+| `Missing`, `Unknown` | A tensor is absent from the index or its shard, or is not part of the model |
+| `Duplicate` | The index names a tensor twice |
+| `Misplaced` | A shard holds a tensor that the index places in another one. A second copy in another shard ends here |
+| `Type`, `Shape`, `TiedOutput` | The tensor does not fit the model |
+
+Settings fail with `ConfigError`, damaged shards with `SafetensorsError` and a missing file with `IoError`. A tensor twice in one shard is a `Duplicate` of `SafetensorsError`.
+
+A link with a valid shard name is followed, so choose a folder you trust to hold only model files. The files must not change while the inventory is in use. `Qwen3.entry` refuses a shard whose size changed and does not notice other changes, see [streaming](safetensors.md#streaming). It does not search for NaN or infinite values.
+
+## Verification
+
+```powershell
+pwsh -NoProfile -File build.ps1          # all tests, no Python
+.tools\bin\blood.exe test -k qwen3       # these tests, after the session setup in AGENTS.md
+```
+
+The tests in [qwen3_tests.blood](../qwen3_tests.blood) generate all inputs and need no download, Python or PyTorch. Every check is exact, so no tolerance applies.
+
+- **Sharded fixture.** `qwen3_source()` builds 24 tensors in 3 shards: 2 layers, width 20, 4 query heads, 2 shared heads of width 8, hidden width 24 and 40 tokens. Its 7,652 BF16 values have the bits 0, 1, 2 and so on in file order, 15,304 bytes in total. That formula and the table `qwen3_tiny_table()` identify the fixture. Each tensor is read back from its shard and compared byte by byte.
+- **Refusals.** Missing, repeated, misplaced and unknown tensors, out-of-range offsets, cut and extended files, unsafe paths, irregular shard names, wrong types and wrong shapes, each beside a valid control. The shapes include keys without grouping, a norm over all heads and a transposed projection.
+- **Real dimensions.** Headers for all 398 tensors in 3 shards are built as text, without payload, and pass the same functions with the pinned configuration. The names and shapes come from a separate table in the tests.
+
+The small fixture passes through the private function behind `Qwen3.open`, which takes the expected configuration. The public function accepts the pinned model only, and a test confirms that it refuses the fixture.

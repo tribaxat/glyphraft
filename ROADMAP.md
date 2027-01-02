@@ -23,7 +23,9 @@ This is the [v0.6.0 planning milestone](https://github.com/tribaxat/glyphraft/mi
 | [GlyphRaft #11](https://github.com/tribaxat/glyphraft/issues/11) | Run the GGUF check on Linux and macOS and decide about CI | [GlyphRaft #7](https://github.com/tribaxat/glyphraft/issues/7) |
 | [GlyphRaft #12](https://github.com/tribaxat/glyphraft/issues/12) | Compare quantized copies of GGUF exports with BloodTorch | [GlyphRaft #7](https://github.com/tribaxat/glyphraft/issues/7) |
 
-[GlyphRaft #4](https://github.com/tribaxat/glyphraft/issues/4) (Llama) and [#5](https://github.com/tribaxat/glyphraft/issues/5) (Qwen) were closed as not planned on 31 December 2026. Other Blood projects already run those models, and BloodTorch has no runtime for them.
+[GlyphRaft #4](https://github.com/tribaxat/glyphraft/issues/4) (Llama) and [#5](https://github.com/tribaxat/glyphraft/issues/5) (Qwen) were closed as not planned on 31 December 2026. Other Blood projects already run those models, and BloodTorch v0.6.2 has no runtime for them.
+
+Both stay closed. The [Qwen3 Model Interchange milestone](https://github.com/tribaxat/glyphraft/milestone/4) covers one pinned dense model instead. Its first step, [GlyphRaft #21](https://github.com/tribaxat/glyphraft/issues/21), validates the [Qwen3-4B configuration and sharded tensor inventory](docs/qwen3.md). Its listed prerequisites are [BloodTorch #155](https://github.com/tribaxat/blood-torch/issues/155) and [GlyphRaft #17](https://github.com/tribaxat/glyphraft/issues/17).
 
 The links above show direct prerequisites, including completed work. GitHub tracks current status and blocking relationships. Downstream work includes [BloodTorch #41](https://github.com/tribaxat/blood-torch/issues/41) and [BloodTorch #46](https://github.com/tribaxat/blood-torch/issues/46). The Hearthwit and Stowfinch issues that depended on this work were archived with their repositories.
 

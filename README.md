@@ -11,7 +11,7 @@ Convert local model weights, configurations and tokenizers into validated BloodT
 
 With BPE merges the token IDs are kept, but no llama.cpp rule splits text like BloodTorch, so callers pass IDs, and the Blood functions write such a model only with [explicit consent](docs/gguf.md#consent). A host can read all of this from the [compatibility manifest](docs/gguf.md#compatibility-manifest) before anything is written.
 
-**Plans** — [Exporting other BloodTorch models](https://github.com/tribaxat/glyphraft/issues/6) to Hugging Face and GGUF files is planned. Llama and Qwen are not planned, because other Blood projects already run them. For working native GPT training and inference, see [BloodTorch v0.6.2](https://github.com/tribaxat/blood-torch/tree/v0.6.2).
+**Plans** — [Exporting other BloodTorch models](https://github.com/tribaxat/glyphraft/issues/6) to Hugging Face and GGUF files is planned. For one dense text model, Qwen3-4B, the package [checks the configuration and the sharded tensor inventory](docs/qwen3.md) of a local folder. It does not run the model yet. Llama and other Qwen models are not planned, because other Blood projects already run them. For working native GPT training and inference, see [BloodTorch v0.6.2](https://github.com/tribaxat/blood-torch/tree/v0.6.2).
 
 [Roadmap](ROADMAP.md) · [Open issues](https://github.com/tribaxat/glyphraft/issues) · [Ecosystem plan](https://github.com/tribaxat/blood-torch/issues/2)
 
