@@ -301,10 +301,12 @@ priv fn put_assistant(m: ChatMessage, current: bool, last: bool, mut out: Vec<Pa
         put_control("<tool_call>\n{\"name\": \"",mut out)
         put_literal(call.name,mut out)
         put_control("\", \"arguments\": ",mut out)
-        match call.arguments {
-            .Raw { text } => put_literal(text,mut out),
-            .Json { text } => put_literal(python_json(text)?,mut out),
+        // Each arm gives its own copy, because the compiler refuses a view of `m` here.
+        let arguments = match call.arguments {
+            .Raw { text } => text.clone(),
+            .Json { text } => python_json(text)?,
         }
+        put_literal(arguments,mut out)
         put_control("}\n</tool_call>",mut out)
     }
     put_control("<|im_end|>\n",mut out)

@@ -182,7 +182,7 @@ The tests in [qwen3_tokenizer_tests.blood](../qwen3_tokenizer_tests.blood) and [
 - **Conversations.** Full expected texts for prompts with and without tools, system messages, tool calls, grouped results, reasoning and multilingual text. The expected IDs come from a separate count of one ID for each byte and each control token.
 - **Refusals.** Changed settings, added tokens, one changed character of the template, damaged vocabularies, text outside NFC, doubtful JSON and forged control tokens, each beside a valid control.
 
-No run is recorded for these tests yet. The [runs below](#recorded-runs) are older than the tokenizer.
+The [recorded runs](#recorded-runs) belong to the commits named there, which hold the configuration and tensor checks without the tokenizer.
 
 Not verified: the template text, the split pattern and the settings against the published files of Qwen3-4B, and the IDs and rendered texts against transformers or llama.cpp. That needs the files of the model. If the published template differs in any character, the import refuses it with `Template`.
 
