@@ -174,7 +174,8 @@ priv fn check_texts(texts: [str]) fails { GgufError } {
 }
 
 // Metadata for llama.cpp's "gptneox" graph. A model without merges gets the "gpt-2"
-// rule, under which every byte of a text is one token. With merges no rule of
+// rule, under which every byte of a UTF-8 text is one token while special tokens are not
+// parsed. With merges no rule of
 // llama.cpp splits like BloodTorch (docs/gguf.md), so the file names none and says
 // that typed text gets other IDs.
 priv fn gguf_metadata(g: bloodtorch.GPT, tok: bloodtorch.Tokenizer, texts: [str], context: u64, mut b: std.bytes.Bytes) -> u64 {
@@ -221,7 +222,8 @@ priv fn gguf_metadata(g: bloodtorch.GPT, tok: bloodtorch.Tokenizer, texts: [str]
 priv const END_TEXT: str = "<|endoftext|>"
 
 // GGUF version 3 bytes of a BloodTorch model with rotary positions, FP32
-// throughout. Token IDs are BloodTorch's; typed text is exact only without merges. `context` is the length it was trained for.
+// throughout. Token IDs are BloodTorch's. Typed text is exact only without merges, for UTF-8 text
+// and with special-token parsing off. `context` is the length it was trained for.
 // A base-only export without consent in `request` fails with `NeedsConsent`, after every other
 // refusal, so the error is the `reason` that compatibility() reports for the same request.
 fn gguf(s: bloodtorch.TrainingState, context: u64, request: CompatibilityRequest) -> Vec<u8> fails { GgufError } {
@@ -400,7 +402,9 @@ fn export_gguf(checkpoint: str, request: CompatibilityRequest) -> (Vec<u8>, u64)
 const MANIFEST_VERSION: u64 = 2
 
 // The verdict of an inspection. `FullFidelity`: every present component of the source is
-// represented in the target. `RequestedBaseOnly`: the target holds a base without a named
+// represented in the target. Token IDs always mean the same there. Typed text does under the
+// manifest's `typed_text_conditions`, and the verdict claims no more.
+// `RequestedBaseOnly`: the target holds a base without a named
 // component the host explicitly accepted to lose (with BPE merges, typed text gets other
 // IDs in llama.cpp and the host must pass IDs; with a declared companion, the host keeps
 // the external index or separate adapter alongside the target on its own). `Unsupported`:
@@ -414,6 +418,8 @@ enum Verdict { FullFidelity, RequestedBaseOnly, Unsupported }
 // "auxiliary_memory", "stored_context", "typed_text_input", "external_index",
 // "separate_adapter". An unknown name is data, not a silent omission. `present`: the source
 // has it or is it, or the host's declared inventory has it. `exported`: it appears in the target.
+// `detail` describes the component in the source. It speaks of the target only when one is
+// written, and it names the cause for a present component that is not exported.
 @derive(Eq, Show)
 struct Component { name: str, present: bool, exported: bool, detail: str = "" }
 
@@ -450,6 +456,11 @@ priv fn needs_base_only(merges: u64, request: CompatibilityRequest) -> bool {
 // writes: "moving_average" for a training file with a moving average, whose final weights then
 // stay behind, and "stored" for every other checkpoint, which has one set. It is "" when no
 // checkpoint was read.
+// `typed_text_conditions` names what must hold in llama.cpp for typed text to get BloodTorch's
+// IDs: "utf8_text" (llama.cpp replaces invalid UTF-8 with U+FFFD before it tokenizes) and
+// "special_token_parsing_off" (otherwise the text <|endoftext|> can become token 256 instead of
+// its 13 bytes). It is empty exactly when "typed_text_input" is not exported: no condition then
+// makes typed text exact.
 @derive(Eq, Show)
 struct Compatibility {
     version: u64,
@@ -466,6 +477,7 @@ struct Compatibility {
     weight_source: str,
     target_graph: str,
     precision: str,
+    typed_text_conditions: Vec<str>,
     components: Vec<Component>,
     verdict: Verdict,
     reason: str
@@ -487,7 +499,7 @@ priv fn refused_kind(kind: str, reason: str, absent: str, request: Compatibility
         version: MANIFEST_VERSION, source_kind: kind.clone(), architecture: "",
         layers: 0, width: 0, vocab: 0, merges: 0, context: 0,
         memory: false, absolute_positions: false, imported_tokenizer: false,
-        weight_source: "", target_graph: "", precision: "",
+        weight_source: "", target_graph: "", precision: "", typed_text_conditions: Vec.new<str>(),
         components: c, verdict: Verdict.Unsupported, reason: reason.clone()
     }
 }
@@ -510,6 +522,13 @@ priv fn is_legacy_checkpoint(bytes: [u8]) -> bool {
     b0 == 0x42 && b1 == 0x54 && (b2 == 0x30 || b2 == 0x52) && (b3 == 0x31 || b3 == 0x32)
 }
 
+// The detail of a component that the source has: what it is there, then `target`, what the
+// export makes of it, or for a refused conversion the cause instead. So no detail describes a
+// target that does not exist.
+priv fn component_detail(source: str, target: str, refused: str) -> str {
+    if refused.is_empty() { "${source}${target}" } else { "${source}; not exported, the conversion is refused: ${refused}" }
+}
+
 // `averaged`: the file holds a moving average, which the restore for an export selects
 // instead of the final weights.
 priv fn describe(g: bloodtorch.GPT, s: bloodtorch.TrainingState, averaged: bool, context: u64, context_stored: bool, refusal: str, request: CompatibilityRequest) -> Compatibility {
@@ -520,26 +539,33 @@ priv fn describe(g: bloodtorch.GPT, s: bloodtorch.TrainingState, averaged: bool,
     let consented = converts && base_only_needed && request.accept_base_only
     let full_fidelity = converts && !base_only_needed
     let writes = full_fidelity || consented
+    // Empty exactly when `writes` is true, so the details below name it as the cause of a refusal.
+    let reported_reason = if converts && base_only_needed && !request.accept_base_only { "needs_consent" } else { refusal.clone() }
     let c = Vec.new<Component>()
-    let weights_detail = if averaged { "the moving average; the final training weights are not exported" } else { "the stored weights, the only set in the checkpoint" }
-    c.push(Component { name: "weights", present: true, exported: writes, detail: weights_detail })
-    c.push(Component { name: "byte_tokens", present: true, exported: writes, detail: "256 printable GPT-2 bytes" })
-    c.push(Component { name: "end_token", present: true, exported: writes, detail: "<|endoftext|> as token 256" })
-    c.push(Component { name: "bpe_merges", present: merges > 0, exported: merges > 0 && writes, detail: if merges > 0 { "$merges merges as tokens 257..256+$merges" } else { "" } })
-    c.push(Component { name: "rotary_positions", present: rotary, exported: rotary && writes, detail: if rotary { "32-channel heads, base 10000" } else { "" } })
+    let weights_source = if averaged { "the moving average; the final training weights stay in the checkpoint" } else { "the stored weights, the only set in the checkpoint" }
+    c.push(Component { name: "weights", present: true, exported: writes, detail: component_detail(weights_source,"",reported_reason) })
+    c.push(Component { name: "byte_tokens", present: true, exported: writes, detail: component_detail("tokens 0 to 255, one for each byte",", in GPT-2's printable form",reported_reason) })
+    c.push(Component { name: "end_token", present: true, exported: writes, detail: component_detail("<|endoftext|> as token 256","",reported_reason) })
+    c.push(Component { name: "bpe_merges", present: merges > 0, exported: merges > 0 && writes, detail: if merges > 0 { component_detail("$merges merges as tokens 257..256+$merges","",reported_reason) } else { "" } })
+    c.push(Component { name: "rotary_positions", present: rotary, exported: rotary && writes, detail: if rotary { component_detail("32-channel heads, base 10000","",reported_reason) } else { "" } })
     c.push(Component { name: "absolute_positions", present: !rotary, exported: false, detail: if rotary { "" } else { "no llama.cpp target" } })
     c.push(Component { name: "auxiliary_memory", present: g.memory, exported: false, detail: if g.memory { "no llama.cpp target" } else { "" } })
-    let stored_detail = if context_stored { "" } else { "legacy checkpoint with no stored context; target uses the 128 default" }
+    let stored_detail = if context_stored && writes { "" } else if context_stored { component_detail("the context stored in the checkpoint","",reported_reason) } else if writes { "legacy checkpoint with no stored context; the target uses the 128 default" } else { "legacy checkpoint with no stored context; 128 is only the default" }
     c.push(Component { name: "stored_context", present: context_stored, exported: context_stored && writes, detail: stored_detail })
     // Typed-text input is present in the source iff the tokenizer is not imported, and exports
     // as plain bytes only when merges are absent. With merges the host passes BloodTorch's IDs.
     let typed_present = !s.tok.external
-    let typed_detail = if !typed_present { "imported tokenizer with $merges merges; splitting differs from a checkpoint's" } else if merges > 0 { "llama.cpp has no rule that splits like BloodTorch; pass token IDs" } else { "every byte of a text is one token under the gpt-2 rule" }
-    c.push(Component { name: "typed_text_input", present: typed_present, exported: typed_present && writes && merges == 0, detail: typed_detail })
+    let typed_exported = typed_present && writes && merges == 0
+    let typed_detail = if !typed_present { "imported tokenizer with $merges merges; splitting differs from a checkpoint's" } else if merges > 0 { component_detail("no llama.cpp rule splits text like BloodTorch does before its merges","; pass token IDs",reported_reason) } else { component_detail("one token for each byte of any text","; the same IDs under the gpt-2 rule for UTF-8 text with special-token parsing off",reported_reason) }
+    c.push(Component { name: "typed_text_input", present: typed_present, exported: typed_exported, detail: typed_detail })
+    let typed_conditions = Vec.new<str>()
+    if typed_exported {
+        typed_conditions.push("utf8_text")
+        typed_conditions.push("special_token_parsing_off")
+    }
     c.push(Component { name: "external_index", present: request.external_index, exported: false, detail: if request.external_index { "host-declared companion; no GGUF target" } else { "" } })
     c.push(Component { name: "separate_adapter", present: request.separate_adapter, exported: false, detail: if request.separate_adapter { "host-declared companion; no GGUF target" } else { "" } })
     let kind = if s.tok.external { "checkpoint_imported_tokenizer" } else if merges > 0 { "bpe_merge_checkpoint" } else { "byte_level_checkpoint" }
-    let reported_reason = if converts && base_only_needed && !request.accept_base_only { "needs_consent" } else { refusal.clone() }
     let verdict = if !converts { Verdict.Unsupported } else if base_only_needed && !request.accept_base_only { Verdict.Unsupported } else if base_only_needed { Verdict.RequestedBaseOnly } else { Verdict.FullFidelity }
     Compatibility {
         version: MANIFEST_VERSION,
@@ -551,6 +577,7 @@ priv fn describe(g: bloodtorch.GPT, s: bloodtorch.TrainingState, averaged: bool,
         weight_source: if averaged { "moving_average" } else { "stored" },
         target_graph: if writes { "gptneox" } else { "" },
         precision: if writes { "fp32" } else { "" },
+        typed_text_conditions: typed_conditions,
         components: c, verdict, reason: reported_reason
     }
 }
