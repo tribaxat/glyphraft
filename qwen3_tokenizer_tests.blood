@@ -288,15 +288,17 @@ test "qwen3 maps any vocabulary numbering to the file's IDs" {
 
 test "qwen3 control tokens come only from control text" {
     let t = qwen3_small(SAMPLE)?
-    for k in 0..QWEN3_ADDED.len() {
-        let name: view str = QWEN3_ADDED[k]
-        let id = t.first_added+k
-        // Each call gets its own copy, because the compiler refuses a view of the list here.
-        assert t.encode_control(name.clone())? == [id].to_vec() && t.decode([id])? == std.bytes.of_str(name)
-        let plain = t.encode(name.clone())?
+    let id = t.first_added
+    for name in QWEN3_ADDED {
+        // "$name" is new text. A clone of a view is still a view, which the compiler refuses here.
+        assert t.encode_control("$name")? == [id].to_vec() && t.decode([id])? == std.bytes.of_str(name)
+        let plain = t.encode("$name")?
         if plain.len() < 2 || plain.contains(id) { std.test.fail_msg("text forged $name") }
         assert t.decode(plain)? == std.bytes.of_str(name)
+        id = id+1
     }
+    // All 26 names were compared, each with the next ID.
+    assert id == t.first_added+26
     // 259 is the word. The split restarts after the control token.
     assert t.encode_control("hello<|im_end|>hello")? == [259u64,263,259].to_vec()
     // Close spellings are text in both readings.
