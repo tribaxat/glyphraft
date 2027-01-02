@@ -84,24 +84,22 @@ priv fn read_vocab(bytes: [u8], size: u64) -> Vec<Token> fails { TokenizerError 
     tokens
 }
 
-// Every token must be a byte, the end-of-text marker or the product of exactly
-// one merge whose parts came earlier. Nothing is built until all of them match.
-fn Bpe.parse(vocab: [u8], merges: [u8], size: u64, end: u64) -> Bpe fails { TokenizerError } {
-    let tokens = read_vocab(vocab,size)?
-    if merges.len() > MAX_TOKENIZER_FILE { fail TokenizerError.TooLong { length: merges.len() } }
-    let text = try { std.text.from_utf8_slice(merges)? } catch { std.Malformed { at } => fail TokenizerError.NotUtf8 { at } }
-    let native = Vec.filled<u64>(size,UNSET)
-    let file_ids = Vec.with_capacity<u64>(size)
+// The 256 byte tokens, which are native IDs 0 to 255 whatever the file calls them.
+priv fn read_bytes(tokens: [Token], mut native: Vec<u64>, mut file_ids: Vec<u64>) fails { TokenizerError } {
     for b in 0..256 {
         let name = symbol([b.to_u8()])
         let i = find_token(tokens,name) ?? { fail TokenizerError.MissingToken { token: name } }
         native[i] = b
         file_ids.push(tokens[i].file_id)
     }
-    let marker = find_token(tokens,END_OF_TEXT) ?? { fail TokenizerError.MissingToken { token: END_OF_TEXT.clone() } }
-    if tokens[marker].file_id != end { fail TokenizerError.EndOfText { expected: end, actual: tokens[marker].file_id } }
-    native[marker] = 256
-    file_ids.push(end)
+}
+
+// Merge k makes native ID first+k. The parts of a merge came earlier, its product is a
+// token that nothing else makes, and no token is left over. IDs from 256 up to `first`
+// are control tokens, which no merge may use.
+priv fn read_merges(tokens: [Token], merges: [u8], first: u64, mut native: Vec<u64>, mut file_ids: Vec<u64>) -> Vec<bloodtorch.Merge> fails { TokenizerError } {
+    if merges.len() > MAX_TOKENIZER_FILE { fail TokenizerError.TooLong { length: merges.len() } }
+    let text = try { std.text.from_utf8_slice(merges)? } catch { std.Malformed { at } => fail TokenizerError.NotUtf8 { at } }
     let pairs = Vec.new<bloodtorch.Merge>()
     let start: u64 = 0
     let line: u64 = 0
@@ -117,16 +115,33 @@ fn Bpe.parse(vocab: [u8], merges: [u8], size: u64, end: u64) -> Bpe fails { Toke
         if left.is_empty() || right.is_empty() || right.contains(" ") { fail TokenizerError.MergeSyntax { line } }
         let a = find_token(tokens,left) ?? { fail TokenizerError.MergeOrder { line } }
         let b = find_token(tokens,right) ?? { fail TokenizerError.MergeOrder { line } }
-        if native[a] == UNSET || native[b] == UNSET || native[a] == 256 || native[b] == 256 { fail TokenizerError.MergeOrder { line } }
+        for id in [native[a],native[b]] {
+            if id == UNSET || (id >= 256 && id < first) { fail TokenizerError.MergeOrder { line } }
+        }
         let made = find_token(tokens,"$left$right") ?? { fail TokenizerError.MergeProduct { line } }
         if native[made] != UNSET { fail TokenizerError.MergeProduct { line } }
-        native[made] = 257+pairs.len()
+        native[made] = first+pairs.len()
         file_ids.push(tokens[made].file_id)
         pairs.push(bloodtorch.Merge { left: native[a], right: native[b] })
     }
     for i in 0..tokens.len() {
         if native[i] == UNSET { fail TokenizerError.UnusedToken { token: tokens[i].name.clone() } }
     }
+    pairs
+}
+
+// Every token must be a byte, the end-of-text marker or the product of exactly
+// one merge whose parts came earlier. Nothing is built until all of them match.
+fn Bpe.parse(vocab: [u8], merges: [u8], size: u64, end: u64) -> Bpe fails { TokenizerError } {
+    let tokens = read_vocab(vocab,size)?
+    let native = Vec.filled<u64>(size,UNSET)
+    let file_ids = Vec.with_capacity<u64>(size)
+    read_bytes(tokens,mut native,mut file_ids)?
+    let marker = find_token(tokens,END_OF_TEXT) ?? { fail TokenizerError.MissingToken { token: END_OF_TEXT.clone() } }
+    if tokens[marker].file_id != end { fail TokenizerError.EndOfText { expected: end, actual: tokens[marker].file_id } }
+    native[marker] = 256
+    file_ids.push(end)
+    let pairs = read_merges(tokens,merges,257,mut native,mut file_ids)?
     // The checks above leave one reason to refuse: more than 4 MiB of decoded pieces.
     let tok = try { bloodtorch.Tokenizer.from_pairs(pairs,true)? } catch { std.Malformed { .. } => fail TokenizerError.Expansion }
     Bpe { native: tok, file_ids }

@@ -1,0 +1,372 @@
+namespace glyphraft
+
+// Qwen3's chat template in Blood. The template text of a model is compared and never
+// executed. Rules and differences: docs/qwen3.md#chat-template.
+
+@derive(Copy, Eq, Show)
+enum ChatRole { System, User, Assistant, Tool }
+
+// The template writes text as it is and formats a JSON value. Both occur in practice:
+// the OpenAI format holds the arguments as text.
+@derive(Eq, Show)
+enum ToolArguments { Raw { text: str }, Json { text: str } }
+
+struct ToolCall { name: str, arguments: ToolArguments }
+
+// `reasoning` is the template's reasoning_content. Without it, the template takes the
+// reasoning of an assistant from a <think> block in `content`.
+struct ChatMessage { role: ChatRole, content: str, reasoning: Option<str> = .None, calls: Vec<ToolCall> = Vec.new<ToolCall>() }
+
+// `generate` is add_generation_prompt and `thinking` is enable_thinking.
+struct ChatOptions { generate: bool = true, thinking: bool = true }
+
+// `text` is what the template renders and `ids` are the tokens to run. Another program
+// that tokenizes `text` itself gets the same IDs only if `text_is_exact`. It is false
+// when a message, a tool or a call spells a control token.
+struct Qwen3Prompt { text: str, ids: Vec<u64>, text_is_exact: bool }
+
+// The only supported chat template, line by line.
+fn qwen3_template() -> str {
+    let out = "".clone()
+    let first = true
+    for line in [
+        "{%- if tools %}",
+        "    {{- '<|im_start|>system\\n' }}",
+        "    {%- if messages[0].role == 'system' %}",
+        "        {{- messages[0].content + '\\n\\n' }}",
+        "    {%- endif %}",
+        "    {{- \"# Tools\\n\\nYou may call one or more functions to assist with the user query.\\n\\nYou are provided with function signatures within <tools></tools> XML tags:\\n<tools>\" }}",
+        "    {%- for tool in tools %}",
+        "        {{- \"\\n\" }}",
+        "        {{- tool | tojson }}",
+        "    {%- endfor %}",
+        "    {{- \"\\n</tools>\\n\\nFor each function call, return a json object with function name and arguments within <tool_call></tool_call> XML tags:\\n<tool_call>\\n{\\\"name\\\": <function-name>, \\\"arguments\\\": <args-json-object>}\\n</tool_call><|im_end|>\\n\" }}",
+        "{%- else %}",
+        "    {%- if messages[0].role == 'system' %}",
+        "        {{- '<|im_start|>system\\n' + messages[0].content + '<|im_end|>\\n' }}",
+        "    {%- endif %}",
+        "{%- endif %}",
+        "{%- set ns = namespace(multi_step_tool=true, last_query_index=messages|length - 1) %}",
+        "{%- for message in messages[::-1] %}",
+        "    {%- set index = (messages|length - 1) - loop.index0 %}",
+        "    {%- if ns.multi_step_tool and message.role == \"user\" and message.content is string and not(message.content.startswith('<tool_response>') and message.content.endswith('</tool_response>')) %}",
+        "        {%- set ns.multi_step_tool = false %}",
+        "        {%- set ns.last_query_index = index %}",
+        "    {%- endif %}",
+        "{%- endfor %}",
+        "{%- for message in messages %}",
+        "    {%- if message.content is string %}",
+        "        {%- set content = message.content %}",
+        "    {%- else %}",
+        "        {%- set content = '' %}",
+        "    {%- endif %}",
+        "    {%- if (message.role == \"user\") or (message.role == \"system\" and not loop.first) %}",
+        "        {{- '<|im_start|>' + message.role + '\\n' + content + '<|im_end|>' + '\\n' }}",
+        "    {%- elif message.role == \"assistant\" %}",
+        "        {%- set reasoning_content = '' %}",
+        "        {%- if message.reasoning_content is string %}",
+        "            {%- set reasoning_content = message.reasoning_content %}",
+        "        {%- else %}",
+        "            {%- if '</think>' in content %}",
+        "                {%- set reasoning_content = content.split('</think>')[0].rstrip('\\n').split('<think>')[-1].lstrip('\\n') %}",
+        "                {%- set content = content.split('</think>')[-1].lstrip('\\n') %}",
+        "            {%- endif %}",
+        "        {%- endif %}",
+        "        {%- if loop.index0 > ns.last_query_index %}",
+        "            {%- if loop.last or (not loop.last and reasoning_content) %}",
+        "                {{- '<|im_start|>' + message.role + '\\n<think>\\n' + reasoning_content.strip('\\n') + '\\n</think>\\n\\n' + content.lstrip('\\n') }}",
+        "            {%- else %}",
+        "                {{- '<|im_start|>' + message.role + '\\n' + content }}",
+        "            {%- endif %}",
+        "        {%- else %}",
+        "            {{- '<|im_start|>' + message.role + '\\n' + content }}",
+        "        {%- endif %}",
+        "        {%- if message.tool_calls %}",
+        "            {%- for tool_call in message.tool_calls %}",
+        "                {%- if (loop.first and content) or (not loop.first) %}",
+        "                    {{- '\\n' }}",
+        "                {%- endif %}",
+        "                {%- if tool_call.function %}",
+        "                    {%- set tool_call = tool_call.function %}",
+        "                {%- endif %}",
+        "                {{- '<tool_call>\\n{\"name\": \"' }}",
+        "                {{- tool_call.name }}",
+        "                {{- '\", \"arguments\": ' }}",
+        "                {%- if tool_call.arguments is string %}",
+        "                    {{- tool_call.arguments }}",
+        "                {%- else %}",
+        "                    {{- tool_call.arguments | tojson }}",
+        "                {%- endif %}",
+        "                {{- '}\\n</tool_call>' }}",
+        "            {%- endfor %}",
+        "        {%- endif %}",
+        "        {{- '<|im_end|>\\n' }}",
+        "    {%- elif message.role == \"tool\" %}",
+        "        {%- if loop.first or (messages[loop.index0 - 1].role != \"tool\") %}",
+        "            {{- '<|im_start|>user' }}",
+        "        {%- endif %}",
+        "        {{- '\\n<tool_response>\\n' }}",
+        "        {{- content }}",
+        "        {{- '\\n</tool_response>' }}",
+        "        {%- if loop.last or (messages[loop.index0 + 1].role != \"tool\") %}",
+        "            {{- '<|im_end|>\\n' }}",
+        "        {%- endif %}",
+        "    {%- endif %}",
+        "{%- endfor %}",
+        "{%- if add_generation_prompt %}",
+        "    {{- '<|im_start|>assistant\\n' }}",
+        "    {%- if enable_thinking is defined and enable_thinking is false %}",
+        "        {{- '<think>\\n\\n</think>\\n\\n' }}",
+        "    {%- endif %}",
+        "{%- endif %}"
+    ] {
+        if !first { out.push("\n") }
+        out.push(line)
+        first = false
+    }
+    out
+}
+
+// ---- JSON as Python writes it ----
+
+// The template's tojson is Python's json.dumps without ASCII escapes: ", " and ": ",
+// keys in their order, and short escapes where JSON has them.
+priv fn put_python_string(text: str, mut out: std.bytes.Bytes) {
+    out.push_str("\"")
+    for b in std.bytes.of_str(text) {
+        if b == 34 { out.push_str("\\\"") }
+        else if b == 92 { out.push_str("\\\\") }
+        else if b == 8 { out.push_str("\\b") }
+        else if b == 9 { out.push_str("\\t") }
+        else if b == 10 { out.push_str("\\n") }
+        else if b == 12 { out.push_str("\\f") }
+        else if b == 13 { out.push_str("\\r") }
+        else if b < 32 {
+            let low = b%16
+            out.push_str("\\u00")
+            out.push_byte(48+b/16)
+            out.push_byte(if low < 10 { 48+low } else { 87+low })
+        } else { out.push_byte(b) }
+    }
+    out.push_str("\"")
+}
+
+priv fn json_string(h: [u8], mut at: u64) -> str fails { Qwen3TextError } {
+    let from = at
+    try { string(h,mut at,MAX_QWEN3_TEXT,.Name)? } catch { _ => fail Qwen3TextError.Json { at: from } }
+}
+
+// True if Python prints the number with the same characters. A fraction of up to 15
+// digits without spare zeros does. An exponent or a smaller number may not.
+priv fn is_python_number(word: str) -> bool {
+    let i: u64 = if word.starts_with("-") { 1 } else { 0 }
+    let from = i
+    while i < word.len() && word.byte(i) >= 48 && word.byte(i) <= 57 { i = i+1 }
+    let digits = i-from
+    if digits == 0 || (digits > 1 && word.byte(from) == 48) { return false }
+    // Python refuses longer integers, and it has no negative integer zero.
+    if i == word.len() { return digits <= 4300 && word != "-0" }
+    if word.byte(i) != 46 { return false }
+    let point = i+1
+    i = point
+    let zeros: u64 = 0
+    while i < word.len() && word.byte(i) >= 48 && word.byte(i) <= 57 {
+        if word.byte(i) == 48 && zeros == i-point { zeros = zeros+1 }
+        i = i+1
+    }
+    let places = i-point
+    if i != word.len() || places == 0 || digits+places > 15 { return false }
+    if places == 1 { return true }
+    word.byte(i-1) != 48 && (zeros < 4 || word.byte(from) != 48)
+}
+
+priv fn put_python_json(h: [u8], mut at: u64, depth: u64, mut out: std.bytes.Bytes) fails { Qwen3TextError } {
+    ws(h,mut at)
+    let c = peek(h,at)
+    if c == 34 {
+        let text = json_string(h,mut at)?
+        put_python_string(text,mut out)
+    } else if c == 123 || c == 91 {
+        if depth == 0 { fail Qwen3TextError.JsonDepth }
+        let close: u8 = if c == 123 { 125 } else { 93 }
+        let keys = Vec.new<str>()
+        let first = true
+        at = at+1
+        out.push_byte(c)
+        ws(h,mut at)
+        while peek(h,at) != close {
+            if !first {
+                if peek(h,at) != 44 { fail Qwen3TextError.Json { at } }
+                at = at+1
+                out.push_str(", ")
+            }
+            first = false
+            if c == 123 {
+                let key = json_string(h,mut at)?
+                put_python_string(key,mut out)
+                keys.push(key)
+                ws(h,mut at)
+                if peek(h,at) != 58 { fail Qwen3TextError.Json { at } }
+                at = at+1
+                out.push_str(": ")
+            }
+            put_python_json(h,mut at,depth-1,mut out)?
+            ws(h,mut at)
+        }
+        at = at+1
+        out.push_byte(close)
+        if repeated(keys) is .Some(key) { fail Qwen3TextError.JsonKey { key: key.clone() } }
+    } else {
+        let from = at
+        while at < h.len() {
+            let b = h[at]
+            let part = (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 43 || b == 45 || b == 46
+            if !part { break }
+            at = at+1
+        }
+        let word = std.text.from_utf8_slice(h[from..at]) ?? ""
+        if word != "true" && word != "false" && word != "null" && !is_python_number(word) {
+            if c == 45 || (c >= 48 && c <= 57) { fail Qwen3TextError.JsonNumber { at: from } }
+            fail Qwen3TextError.Json { at: from }
+        }
+        out.push_str(word)
+    }
+}
+
+// One JSON value in Python's format, at most 64 levels deep.
+priv fn python_json(text: str) -> str fails { Qwen3TextError } {
+    let bytes = std.bytes.of_str(text)
+    let out = std.bytes.Bytes.new()
+    let at: u64 = 0
+    put_python_json(bytes.view_of(),mut at,64,mut out)?
+    ws(bytes.view_of(),mut at)
+    if at != bytes.len() { fail Qwen3TextError.Json { at } }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+// ---- Text ----
+
+// Without the line feeds at the start, and at the end if `both`.
+priv fn strip_lines(text: str, both: bool) -> str {
+    let from: u64 = 0
+    while from < text.len() && text.byte(from) == 10 { from = from+1 }
+    let to = text.len()
+    while both && to > from && text.byte(to-1) == 10 { to = to-1 }
+    let rest: view str = text[from..to]
+    "$rest"
+}
+
+// The text after the last `mark`, or all of it.
+priv fn after_last(text: str, mark: str) -> str {
+    let from: u64 = 0
+    while text.find_from(mark,from) is .Some(at) { from = at+mark.len() }
+    let rest: view str = text[from..text.len()]
+    "$rest"
+}
+
+// ---- Rendering ----
+
+// Text of the template. Added tokens in it are control tokens.
+priv fn put_control(text: str, mut out: Vec<Part>) { out.push(Part { text: text.clone(), literal: false }) }
+
+// Text of the caller. Nothing in it is a control token.
+priv fn put_literal(text: str, mut out: Vec<Part>) { out.push(Part { text: text.clone(), literal: true }) }
+
+// `current` marks a message after the last question, whose reasoning is kept.
+priv fn put_assistant(m: ChatMessage, current: bool, last: bool, mut out: Vec<Part>) fails { Qwen3TextError } {
+    let content = m.content.clone()
+    let reasoning = "".clone()
+    if m.reasoning is .Some(r) { reasoning = r.clone() }
+    else if content.find("</think>") is .Some(at) {
+        let before: view str = content[0..at]
+        reasoning = strip_lines(after_last(before,"<think>"),true)
+        content = strip_lines(after_last(content,"</think>"),false)
+    }
+    put_control("<|im_start|>assistant\n",mut out)
+    if current && (last || !reasoning.is_empty()) {
+        put_control("<think>\n",mut out)
+        put_literal(strip_lines(reasoning,true),mut out)
+        put_control("\n</think>\n\n",mut out)
+        put_literal(strip_lines(content,false),mut out)
+    } else { put_literal(content,mut out) }
+    for k in 0..m.calls.len() {
+        let call: view ToolCall = m.calls[k]
+        if k > 0 || !content.is_empty() { put_control("\n",mut out) }
+        put_control("<tool_call>\n{\"name\": \"",mut out)
+        put_literal(call.name,mut out)
+        put_control("\", \"arguments\": ",mut out)
+        match call.arguments {
+            .Raw { text } => put_literal(text,mut out),
+            .Json { text } => put_literal(python_json(text)?,mut out),
+        }
+        put_control("}\n</tool_call>",mut out)
+    }
+    put_control("<|im_end|>\n",mut out)
+}
+
+// The branches of the template in its order.
+priv fn chat_parts(messages: [ChatMessage], tools: [str], options: ChatOptions) -> Vec<Part> fails { Qwen3TextError } {
+    if messages.len() == 0 { fail Qwen3TextError.NoMessages }
+    // The last question: a user message that is no tool result in disguise.
+    let question = messages.len()-1
+    for i in 0..messages.len() {
+        let m: view ChatMessage = messages[i]
+        if m.role != .Assistant && (m.reasoning.is_some() || m.calls.len() > 0) { fail Qwen3TextError.Dropped { message: i } }
+        let result = m.content.starts_with("<tool_response>") && m.content.ends_with("</tool_response>")
+        if m.role == .User && !result { question = i }
+    }
+    let out = Vec.new<Part>()
+    let opening = messages[0].role == .System
+    if tools.len() > 0 {
+        put_control("<|im_start|>system\n",mut out)
+        if opening {
+            put_literal(messages[0].content,mut out)
+            put_control("\n\n",mut out)
+        }
+        put_control("# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>",mut out)
+        for tool in tools {
+            // A tool is a JSON object.
+            if !tool.trim().starts_with("{") { fail Qwen3TextError.Json { at: 0 } }
+            put_control("\n",mut out)
+            put_literal(python_json(tool)?,mut out)
+        }
+        put_control("\n</tools>\n\nFor each function call, return a json object with function name and arguments within <tool_call></tool_call> XML tags:\n<tool_call>\n{\"name\": <function-name>, \"arguments\": <args-json-object>}\n</tool_call><|im_end|>\n",mut out)
+    } else if opening {
+        put_control("<|im_start|>system\n",mut out)
+        put_literal(messages[0].content,mut out)
+        put_control("<|im_end|>\n",mut out)
+    }
+    for i in 0..messages.len() {
+        let m: view ChatMessage = messages[i]
+        let last = i+1 == messages.len()
+        if m.role == .Assistant { put_assistant(m,i > question,last,mut out)? }
+        else if m.role == .Tool {
+            if i == 0 || messages[i-1].role != .Tool { put_control("<|im_start|>user",mut out) }
+            put_control("\n<tool_response>\n",mut out)
+            put_literal(m.content,mut out)
+            put_control("\n</tool_response>",mut out)
+            if last || messages[i+1].role != .Tool { put_control("<|im_end|>\n",mut out) }
+        } else if m.role == .User || i > 0 {
+            put_control(if m.role == .User { "<|im_start|>user\n" } else { "<|im_start|>system\n" },mut out)
+            put_literal(m.content,mut out)
+            put_control("<|im_end|>\n",mut out)
+        }
+    }
+    if options.generate {
+        put_control("<|im_start|>assistant\n",mut out)
+        if !options.thinking { put_control("<think>\n\n</think>\n\n",mut out) }
+    }
+    out
+}
+
+// Renders a conversation as the supported template does and encodes it. `tools` are JSON
+// objects, and an empty list is a prompt without tools. Control tokens come from the
+// template only.
+fn Qwen3Tokenizer.chat(t: Qwen3Tokenizer, messages: [ChatMessage], tools: [str], options: ChatOptions) -> Qwen3Prompt fails { Qwen3TextError } {
+    let parts = chat_parts(messages,tools,options)?
+    let ids = encode_parts(t,parts)?
+    let text = "".clone()
+    for p in parts { text.push(p.text) }
+    let text_is_exact = t.encode_control(text)? == ids
+    Qwen3Prompt { text, ids, text_is_exact }
+}

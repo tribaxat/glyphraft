@@ -1,0 +1,494 @@
+namespace glyphraft
+
+// The tokenizer of Qwen3-4B from tokenizer_config.json, vocab.json and merges.txt.
+// Rules, limits and errors: docs/qwen3.md#tokenizer.
+// Qwen3 splits text by another pattern than BloodTorch's encoder, so the split and the
+// merge loop are here. The letter and number classes are still BloodTorch's.
+
+// Tokens of vocab.json. The added tokens follow from this ID.
+const QWEN3_TEXT_TOKENS: u64 = 151643
+// Text of one call, or of one rendered prompt.
+const MAX_QWEN3_TEXT: u64 = 1048576
+priv const MAX_PIECES: u64 = 4194304
+// Above every native ID, so a pair and its product fit in one sorted number.
+priv const PAIR: u64 = 262144
+
+priv const KIND_OTHER: u64 = 0
+priv const KIND_LETTER: u64 = 1
+priv const KIND_NUMBER: u64 = 2
+priv const KIND_SPACE: u64 = 3
+// Carriage return and line feed.
+priv const KIND_BREAK: u64 = 4
+
+@derive(Eq, Show)
+enum Qwen3TextError {
+    // An added token that is missing, unknown or has another text or flag.
+    AddedToken { id: str },
+    // The chat template is not the supported one. `crc32` is the checksum of its text.
+    Template { crc32: u32 },
+    TooLong { length: u64 },
+    // The text at this byte may change under NFC, which the tokenizer would apply.
+    Normalization { at: u64 },
+    // A long s after an apostrophe. Regex engines disagree whether it is the contraction 's.
+    CaseFold { at: u64 },
+    // No token of the tokenizer has this ID.
+    TokenId { id: u64 },
+    NoMessages,
+    // Reasoning or tool calls in a message whose role has none. The template would drop them.
+    Dropped { message: u64 },
+    // JSON of a tool or of call arguments. `at` counts bytes of that JSON text.
+    Json { at: u64 },
+    // A number that Python would write in another way.
+    JsonNumber { at: u64 },
+    JsonKey { key: str },
+    JsonDepth
+}
+
+// `file_ids[i]` is the model's ID of native token i: 256 bytes, then the merges in order.
+// The added tokens are first_added to first_added+25 and have no native ID.
+struct Qwen3Tokenizer {
+    template: str, first_added: u64, pieces: Vec<Vec<u8>>, file_ids: Vec<u64>,
+    pairs: Vec<u64>, classes: bloodtorch.Tokenizer
+}
+
+// ---- Added tokens ----
+
+// In ID order. The first 14 are special in the file, which changes only how decoders
+// hide them. All 26 are control tokens for an encoder that reads them in text.
+priv fn qwen3_added() -> Vec<str> {
+    let out = Vec.new<str>()
+    for name in ["<|endoftext|>","<|im_start|>","<|im_end|>","<|object_ref_start|>","<|object_ref_end|>","<|box_start|>","<|box_end|>",
+        "<|quad_start|>","<|quad_end|>","<|vision_start|>","<|vision_end|>","<|vision_pad|>","<|image_pad|>","<|video_pad|>",
+        "<tool_call>","</tool_call>","<|fim_prefix|>","<|fim_middle|>","<|fim_suffix|>","<|fim_pad|>","<|repo_name|>","<|file_sep|>",
+        "<tool_response>","</tool_response>","<think>","</think>"] {
+        out.push(name.clone())
+    }
+    out
+}
+
+priv const SPECIAL_ADDED: u64 = 14
+
+// Exactly the six known fields. Stripping, word limits or normalization would change IDs.
+priv fn is_added(v: std.json.DocNode, name: str, special: bool) -> bool {
+    if !v.is_object() || v.len() != 6 { return false }
+    for key in ["lstrip","normalized","rstrip","single_word"] {
+        let .Some(flag) = v.get(key) else { return false }
+        if (flag.as_bool() ?? true) { return false }
+    }
+    let .Some(kind) = v.get("special") else { return false }
+    if (kind.as_bool() ?? !special) != special { return false }
+    let .Some(content) = v.get("content") else { return false }
+    (content.as_str() ?? "") == name
+}
+
+priv fn check_added(v: std.json.DocNode, first: u64) fails { ConfigError, Qwen3TextError } {
+    require(v.is_object(),"added_tokens_decoder")?
+    let names = qwen3_added()
+    let seen = Vec.filled<bool>(names.len(),false)
+    let items = v.fields()
+    while items.next(v) is .Some(f) {
+        let id = f.key_str()
+        let k = names.len()
+        for i in 0..names.len() {
+            let n = first+i
+            if id == "$n" { k = i }
+        }
+        if k == names.len() || seen[k] || !is_added(f.value,names[k],k < SPECIAL_ADDED) { fail Qwen3TextError.AddedToken { id } }
+        seen[k] = true
+    }
+    for i in 0..seen.len() {
+        let n = first+i
+        if !seen[i] { fail Qwen3TextError.AddedToken { id: "$n" } }
+    }
+}
+
+// A list of added tokens. They have their IDs already, so the list changes nothing.
+priv fn lists_added(v: std.json.DocNode) -> bool {
+    if v.is_object() { return false }
+    let names = qwen3_added()
+    for k in 0..v.len() {
+        let .Some(item) = v.at(k) else { return false }
+        if !names.contains(item.as_str() ?? "") { return false }
+    }
+    v.len() > 0
+}
+
+// ---- Configuration ----
+
+// The tokenizer class stands for NFC, the split pattern and the byte alphabet. Any
+// setting that could change IDs or the rendered text has its one supported value.
+priv fn check_qwen3_tokenizer_config(bytes: [u8], first: u64) fails { ConfigError, Qwen3TextError } {
+    if bytes.len() > MAX_CONFIG { fail ConfigError.TooLong { length: bytes.len() } }
+    let doc = try { std.json.Doc.parse_bytes_with(bytes,std.json.ParseOptions { max_depth: 4, surrogates: .Reject })? } catch {
+        std.json.Bad { at, .. } => fail ConfigError.Json { at }
+    }
+    let root = doc.root()
+    if !root.is_object() { fail ConfigError.NotObject }
+    let keys = Vec.new<str>()
+    let fields = root.fields()
+    while fields.next(root) is .Some(f) {
+        let key = f.key_str()
+        let v = f.value
+        if key == "tokenizer_class" { require((v.as_str() ?? "") == "Qwen2Tokenizer",key)? }
+        else if key == "added_tokens_decoder" { check_added(v,first)? }
+        else if key == "additional_special_tokens" { require(lists_added(v),key)? }
+        else if key == "chat_template" {
+            let text = v.as_str() ?? { fail ConfigError.Unsupported { key } }
+            if text != qwen3_template() { fail Qwen3TextError.Template { crc32: std.hash.crc32(std.bytes.of_str(text).view_of()) } }
+        }
+        else if key == "eos_token" { require((v.as_str() ?? "") == "<|im_end|>",key)? }
+        else if key == "pad_token" { require((v.as_str() ?? "") == END_OF_TEXT,key)? }
+        else if key == "bos_token" || key == "unk_token" { require(v.is_null(),key)? }
+        else if key == "errors" { require((v.as_str() ?? "") == "replace",key)? }
+        else if key == "add_bos_token" || key == "add_prefix_space" || key == "clean_up_tokenization_spaces" || key == "split_special_tokens" {
+            require(!(v.as_bool() ?? true),key)?
+        } else if key != "model_max_length" { fail ConfigError.Unknown { key } }
+        keys.push(key)
+    }
+    if repeated(keys) is .Some(key) { fail ConfigError.Duplicate { key: key.clone() } }
+    for k in ["tokenizer_class","added_tokens_decoder","chat_template","eos_token"] {
+        if !keys.contains(k) { fail ConfigError.Missing { key: k.clone() } }
+    }
+}
+
+// ---- Reading ----
+
+// Merges that join "a" or "1" to the first byte of any character. BloodTorch's encoder
+// applies them only inside one of its pieces, which tells its letters and numbers apart.
+priv fn class_probe() -> bloodtorch.Tokenizer fails { std.Malformed } {
+    let merges = Vec.new<bloodtorch.Merge>()
+    for left in [97u64,49] {
+        for right in 0..256u64 { merges.push(bloodtorch.Merge { left, right }) }
+    }
+    bloodtorch.Tokenizer.from_pairs(merges,true)?
+}
+
+// `size` is the number of tokens in the vocabulary file.
+priv fn parse_qwen3_tokenizer(config: [u8], vocab: [u8], merges: [u8], size: u64) -> Qwen3Tokenizer
+    fails { ConfigError, TokenizerError, Qwen3TextError } {
+    check_qwen3_tokenizer_config(config,size)?
+    let tokens = read_vocab(vocab,size)?
+    let native = Vec.filled<u64>(size,UNSET)
+    let file_ids = Vec.with_capacity<u64>(size)
+    read_bytes(tokens,mut native,mut file_ids)?
+    let made = read_merges(tokens,merges,256,mut native,mut file_ids)?
+    let pieces = Vec.with_capacity<Vec<u8>>(size)
+    for b in 0..256u64 { pieces.push([b.to_u8()].to_vec()) }
+    let pairs = Vec.with_capacity<u64>(made.len())
+    let total: u64 = 256
+    for m in made {
+        total = total+pieces[m.left].len()+pieces[m.right].len()
+        if total > MAX_PIECES { fail TokenizerError.Expansion }
+        let bytes = pieces[m.left].clone()
+        for b in pieces[m.right] { bytes.push(b) }
+        pairs.push((m.left*PAIR+m.right)*PAIR+pieces.len())
+        pieces.push(bytes)
+    }
+    pairs.sort()
+    let classes = try { class_probe()? } catch { std.Malformed { .. } => fail TokenizerError.Expansion }
+    Qwen3Tokenizer { template: qwen3_template(), first_added: size, pieces, file_ids, pairs, classes }
+}
+
+// The three files in memory. Everything is checked before a tokenizer is returned.
+fn Qwen3Tokenizer.parse(config: [u8], vocab: [u8], merges: [u8]) -> Qwen3Tokenizer
+    fails { ConfigError, TokenizerError, Qwen3TextError } {
+    parse_qwen3_tokenizer(config,vocab,merges,QWEN3_TEXT_TOKENS)?
+}
+
+priv fn load_qwen3_tokenizer(dir: str, size: u64) -> Qwen3Tokenizer needs { std.sys.Fs }
+    fails { ConfigError, TokenizerError, Qwen3TextError, Qwen3Error, std.sys.IoError } {
+    let config = std.sys.Fs.read_regular_bounded(own_file(dir,"tokenizer_config.json")?,MAX_CONFIG)?
+    let vocab = std.sys.Fs.read_regular_bounded(own_file(dir,"vocab.json")?,MAX_TOKENIZER_FILE)?
+    let merges = std.sys.Fs.read_regular_bounded(own_file(dir,"merges.txt")?,MAX_TOKENIZER_FILE)?
+    parse_qwen3_tokenizer(config.view_of(),vocab.view_of(),merges.view_of(),size)?
+}
+
+// Reads tokenizer_config.json, vocab.json and merges.txt from `dir`. No other file is
+// opened, and a link is refused as in `Qwen3.open`.
+fn Qwen3Tokenizer.load(dir: str) -> Qwen3Tokenizer needs { std.sys.Fs }
+    fails { ConfigError, TokenizerError, Qwen3TextError, Qwen3Error, std.sys.IoError } {
+    load_qwen3_tokenizer(dir,QWEN3_TEXT_TOKENS)?
+}
+
+// ---- Characters ----
+
+priv struct Scalar { code: u64, at: u64 }
+
+// A str is valid UTF-8, so the first byte gives the length.
+priv fn scalars(text: str) -> Vec<Scalar> {
+    let out = Vec.new<Scalar>()
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i).to_u64()
+        let n: u64 = if b < 0x80 { 1 } else if b < 0xe0 { 2 } else if b < 0xf0 { 3 } else { 4 }
+        let code = if n == 1 { b } else if n == 2 { b%32 } else if n == 3 { b%16 } else { b%8 }
+        for k in 1..n { code = code*64+text.byte(i+k).to_u64()%64 }
+        out.push(Scalar { code, at: i })
+        i = i+n
+    }
+    out
+}
+
+// The combining class of a character that NFC leaves alone, or UNSET for one that it may
+// replace or join, or that is not on this list. Left out on purpose: combining accents,
+// Hangul jamo, the scripts not named here and every compatibility ideograph.
+priv fn combining_class(c: u64) -> u64 {
+    if c < 0x300 { return 0 }
+    // Arabic vowel signs, Devanagari virama, Thai vowel and tone signs.
+    if c >= 0x64b && c <= 0x652 { return c-0x64b+27 }
+    if c == 0x670 { return 35 }
+    if c == 0x94d || c == 0xe3a { return 9 }
+    if c == 0xe38 || c == 0xe39 { return 103 }
+    if c >= 0xe48 && c <= 0xe4b { return 107 }
+    // Greek, Cyrillic, Armenian, Hebrew letters.
+    if within(c,[(0x370,0x373),(0x375,0x37d),(0x37f,0x386),(0x388,0x482),(0x48a,0x58f),(0x5d0,0x5f4)]) { return 0 }
+    // Arabic, Devanagari, Thai, Georgian.
+    if within(c,[(0x600,0x60f),(0x61b,0x64a),(0x660,0x66f),(0x671,0x6d5),(0x6ee,0x6ff)]) { return 0 }
+    if within(c,[(0x900,0x93b),(0x93d,0x94c),(0x94e,0x950),(0x955,0x957),(0x960,0x97f)]) { return 0 }
+    if within(c,[(0xe01,0xe37),(0xe3f,0xe47),(0xe4c,0xe5b),(0x10a0,0x10ff)]) { return 0 }
+    // Latin with marks, punctuation, currency, keycap, letterlike signs, arrows, mathematics, symbols.
+    if within(c,[(0x1e00,0x1eff),(0x2002,0x20c0),(0x20e3,0x20e3),(0x2100,0x2125),(0x2127,0x2129),(0x212c,0x2328)]) { return 0 }
+    if within(c,[(0x232b,0x2adb),(0x2add,0x2bff),(0x2e00,0x2e5d)]) { return 0 }
+    // Chinese, Japanese, Yi, Hangul syllables.
+    if within(c,[(0x2e80,0x3029),(0x3030,0x3096),(0x309b,0xa48c),(0xac00,0xd7a3)]) { return 0 }
+    // Private use, ligatures, variation selectors, width forms, replacement character.
+    if within(c,[(0xe000,0xf8ff),(0xfb00,0xfb06),(0xfe00,0xfe19),(0xfe30,0xfe6f),(0xfeff,0xffef),(0xfff9,0xfffd)]) { return 0 }
+    // Mathematical letters, emoji, further ideographs, flag tags.
+    if within(c,[(0x1d400,0x1d7ff),(0x1f000,0x1fbff),(0x20000,0x2ebef),(0x30000,0x323af),(0xe0020,0xe007f)]) { return 0 }
+    UNSET
+}
+
+// True if `c` is in one of the ranges, both ends included.
+priv fn within(c: u64, ranges: [(u64, u64)]) -> bool {
+    for r in ranges {
+        if c >= r.0 && c <= r.1 { return true }
+    }
+    false
+}
+
+// Qwen3 normalizes to NFC. This passes only text that NFC returns as it is. `base` is
+// where the text starts in the caller's text.
+priv fn check_normal(xs: [Scalar], base: u64) fails { Qwen3TextError } {
+    let last: u64 = 0
+    for i in 0..xs.len() {
+        let c = combining_class(xs[i].code)
+        if c == UNSET || (c != 0 && c < last) { fail Qwen3TextError.Normalization { at: base+xs[i].at } }
+        if xs[i].code == 0x17f && i > 0 && xs[i-1].code == 39 { fail Qwen3TextError.CaseFold { at: base+xs[i].at } }
+        last = c
+    }
+}
+
+// Unicode White_Space, apart from the two line breaks.
+priv fn is_blank(c: u64) -> bool {
+    for b in [9u64,11,12,32,0x85,0xa0,0x1680,0x2028,0x2029,0x202f,0x205f,0x3000] {
+        if c == b { return true }
+    }
+    c >= 0x2000 && c <= 0x200a
+}
+
+// `one` is the character with the code `c`.
+priv fn char_kind(probe: bloodtorch.Tokenizer, c: u64, one: str) -> u64 {
+    if c == 10 || c == 13 { return KIND_BREAK }
+    if is_blank(c) { return KIND_SPACE }
+    if c < 128 {
+        if (c >= 65 && c <= 90) || (c >= 97 && c <= 122) { return KIND_LETTER }
+        if c >= 48 && c <= 57 { return KIND_NUMBER }
+        return KIND_OTHER
+    }
+    let b = one.byte(0).to_u64()
+    let letter = probe.encode("a$one")
+    if letter[0] == 257+b { return KIND_LETTER }
+    let digit = probe.encode("1$one")
+    if digit[0] == 513+b { return KIND_NUMBER }
+    KIND_OTHER
+}
+
+priv fn char_kinds(probe: bloodtorch.Tokenizer, text: str, xs: [Scalar]) -> Vec<u64> {
+    let out = Vec.with_capacity<u64>(xs.len())
+    for i in 0..xs.len() {
+        let end = if i+1 < xs.len() { xs[i+1].at } else { text.len() }
+        out.push(char_kind(probe,xs[i].code,text[xs[i].at..end]))
+    }
+    out
+}
+
+// ---- Splitting ----
+
+// The end of a contraction that starts at `i`, in either case, or `i`.
+priv fn contraction(xs: [Scalar], i: u64) -> u64 {
+    if xs[i].code != 39 || i+1 >= xs.len() { return i }
+    // Setting this bit lowers an ASCII letter and makes no other character one of these.
+    let a = xs[i+1].code | 32
+    if a == 115 || a == 116 || a == 109 || a == 100 { return i+2 }
+    if i+2 >= xs.len() { return i }
+    let b = xs[i+2].code | 32
+    if ((a == 114 || a == 118) && b == 101) || (a == 108 && b == 108) { i+3 } else { i }
+}
+
+priv fn kind_run(kinds: [u64], from: u64, kind: u64) -> u64 {
+    let i = from
+    while i < kinds.len() && kinds[i] == kind { i = i+1 }
+    i
+}
+
+// The end of each piece, counted in characters. The pattern, tried from left to right:
+//   (?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+
+priv fn qwen3_split(xs: [Scalar], kinds: [u64]) -> Vec<u64> {
+    let ends = Vec.new<u64>()
+    let i: u64 = 0
+    while i < xs.len() {
+        let end = contraction(xs,i)
+        if end == i {
+            let k = kinds[i]
+            let next = if i+1 < kinds.len() { kinds[i+1] } else { UNSET }
+            if k == KIND_LETTER || (k != KIND_NUMBER && k != KIND_BREAK && next == KIND_LETTER) {
+                end = kind_run(kinds,i+1,KIND_LETTER)
+            } else if k == KIND_NUMBER { end = i+1 }
+            else if k == KIND_OTHER || (xs[i].code == 32 && next == KIND_OTHER) {
+                end = kind_run(kinds,kind_run(kinds,i+1,KIND_OTHER),KIND_BREAK)
+            } else {
+                // White space up to its last line break. Without one, the last
+                // character stays for the next piece if anything follows.
+                let stop = i
+                let broken = i
+                while stop < kinds.len() && (kinds[stop] == KIND_SPACE || kinds[stop] == KIND_BREAK) {
+                    stop = stop+1
+                    if kinds[stop-1] == KIND_BREAK { broken = stop }
+                }
+                end = if broken > i { broken } else if stop == kinds.len() || stop == i+1 { stop } else { stop-1 }
+            }
+        }
+        ends.push(end)
+        i = end
+    }
+    ends
+}
+
+// ---- Merging ----
+
+// The native ID that the pair becomes, or UNSET. A lower ID is an earlier merge.
+priv fn find_pair(pairs: [u64], left: u64, right: u64) -> u64 {
+    let want = (left*PAIR+right)*PAIR
+    let lo: u64 = 0
+    let hi = pairs.len()
+    while lo < hi {
+        let mid = lo+(hi-lo)/2
+        if pairs[mid] < want { lo = mid+1 } else { hi = mid }
+    }
+    if lo < pairs.len() && pairs[lo]-want < PAIR { pairs[lo]-want } else { UNSET }
+}
+
+// Applies the earliest merge of the piece everywhere until none is left.
+priv fn merge_piece(pairs: [u64], bytes: [u64]) -> Vec<u64> {
+    let ids = bytes.to_vec()
+    while ids.len() > 1 {
+        let best = UNSET
+        for i in 1..ids.len() {
+            let made = find_pair(pairs,ids[i-1],ids[i])
+            if made < best { best = made }
+        }
+        if best == UNSET { break }
+        let next = Vec.with_capacity<u64>(ids.len())
+        let i: u64 = 0
+        while i < ids.len() {
+            let hit = i+1 < ids.len() && find_pair(pairs,ids[i],ids[i+1]) == best
+            next.push(if hit { best } else { ids[i] })
+            i = if hit { i+2 } else { i+1 }
+        }
+        ids = next
+    }
+    ids
+}
+
+// ---- Encoding ----
+
+// Text between two control tokens. `literal` text never becomes a control token.
+// Other text comes from the template, where a spelled added token is that token.
+priv struct Part { text: str, literal: bool }
+
+priv fn encode_plain(t: Qwen3Tokenizer, text: str, base: u64, mut out: Vec<u64>) fails { Qwen3TextError } {
+    let xs = scalars(text)
+    check_normal(xs,base)?
+    let start: u64 = 0
+    for end in qwen3_split(xs,char_kinds(t.classes,text,xs)) {
+        let to = if end < xs.len() { xs[end].at } else { text.len() }
+        let bytes = Vec.new<u64>()
+        for k in xs[start].at..to { bytes.push(text.byte(k).to_u64()) }
+        for id in merge_piece(t.pairs,bytes) { out.push(t.file_ids[id]) }
+        start = end
+    }
+}
+
+// The first added token at or after `start`: its place and its number, or the end of
+// the text and UNSET. No name is the start of another, so the place decides alone.
+priv fn next_added(names: [str], text: str, start: u64) -> (u64, u64) {
+    let at = text.len()
+    let found = UNSET
+    for k in 0..names.len() {
+        let p = text.find_from(names[k],start) ?? text.len()
+        if p < at {
+            at = p
+            found = k
+        }
+    }
+    (at,found)
+}
+
+// Only a control token ends a stretch of text. Template text and literal text beside it
+// are split together, as they are by a tokenizer that sees the rendered prompt.
+priv fn encode_parts(t: Qwen3Tokenizer, parts: [Part]) -> Vec<u64> fails { Qwen3TextError } {
+    let length: u64 = 0
+    for p in parts { length = length+p.text.len() }
+    if length > MAX_QWEN3_TEXT { fail Qwen3TextError.TooLong { length } }
+    let names = qwen3_added()
+    let out = Vec.new<u64>()
+    let pending = "".clone()
+    let base: u64 = 0
+    for p in parts {
+        if p.literal {
+            pending.push(p.text)
+            continue
+        }
+        let start: u64 = 0
+        while true {
+            let hit = next_added(names,p.text,start)
+            pending.push(p.text[start..hit.0])
+            if hit.1 == UNSET { break }
+            encode_plain(t,pending,base,mut out)?
+            out.push(t.first_added+hit.1)
+            base = base+pending.len()+names[hit.1].len()
+            pending = "".clone()
+            start = hit.0+names[hit.1].len()
+        }
+    }
+    encode_plain(t,pending,base,mut out)?
+    out
+}
+
+// The model's IDs of plain text. No space or token is added, and a spelled control token
+// such as <|im_end|> is ordinary text, so a document cannot forge one.
+fn Qwen3Tokenizer.encode(t: Qwen3Tokenizer, text: str) -> Vec<u64> fails { Qwen3TextError } {
+    encode_parts(t,[Part { text: text.clone(), literal: true }])?
+}
+
+// The IDs a tokenizer gives when it reads added tokens in the text, which is the default
+// of other programs. Never use it for text that someone else wrote.
+fn Qwen3Tokenizer.encode_control(t: Qwen3Tokenizer, text: str) -> Vec<u64> fails { Qwen3TextError } {
+    encode_parts(t,[Part { text: text.clone(), literal: false }])?
+}
+
+// The bytes of the tokens, with added tokens spelled out. A cut through a character is
+// possible, so the result need not be UTF-8. The model's rows after the last added token
+// are padding and have no text.
+fn Qwen3Tokenizer.decode(t: Qwen3Tokenizer, ids: [u64]) -> Vec<u8> fails { Qwen3TextError } {
+    let order = Vec.filled<u64>(t.file_ids.len(),0)
+    for i in 0..t.file_ids.len() { order[t.file_ids[i]] = i }
+    let names = qwen3_added()
+    let out = std.bytes.Bytes.new()
+    for id in ids {
+        if id < order.len() { out.push_bytes(t.pieces[order[id]].view_of()) }
+        else if id-t.first_added < names.len() { out.push_str(names[id-t.first_added]) }
+        else { fail Qwen3TextError.TokenId { id } }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}

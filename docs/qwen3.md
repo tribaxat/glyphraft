@@ -14,9 +14,10 @@ let table = m.entry(0)?   // model.embed_tokens.weight as BF16 bytes
 | Model | The one configuration below | Every other size and family, including mixture-of-experts and vision models |
 | Files | `config.json`, `model.safetensors.index.json` and the shards it names | An unsharded `model.safetensors`. Any other file is never opened, also an extra shard that the index does not name |
 | Weights | BF16, returned as stored | F16, F32 and quantized weights. BF16 is not converted to F32 |
-| Use | Checking and reading tensors | Tokenizer, inference and training. The pinned BloodTorch v0.6.2 has no runtime for this model |
+| Prompts | Token IDs of text and of [conversations with tools](#chat-template), from `tokenizer_config.json`, `vocab.json` and `merges.txt` | Another chat template, and [text that NFC could change](#text-that-is-refused). `tokenizer.json` is never opened |
+| Use | Checking and reading tensors, and building prompts | Inference and training. The pinned BloodTorch v0.6.2 has no runtime for this model |
 
-General Qwen support ([#5](https://github.com/tribaxat/glyphraft/issues/5)) stays closed. This import belongs to [#21](https://github.com/tribaxat/glyphraft/issues/21).
+General Qwen support ([#5](https://github.com/tribaxat/glyphraft/issues/5)) stays closed. The tensor inventory belongs to [#21](https://github.com/tribaxat/glyphraft/issues/21), the tokenizer and the chat template to [#22](https://github.com/tribaxat/glyphraft/issues/22).
 
 ## Configuration
 
@@ -111,12 +112,81 @@ Settings fail with `ConfigError`, damaged shards with `SafetensorsError`, and a 
 
 The files must not change while the inventory is in use. A link that replaces a file between the check and the opening is not noticed. `Qwen3.entry` refuses a shard whose size changed and does not notice other changes, see [streaming](safetensors.md#streaming). It does not search for NaN or infinite values.
 
+## Tokenizer
+
+`Qwen3Tokenizer.load` reads `tokenizer_config.json` (at most 1 MiB), `vocab.json` and `merges.txt` (at most 16 MiB each). The [link check](#links) applies to all three. The IDs are the model's own, so an ID is the row of `model.embed_tokens.weight`.
+
+```blood
+let t = glyphraft.Qwen3Tokenizer.load("path/to/qwen3-4b")?
+let ids = t.encode("Hello")?        // plain text, never a control token
+let bytes = t.decode(ids)?
+```
+
+| Function | Meaning |
+| --- | --- |
+| `encode` | Plain text. A spelled `<\|im_end\|>` gives the tokens of its characters |
+| `encode_control` | Text in which a spelled added token is that token, as most other programs read it by default. Do not use it for text from someone else |
+| `chat` | Renders a conversation and encodes it, see [below](#chat-template) |
+| `decode` | The bytes of the tokens. Added tokens are spelled out. IDs after the last added token are padding rows and fail with `TokenId` |
+
+- **Vocabulary and merges.** 151,643 tokens: 256 bytes and 151,387 merge products. The rules and errors are those of the [GPT-2 files](gpt2.md#tokenizer), except that the vocabulary holds no `<|endoftext|>`.
+- **Added tokens.** The 26 tokens from `<|endoftext|>` (151643) to `</think>` (151668) must each have their ID, text and flags. Otherwise `AddedToken` names the ID. All 26 are control tokens here, also `<think>`, `<tool_call>` and `<tool_response>`, which the file does not mark as special. That mark changes only what a decoder hides.
+- **Split.** The pattern of Qwen3, which differs from GPT-2's: any single mark or space joins the word after it, every digit is a piece, line breaks end white space, and contractions count in upper case too. BloodTorch's encoder has only GPT-2's pattern, so the split and the merge loop are in `qwen3_tokenizer.blood`. Which characters are letters and numbers is still BloodTorch's answer.
+- **Limit.** 1 MiB for one text or rendered prompt, otherwise `TooLong`. The time for one unbroken word grows with the square of its length.
+
+`tokenizer_class` must be `Qwen2Tokenizer`. That name stands for the split, NFC and the byte alphabet. `chat_template` and `eos_token` (`<|im_end|>`) are required too. `pad_token`, `bos_token`, `unk_token`, `errors`, `add_bos_token`, `add_prefix_space`, `clean_up_tokenization_spaces` and `split_special_tokens` may be absent and have one accepted value each. `additional_special_tokens` may be absent or list any of the 26 added tokens. `model_max_length` is ignored. Any other key fails with `Unknown`. A `tokenizer.json` with other rules goes unnoticed, because it is not read.
+
+### Text that is refused
+
+Qwen3's tokenizer normalizes text to NFC first. The package has no normalizer, so it accepts only text that NFC returns unchanged and refuses the rest with `Normalization` and the place of the first doubtful byte. Nothing is encoded differently in silence. Normalize the text to NFC before the call.
+
+- **Accepted.** Latin, Greek, Cyrillic, Armenian, Georgian, Hebrew letters, Arabic with vowel signs in canonical order, Devanagari, Thai, Chinese, Japanese, Yi, Hangul syllables, punctuation, symbols and emoji. Accented letters must be single characters.
+- **Refused although NFC.** Scripts that are not on the list, such as Bengali and Tamil, Hebrew vowel points, and every separate accent from U+0300 to U+036F. The list is `combining_class` in `qwen3_tokenizer.blood`.
+- **Long s.** `ſ` (U+017F) after an apostrophe fails with `CaseFold`, because regex engines disagree whether it is the contraction `'s`.
+
+## Chat template
+
+`chat` renders messages as the chat template of Qwen3 does. The template in the file is compared with `qwen3_template()` character by character and never executed. Any other text fails with `Template` and the CRC32 of what was found, so a changed prompt format cannot pass as this one.
+
+```blood
+let messages = [glyphraft.ChatMessage { role: .User, content: "Hi" }]
+let p = t.chat(messages,[],glyphraft.ChatOptions { thinking: false })?
+// p.text, p.ids and p.text_is_exact
+```
+
+- **Messages.** Roles are system, user, assistant and tool. An assistant message may have `reasoning` and `calls`. In another role they fail with `Dropped`, because the template would leave them out. An empty conversation fails with `NoMessages`.
+- **Reasoning.** As in the template, the reasoning of answers before the last question is left out. A `<think>` block in the text of an assistant counts as reasoning if `reasoning` is absent.
+- **Tools.** Each tool is the text of one JSON object. An empty list gives a prompt without tools. Tools and `.Json` arguments are written as Python's `json.dumps` writes them, with the keys in their order. `.Raw` arguments are written as they are.
+- **JSON that is refused.** Syntax errors (`Json`), a repeated key (`JsonKey`), more than 64 levels (`JsonDepth`), and numbers that Python may write in another way (`JsonNumber`), such as `1e5` or `1.50`.
+
+### Control tokens and literal text
+
+Control tokens come from the template only. Message text, tool descriptions, call names and arguments are always literal: a user who writes `<|im_end|>` gets ten ordinary characters and cannot end the turn. Template and message text between two control tokens are still split together, so the IDs of ordinary messages are those of the whole rendered text.
+
+Programs that take the rendered text and parse control tokens in it read such a message differently. `text_is_exact` says whether `p.text` gives the same IDs there. If it is false, pass `p.ids`, or refuse the message.
+
 ## Verification
 
 ```powershell
 pwsh -NoProfile -File build.ps1          # all tests, no Python
 .tools\bin\blood.exe test -k qwen3       # these tests, after the session setup in AGENTS.md
 ```
+
+### Tokenizer and chat
+
+The tests in [qwen3_tokenizer_tests.blood](../qwen3_tokenizer_tests.blood) and [qwen3_chat_tests.blood](../qwen3_chat_tests.blood) generate their files in memory and need no download, Python or PyTorch. All comparisons are exact, so no tolerance applies.
+
+- **Small fixtures.** `qwen3_files(merges)` is the byte alphabet in GPT-2's order followed by the given merges. `SAMPLE` has five merges and 261 tokens. `qwen3_tokenizer_config(first)` is the configuration with the added tokens from ID `first`. A list apart from the package names them.
+- **Real size.** `qwen3_full_files()` has all 65,536 byte pairs and 85,851 pairs followed by a byte as merges, 151,643 tokens in total. It passes the public function and confirms the IDs 151643 to 151668 of the control tokens that the template uses. Its words are generated, so the IDs of ordinary text are not those of the published model.
+- **Split.** Pieces for words, marks, contractions, digits, white space, line breaks, Chinese, Japanese, Devanagari, non-ASCII numbers and emoji, worked out by hand from the pattern.
+- **Conversations.** Full expected texts for prompts with and without tools, system messages, tool calls, grouped results, reasoning and multilingual text. The expected IDs come from a separate count of one ID for each byte and each control token.
+- **Refusals.** Changed settings, added tokens, one changed character of the template, damaged vocabularies, text outside NFC, doubtful JSON and forged control tokens, each beside a valid control.
+
+No run is recorded for these tests yet. The [runs below](#recorded-runs) are older than the tokenizer.
+
+Not verified: the template text, the split pattern and the settings against the published files of Qwen3-4B, and the IDs and rendered texts against transformers or llama.cpp. That needs the files of the model. If the published template differs in any character, the import refuses it with `Template`.
+
+### Configuration and tensors
 
 The tests in [qwen3_tests.blood](../qwen3_tests.blood) generate all Qwen3 configurations, indexes and shards, and need no download, Python or PyTorch. One case uses a file of the repository: the link check of a relative folder resolves `fixtures/gpt2-tiny/config.json` and fails if it is absent. Every check is exact, so no tolerance applies.
 
