@@ -37,6 +37,9 @@ test "qwen3 names broader architecture families" {
     qwen3_config_case("\"qwen3\"","\"qwen3_vl_moe\"","Architecture qwen3_vl_moe Excluded.Vision")
     qwen3_config_case("\"qwen3\"","\"qwen2\"","Architecture qwen2 Excluded.OtherFamily")
     qwen3_config_case("\"qwen3\"","\"llama\"","Architecture llama Excluded.OtherFamily")
+    // A model type written like a class follows the same rules.
+    qwen3_config_case("\"qwen3\"","\"Qwen3VL\"","Architecture Qwen3VL Excluded.Vision")
+    qwen3_config_case("\"qwen3\"","\"Qwen3Moe\"","Architecture Qwen3Moe Excluded.MixtureOfExperts")
     qwen3_config_case("\"qwen3\"","3","Unsupported model_type")
     // The family is named although an unknown key comes first.
     let moe = QWEN3_CONFIG.replace("\"qwen3\"","\"qwen3_moe\"").replace("\"architectures\"","\"num_experts\":128,\n\"architectures\"")
@@ -351,10 +354,16 @@ test "qwen3 checks the configuration and the index before it opens a shard" {
     assert qwen3_open_outcome(dir) == "io"
     let f = qwen3_source()
     f.shards = Vec.new<Safetensors>()
-    // No shard exists. Only the last case gets far enough to look for one.
+    // No shard exists. Only the case "no shard" gets far enough to look for one.
     qwen3_case(dir,"configuration",Qwen3Source { config: f.config.replace("\"silu\"","\"gelu\""), ..f.clone() },"Unsupported hidden_act")?
     qwen3_case(dir,"total size",Qwen3Source { index: f.index.replace("15304","15302"), ..f.clone() },"TotalSize")?
     qwen3_case(dir,"no shard",f,"io")?
+    // Files over 1 MiB. The wrong setting and the wrong total would be named if the text were checked.
+    let space = std.text.repeat(" ",1048576)
+    let config = f.config.replace("\"silu\"","\"gelu\"")
+    qwen3_case(dir,"oversized configuration",Qwen3Source { config: "$config$space", ..f.clone() },"io")?
+    let index = f.index.replace("15304","15302")
+    qwen3_case(dir,"oversized index",Qwen3Source { index: "$index$space", ..f.clone() },"io")?
     std.sys.Fs.remove_tree(dir)?
     }
 }
@@ -482,6 +491,25 @@ test "qwen3 index refuses unsafe and irregular shard paths" {
     qwen3_index_case("model-00003-of","model-00002-of","ShardName model-00001-of-00003.safetensors")
     qwen3_index_case(QWEN3_NORM,"\"model.norm.weight\":\"model-00004-of-00003.safetensors\"","ShardName model-00001-of-00003.safetensors")
     qwen3_index_case("of-00003","of-00004","ShardName model-00001-of-00004.safetensors")
+}
+
+test "qwen3 index numbers ten shards with five digits" {
+    let c = qwen3_tiny()
+    let list = qwen3_tiny_table()
+    let text = "{\"metadata\":{\"total_size\":15304},\"weight_map\":{".clone()
+    for j in 0..list.len() {
+        if j > 0 { text.push(",") }
+        let shard = j*10/list.len()+1
+        let number = if shard < 10 { "0000$shard" } else { "000$shard" }
+        text.push("\"${list[j].name}\":\"model-$number-of-00010.safetensors\"")
+    }
+    text.push("}}")
+    let map = shard_index(std.bytes.of_str(text).view_of(),c.weights(),c.total_size())?
+    assert map.files.len() == 10
+    assert map.files[0] == "model-00001-of-00010.safetensors" && map.files[9] == "model-00010-of-00010.safetensors"
+    // Four zeros before every number give six digits for ten.
+    assert qwen3_index_outcome(text.replace("model-00010-of","model-000010-of")) == "ShardName model-000010-of-00010.safetensors"
+    assert qwen3_index_outcome(text.replace("of-00010","of-000010")) == "ShardName model-00001-of-000010.safetensors"
 }
 
 test "qwen3 index refuses a wrong total and malformed fields" {

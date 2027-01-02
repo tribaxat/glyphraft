@@ -39,11 +39,13 @@ General Qwen support ([#5](https://github.com/tribaxat/glyphraft/issues/5)) stay
 
 The family is judged before all other settings, from `model_type` and from every class in `architectures`. The first one that is not the dense model fails with `Architecture`, which carries the declared name and the reason. A dense `model_type` therefore does not excuse a class of another family, and the dense class does not excuse a second one.
 
-| Reason | `model_type` | Class in `architectures` |
+The reason follows from the declared name. The same rules apply to `model_type` and to a class, upper and lower case count, and the first matching row decides. `qwen3_vl_moe` is therefore `Vision`.
+
+| Reason | The name contains | Examples |
 | --- | --- | --- |
-| `Vision` | Contains `_vl` or `omni` | Contains `VL` or `Omni`, such as `Qwen3VLForConditionalGeneration` |
-| `MixtureOfExperts` | Contains `moe` or `qwen3_next` | Contains `Moe` or `Qwen3Next`, such as `Qwen3MoeForCausalLM` |
-| `OtherFamily` | Anything else, such as `qwen2` or `llama` | Anything else, such as `Qwen3ForSequenceClassification` |
+| `Vision` | `_vl`, `VL`, `omni` or `Omni` | `qwen3_vl`, `Qwen3VLForConditionalGeneration` |
+| `MixtureOfExperts` | `moe`, `Moe`, `qwen3_next` or `Qwen3Next` | `qwen3_moe`, `Qwen3MoeForCausalLM` |
+| `OtherFamily` | None of these | `qwen2`, `llama`, `Qwen3ForSequenceClassification` |
 
 An `architectures` value that is no list of names, is empty or repeats the dense class fails with `Unsupported`.
 
@@ -75,7 +77,7 @@ Every step finishes before the next one starts. Payload memory is allocated only
 2. `model.safetensors.index.json`, at most 1 MiB and 2 levels deep. It has exactly `metadata` with `total_size` and `weight_map`.
 3. Each path is a plain file name of ASCII letters, digits, `-`, `_` and `.`. Separators, drives, streams, `..` and a leading dot fail with `UnsafePath`.
 4. The names are exactly the 398 tensors, once each, and `total_size` is the sum from the shapes.
-5. The shards are `model-0000I-of-0000N.safetensors` with every I from 1 to N, otherwise `ShardName`.
+5. The shards are `model-I-of-N.safetensors` with every I from 1 to N, otherwise `ShardName`. Both numbers have five decimal digits, padded on the left with zeros. The last of ten shards is `model-00010-of-00010.safetensors`.
 6. For each shard, the [safetensors rules](safetensors.md#validation-order): ranges without gap or overlap that end exactly at the end of the file, at most 16 GiB for each file and 4 GiB for each tensor.
 7. Each shard holds exactly the tensors that the index places there, in BF16 and with the shapes above.
 
@@ -83,7 +85,8 @@ Every step finishes before the next one starts. Payload memory is allocated only
 | --- | --- |
 | `Architecture` | `model_type` or `architectures` declares another model family |
 | `LinkedFile` | A file of the folder is a link |
-| `IndexTooLong`, `IndexJson`, `IndexNotObject` | The index is too large or no JSON object |
+| `IndexJson`, `IndexNotObject` | The index is no JSON object |
+| `IndexTooLong` | Index text over 1 MiB. `Qwen3.open` already refuses such a file with `IoError` |
 | `IndexField` | A missing, repeated, unknown or mistyped field of the index |
 | `UnsafePath`, `ShardName` | A path outside the folder or an irregular set of shards |
 | `TotalSize` | `total_size` differs from the size of the model |
@@ -92,7 +95,7 @@ Every step finishes before the next one starts. Payload memory is allocated only
 | `Misplaced` | A shard holds a tensor that the index places in another one. A second copy in another shard ends here |
 | `Type`, `Shape`, `TiedOutput` | The tensor does not fit the model |
 
-Settings fail with `ConfigError`, damaged shards with `SafetensorsError` and a missing file with `IoError`. A tensor twice in one shard is a `Duplicate` of `SafetensorsError`.
+Settings fail with `ConfigError`, damaged shards with `SafetensorsError`, and a missing file or an oversized `config.json` or index with `IoError`. A tensor twice in one shard is a `Duplicate` of `SafetensorsError`.
 
 ### Links
 
@@ -115,7 +118,7 @@ pwsh -NoProfile -File build.ps1          # all tests, no Python
 .tools\bin\blood.exe test -k qwen3       # these tests, after the session setup in AGENTS.md
 ```
 
-The tests in [qwen3_tests.blood](../qwen3_tests.blood) generate all inputs and need no download, Python or PyTorch. Every check is exact, so no tolerance applies.
+The tests in [qwen3_tests.blood](../qwen3_tests.blood) generate all Qwen3 configurations, indexes and shards, and need no download, Python or PyTorch. One case uses a file of the repository: the link check of a relative folder resolves `fixtures/gpt2-tiny/config.json` and fails if it is absent. Every check is exact, so no tolerance applies.
 
 - **Sharded fixture.** `qwen3_source()` builds 24 tensors in 3 shards: 2 layers, width 20, 4 query heads, 2 shared heads of width 8, hidden width 24 and 40 tokens. Its 7,652 BF16 values have the bits 0, 1, 2 and so on in file order, 15,304 bytes in total. That formula and the table `qwen3_tiny_table()` identify the fixture. Each tensor is read back from its shard and compared byte by byte.
 - **Refusals.** Missing, repeated, misplaced and unknown tensors, out-of-range offsets, cut and extended files, unsafe paths, irregular shard names, wrong types and wrong shapes, each beside a valid control. The shapes include keys without grouping, a norm over all heads and a transposed projection.
@@ -130,6 +133,7 @@ All with the sharded fixture described above and exact comparisons.
 
 | Commit | Command | Exit code | Time | Result |
 | --- | --- | ---: | ---: | --- |
+| `e5184613aa840f21b2fc942a4864c5d6e4e59904` | `pwsh -NoProfile -File build.ps1` | 0 | 71.2 s | 142 tests executed, 142 passed, 0 failed, 0 skipped |
 | `375af182a3982542a8c9c5697a47db755661e88d` | `pwsh -NoProfile -File build.ps1` | 0 | 86.4 s | 142 tests executed, 142 passed, 0 failed, 0 skipped |
 | `ea9ef9442e58269d823fedceff006e0c17f0b138` | `pwsh -NoProfile -File build.ps1` | 0 | 85.5 s | 139 tests executed, 139 passed, 0 failed, 0 skipped |
 | `ea9ef9442e58269d823fedceff006e0c17f0b138` | The tests this import added, run alone by the project's coordinator | 0 | 5.0 s | 14 tests executed, 14 passed, 0 failed, 0 skipped |
@@ -137,6 +141,6 @@ All with the sharded fixture described above and exact comparisons.
 Reviews found faults that these passing runs did not show:
 
 - In `ea9ef94` a linked shard was followed and a class of another family in `architectures` was ignored. `375af18` has both checks.
-- In `375af18` the link check took a backslash for a separator on every system. On POSIX it therefore accepted a link to a file beside the folder, such as `/models\config.json`. The separator rule [above](#links) and its tests are newer than both commits, so no run in this table covers them.
+- In `375af18` the link check took a backslash for a separator on every system. On POSIX it therefore accepted a link to a file beside the folder, such as `/models\config.json`. `e518461` has the separator rule [above](#links) and its tests.
 
 Not verified: the configuration, tensor names and shapes against the published model files. That needs the files of the model, and no test here downloads them.
