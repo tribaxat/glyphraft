@@ -193,7 +193,7 @@ test "interchange identity covers the rotary checkpoint and GGUF token and tenso
     assert same_bits(state.p,p[0..SHARED_COUNT])
     check_identity_probes(state,259)
 
-    let file = gguf_checkpoint(checkpoint.view_of())?
+    let file = gguf_checkpoint(checkpoint.view_of(),consent())?
     let w = walk(file.view_of())
     check_gguf_tensors(identity_graph(),p[0..SHARED_COUNT],file,w,128)
     assert w.infos.len() == 28

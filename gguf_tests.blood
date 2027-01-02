@@ -122,8 +122,12 @@ priv fn same_bits(a: [f32], b: [f32]) -> bool {
     true
 }
 
-priv fn state_refusal(move t: bloodtorch.TrainingState, context: u64) -> str {
-    try { let _ = gguf(t,context)?; "ok" } catch {
+// The refusal with consent given, so a missing consent cannot stand in for another cause.
+priv fn state_refusal(move t: bloodtorch.TrainingState, context: u64) -> str { state_refusal_with(t,context,consent()) }
+
+priv fn state_refusal_with(move t: bloodtorch.TrainingState, context: u64, request: CompatibilityRequest) -> str {
+    try { let _ = gguf(t,context,request)?; "ok" } catch {
+        GgufError.NeedsConsent => "NeedsConsent",
         GgufError.AbsolutePositions => "AbsolutePositions", GgufError.Merges { count } => "Merges $count",
         GgufError.Context { .. } => "Context", GgufError.Unmapped { .. } => "Unmapped",
         GgufError.DuplicateToken { first, second } => "Duplicate $first $second", _ => "other",
@@ -227,8 +231,12 @@ priv fn check_gguf_merged_tokens(w: Walk, products: [str], merges: [str]) needs 
     for i in 0..merges.len() { assert ranks.items[i] == std.bytes.of_str(merges[i]) }
 }
 
-priv fn refusal(bytes: [u8]) -> str {
-    try { let _ = gguf_checkpoint(bytes)?; "ok" } catch {
+// The refusal with consent given, so a missing consent cannot stand in for another cause.
+priv fn refusal(bytes: [u8]) -> str { refusal_with(bytes,consent()) }
+
+priv fn refusal_with(bytes: [u8], request: CompatibilityRequest) -> str {
+    try { let _ = gguf_checkpoint(bytes,request)?; "ok" } catch {
+        GgufError.NeedsConsent => "NeedsConsent",
         GgufError.Checkpoint { .. } => "Checkpoint", GgufError.Memory => "Memory",
         GgufError.AbsolutePositions => "AbsolutePositions", GgufError.Merges { count } => "Merges $count",
         GgufError.Context { .. } => "Context", GgufError.Unmapped { .. } => "Unmapped",
@@ -241,7 +249,7 @@ priv fn refusal(bytes: [u8]) -> str {
 test "a byte-level checkpoint becomes a GGUF file with sequential aligned tensors" {
     let g = byte_model()
     let p = g.init(7)
-    let file = gguf_checkpoint(versioned(g,p,256).view_of())?
+    let file = gguf_checkpoint(versioned(g,p,256).view_of(),no_request())?
     let w = walk(file.view_of())
     assert w.keys.len() == 23 && w.infos.len() == 4+12*g.layers
     let seen = Map.new<str,bool>()
@@ -283,7 +291,7 @@ test "a byte-level checkpoint becomes a GGUF file with sequential aligned tensor
     for b in 0..256u64 { assert tokens.items[b] == printable[b] && types.numbers[b] == 1 }
     assert tokens.items[256] == std.bytes.of_str("<|endoftext|>") && types.numbers[256] == 3
     // A legacy file of a preset has no context of its own and gets 128.
-    assert walk(gguf_checkpoint(bloodtorch.encode(g,p).view_of())?.view_of()).key("gptneox.context_length") == 128
+    assert walk(gguf_checkpoint(bloodtorch.encode(g,p).view_of(),no_request())?.view_of()).key("gptneox.context_length") == 128
 }
 
 test "tensors hold BloodTorch's weights with only query and key rows reordered" {
@@ -300,7 +308,7 @@ priv fn check_tensors(g: bloodtorch.GPT, context: u64) needs { std.test.Asserts 
     // Distinct bit patterns everywhere (f32 cannot count past 2^24): initial biases and norm offsets are all zero.
     let p = g.init(11)
     for i in 0..p.len() { p[i] = std.f32.from_bits((i+0x3f000000).to_u32()) }
-    let file = gguf_checkpoint(versioned(g,p,context).view_of())?
+    let file = gguf_checkpoint(versioned(g,p,context).view_of(),no_request())?
     check_gguf_tensors(g,p,file,walk(file.view_of()),context)
 }
 
@@ -357,9 +365,9 @@ test "a training checkpoint exports its moving average" {
         let magic = if g.width == 64 { ["BTR1","BTR2"] } else { ["BTR3","BTR3"] }
         assert plain[0..4] == std.bytes.of_str(magic[0]).view_of() && averaged[0..4] == std.bytes.of_str(magic[1]).view_of()
         let table = g.vocab*g.width
-        let a = gguf_checkpoint(plain.view_of())?
+        let a = gguf_checkpoint(plain.view_of(),no_request())?
         assert same_bits(walk(a.view_of()).tensor(a.view_of(),"token_embd.weight"),s.p[0..table])
-        let b = gguf_checkpoint(averaged.view_of())?
+        let b = gguf_checkpoint(averaged.view_of(),no_request())?
         assert same_bits(walk(b.view_of()).tensor(b.view_of(),"token_embd.weight"),s.average[0..table])
     }
 }
@@ -466,14 +474,14 @@ test "an export never replaces an existing file" {
     let checkpoint = std.path.join(dir,"model.bt03")
     let out = std.path.join(dir,"model.gguf")
     std.sys.Fs.write(checkpoint,versioned(g,g.init(5),128))?
-    save_gguf(checkpoint,out)?
+    save_gguf(checkpoint,out,no_request())?
     let first = std.sys.Fs.read(out)?
-    let again = try { save_gguf(checkpoint,out)?; "saved" } catch { std.sys.IoError { kind: std.sys.IoKind.Exists, .. } => "exists", _ => "other" }
+    let again = try { save_gguf(checkpoint,out,no_request())?; "saved" } catch { std.sys.IoError { kind: std.sys.IoKind.Exists, .. } => "exists", _ => "other" }
     assert again == "exists" && std.sys.Fs.read(out)? == first
     // Only the checkpoint and the export: no temporary file stays behind.
     assert std.sys.Fs.list(dir)?.len() == 2
     let missing = std.path.join(dir,"none.gguf")
-    let r = try { save_gguf(std.path.join(dir,"none.bt03"),missing)?; "saved" } catch { std.sys.IoError { .. } => "io", _ => "other" }
+    let r = try { save_gguf(std.path.join(dir,"none.bt03"),missing,no_request())?; "saved" } catch { std.sys.IoError { .. } => "io", _ => "other" }
     assert r == "io" && !std.sys.Fs.exists(missing)?
     std.sys.Fs.remove_tree(dir)?
     }
@@ -486,10 +494,10 @@ test "export_gguf returns the bytes that save_gguf writes and refuses a missing 
     let checkpoint = std.path.join(dir,"model.bt03")
     let out = std.path.join(dir,"model.gguf")
     std.sys.Fs.write(checkpoint,versioned(g,g.init(5),128))?
-    save_gguf(checkpoint,out)?
-    let made = export_gguf(checkpoint)?
+    save_gguf(checkpoint,out,no_request())?
+    let made = export_gguf(checkpoint,no_request())?
     assert made.0 == std.sys.Fs.read(out)? && made.1 == 0
-    let r = try { export_gguf(std.path.join(dir,"none.bt03"))?; "exported" } catch { std.sys.IoError { .. } => "io", _ => "other" }
+    let r = try { export_gguf(std.path.join(dir,"none.bt03"),no_request())?; "exported" } catch { std.sys.IoError { .. } => "io", _ => "other" }
     assert r == "io"
     std.sys.Fs.remove_tree(dir)?
     }
@@ -499,7 +507,7 @@ test "a model with merges keeps BloodTorch's token IDs and names no pre-tokenize
     let g = bloodtorch.GPT { layers: 2, width: 64, vocab: 260 }
     let p = g.init(7)
     let merges = pairs([(97,98),(257,99),(32,97)])
-    let file = gguf_checkpoint(merged(g,merges.view_of(),p,256).view_of())?
+    let file = gguf_checkpoint(merged(g,merges.view_of(),p,256).view_of(),consent())?
     let w = walk(file.view_of())
     // 22 keys of a byte-level file without its rule, and the two that say how to use it.
     assert w.keys.len() == 24 && w.infos.len() == 4+12*g.layers
@@ -523,7 +531,7 @@ test "a model with merges keeps BloodTorch's token IDs and names no pre-tokenize
     assert w.shape("token_embd.weight") == [64u64,260] && w.shape("output.weight") == [64u64,260]
     assert same_bits(w.tensor(file.view_of(),"token_embd.weight").view_of(),p[0..(260*64)]) && same_bits(w.tensor(file.view_of(),"output.weight").view_of(),p[0..(260*64)])
     // Counterexample: the same model without merges keeps its rule and 23 keys.
-    let plain = walk(gguf_checkpoint(versioned(byte_model(),byte_model().init(7),256).view_of())?.view_of())
+    let plain = walk(gguf_checkpoint(versioned(byte_model(),byte_model().init(7),256).view_of(),no_request())?.view_of())
     assert plain.keys.len() == 23 && plain.has("tokenizer.ggml.pre") && !plain.has("glyphraft.tokenizer.pre_split")
 }
 
@@ -559,10 +567,10 @@ test "saving reports the merge count and a refused model leaves nothing" {
     std.sys.Fs.write(std.path.join(dir,"merges.bt03"),merged(g,pairs([(97,98),(257,99)]).view_of(),g.init(5),128))?
     let h = bloodtorch.GPT { layers: 2, width: 64, vocab: 261 }
     std.sys.Fs.write(std.path.join(dir,"same.bt03"),merged(h,pairs([(97,98),(257,99),(98,99),(97,259)]).view_of(),h.init(5),128))?
-    assert save_gguf(std.path.join(dir,"byte.bt03"),std.path.join(dir,"byte.gguf"))? == 0
-    assert save_gguf(std.path.join(dir,"merges.bt03"),std.path.join(dir,"merges.gguf"))? == 2
+    assert save_gguf(std.path.join(dir,"byte.bt03"),std.path.join(dir,"byte.gguf"),no_request())? == 0
+    assert save_gguf(std.path.join(dir,"merges.bt03"),std.path.join(dir,"merges.gguf"),consent())? == 2
     let same = std.path.join(dir,"same.gguf")
-    let r = try { let _ = save_gguf(std.path.join(dir,"same.bt03"),same)?; "saved" } catch { GgufError.DuplicateToken { .. } => "duplicate", _ => "other" }
+    let r = try { let _ = save_gguf(std.path.join(dir,"same.bt03"),same,consent())?; "saved" } catch { GgufError.DuplicateToken { .. } => "duplicate", _ => "other" }
     assert r == "duplicate" && !std.sys.Fs.exists(same)?
     // Three checkpoints and two exports: no temporary file stays behind.
     assert std.sys.Fs.list(dir)?.len() == 5
@@ -623,12 +631,12 @@ test "a full disk leaves no export and no temporary file, and has its own reason
     let out = std.path.join(dir,"model.gguf")
     std.sys.Fs.write(checkpoint,versioned(g,g.init(5),128))?
     let reason = provide { Interrupt(5) } {
-        try { save_gguf(checkpoint,out)?; "saved" } catch { std.sys.IoError { kind, path } => io_reason(kind,false), _ => "other" }
+        try { save_gguf(checkpoint,out,no_request())?; "saved" } catch { std.sys.IoError { kind, path } => io_reason(kind,false), _ => "other" }
     }
     assert reason == "disk_full"
     assert std.sys.Fs.list(dir)?.len() == 1 && !std.sys.Fs.exists(out)?
     // The same export on the real disk is the control.
-    save_gguf(checkpoint,out)?
+    save_gguf(checkpoint,out,no_request())?
     assert std.sys.Fs.list(dir)?.len() == 2
     std.sys.Fs.remove_tree(dir)?
     }
@@ -714,7 +722,7 @@ test "a byte-level checkpoint with no companions inspects as FullFidelity and th
             assert !c.present && !c.exported
         }
     }
-    let file = gguf_checkpoint(bytes.view_of())?
+    let file = gguf_checkpoint(bytes.view_of(),no_request())?
     assert_reader_matches(m,file.view_of())
     // A versioned checkpoint stores its own context; stored_context has no detail.
     let sc = m.component("stored_context")
@@ -738,7 +746,7 @@ test "a legacy checkpoint inspects with stored_context absent and names the 128 
         assert c.present && c.exported
     }
     // The exported bytes carry the 128 default as the context key.
-    let file = gguf_checkpoint(bytes.view_of())?
+    let file = gguf_checkpoint(bytes.view_of(),no_request())?
     assert walk(file.view_of()).key("gptneox.context_length") == 128
     // A truncated legacy file is damaged, not silently promoted to a versioned checkpoint.
     let cut = compatibility(bytes[0..(bytes.len()-1)],no_request())
@@ -770,8 +778,68 @@ test "a checkpoint with BPE merges inspects as needing consent and reports typed
     assert m.component("rotary_positions").exported && m.component("stored_context").exported
     assert !m.component("absolute_positions").present && !m.component("auxiliary_memory").present
     assert !m.component("external_index").present && !m.component("separate_adapter").present
-    let file = gguf_checkpoint(bytes.view_of())?
+    // The export follows the verdict: no bytes without consent, the declared contents with it.
+    assert refusal_with(bytes.view_of(),no_request()) == "NeedsConsent"
+    let file = gguf_checkpoint(bytes.view_of(),consent())?
     assert_reader_matches(m,file.view_of())
+}
+
+// For each of the eight requests the export returns bytes exactly when the manifest declares a
+// target, and refuses for consent exactly when the manifest asks for it.
+priv fn assert_export_follows_verdict(bytes: [u8]) needs { std.test.Asserts } {
+    for accept in [false,true] {
+        for index in [false,true] {
+            for adapter in [false,true] {
+                let request = CompatibilityRequest { accept_base_only: accept, external_index: index, separate_adapter: adapter }
+                let m = compatibility(bytes,request)
+                let r = refusal_with(bytes,request)
+                let wrote = r == "ok"
+                let asked = r == "NeedsConsent"
+                assert wrote == (m.verdict != Verdict.Unsupported)
+                assert asked == (m.reason == "needs_consent")
+            }
+        }
+    }
+}
+
+test "the export refuses a base-only model without consent, in agreement with the manifest, and writes nothing" {
+    let g = bloodtorch.GPT { layers: 2, width: 64, vocab: 260 }
+    let merges = merged(g,pairs([(97,98),(257,99),(32,97)]).view_of(),g.init(7),256)
+    let b = byte_model()
+    let plain = versioned(b,b.init(7),256)
+    // The bytes of a checkpoint: merges or a declared companion need consent, a plain byte-level model does not.
+    assert refusal_with(merges.view_of(),no_request()) == "NeedsConsent" && refusal_with(merges.view_of(),consent()) == "ok"
+    assert refusal_with(plain.view_of(),no_request()) == "ok"
+    assert refusal_with(plain.view_of(),CompatibilityRequest { external_index: true }) == "NeedsConsent"
+    assert refusal_with(plain.view_of(),CompatibilityRequest { separate_adapter: true }) == "NeedsConsent"
+    // A state built in Blood goes through the same check.
+    assert state_refusal_with(bloodtorch.restore_training(merges.view_of(),1,false)?,256,no_request()) == "NeedsConsent"
+    assert state_refusal_with(bloodtorch.restore_training(merges.view_of(),1,false)?,256,consent()) == "ok"
+    // Another cause is named first, also without consent.
+    let memory = bloodtorch.GPT { layers: 2, width: 64, memory: true }
+    let with_memory = versioned(memory,memory.init(3),128)
+    let h = bloodtorch.GPT { layers: 2, width: 64, vocab: 261 }
+    let same = merged(h,pairs([(97,98),(257,99),(98,99),(97,259)]).view_of(),h.init(3),128)
+    assert refusal_with(with_memory.view_of(),no_request()) == "Memory"
+    assert refusal_with(same.view_of(),no_request()) == "Duplicate 258 260"
+    assert_export_follows_verdict(merges.view_of())
+    assert_export_follows_verdict(plain.view_of())
+    assert_export_follows_verdict(with_memory.view_of())
+    assert_export_follows_verdict(same.view_of())
+    // The two functions that read a file refuse as well, and only the checkpoint stays in the folder.
+    provide { std.sys.Host } {
+    let dir = std.r#test.TempDir.with_prefix("glyphraft")?.keep()
+    let checkpoint = std.path.join(dir,"merges.bt03")
+    let out = std.path.join(dir,"merges.gguf")
+    std.sys.Fs.write(checkpoint,merges)?
+    let saved = try { let _ = save_gguf(checkpoint,out,no_request())?; "saved" } catch { GgufError.NeedsConsent => "needs_consent", _ => "other" }
+    assert saved == "needs_consent" && !std.sys.Fs.exists(out)? && std.sys.Fs.list(dir)?.len() == 1
+    let exported = try { let _ = export_gguf(checkpoint,no_request())?; "exported" } catch { GgufError.NeedsConsent => "needs_consent", _ => "other" }
+    assert exported == "needs_consent"
+    // The same file with consent is the control.
+    assert save_gguf(checkpoint,out,consent())? == 3 && std.sys.Fs.list(dir)?.len() == 2
+    std.sys.Fs.remove_tree(dir)?
+    }
 }
 
 test "a declared companion inspects as base only and is never silently dropped" {
@@ -808,7 +876,7 @@ test "a declared companion inspects as base only and is never silently dropped" 
     assert both_silent.verdict == Verdict.Unsupported && both_silent.reason == "needs_consent"
     assert both_silent.component("external_index").present && both_silent.component("separate_adapter").present
     // The exported bytes (with consent) still match a fresh reader for the base alone.
-    let file = gguf_checkpoint(bytes.view_of())?
+    let file = gguf_checkpoint(bytes.view_of(),CompatibilityRequest { accept_base_only: true, external_index: true })?
     assert_reader_matches(indexed,file.view_of())
 }
 

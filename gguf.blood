@@ -24,7 +24,9 @@ enum GgufError {
     Adapter,
     DocumentIndex,
     ImportedBase,
-    PairedWeights
+    PairedWeights,
+    // The export would lose a named component and the request does not accept that.
+    NeedsConsent
 }
 
 // One tensor of the file: `n` values of `p` from `at`. When `reorder` is the model
@@ -220,7 +222,9 @@ priv const END_TEXT: str = "<|endoftext|>"
 
 // GGUF version 3 bytes of a BloodTorch model with rotary positions, FP32
 // throughout. Token IDs are BloodTorch's; typed text is exact only without merges. `context` is the length it was trained for.
-fn gguf(s: bloodtorch.TrainingState, context: u64) -> Vec<u8> fails { GgufError } {
+// A base-only export without consent in `request` fails with `NeedsConsent`, after every other
+// refusal, so the error is the `reason` that compatibility() reports for the same request.
+fn gguf(s: bloodtorch.TrainingState, context: u64, request: CompatibilityRequest) -> Vec<u8> fails { GgufError } {
     let g = s.g
     if g.memory { fail GgufError.Memory }
     if g.absolute_head != 0 { fail GgufError.AbsolutePositions }
@@ -233,7 +237,8 @@ fn gguf(s: bloodtorch.TrainingState, context: u64) -> Vec<u8> fails { GgufError 
     check_texts(texts.view_of())?
     let all = gguf_pieces(g)
     check_mapping(g,all)?
-    let head = std.bytes.Bytes.new()
+    if needs_base_only(s.tok.merges.len(),request) && !request.accept_base_only { fail GgufError.NeedsConsent }
+    let head =std.bytes.Bytes.new()
     head.push_str("GGUF")
     head.push_u32_le(3)
     head.push_u64_le(all.len())
@@ -340,16 +345,18 @@ priv fn foreign(bytes: [u8]) fails { GgufError } {
 // The GGUF bytes and the number of BPE merges of a checkpoint. The whole file is restored
 // before gguf() judges the model, in the same order as describe_bytes: a truncated file is
 // damaged in both, also when its header names auxiliary memory.
-priv fn convert(bytes: [u8]) -> (Vec<u8>, u64) fails { GgufError } {
+priv fn convert(bytes: [u8], request: CompatibilityRequest) -> (Vec<u8>, u64) fails { GgufError } {
     foreign(bytes)?
     let info = try { bloodtorch.snapshot_header(mut std.bytes.Reader.new(bytes))? } catch { std.Malformed { at } => fail GgufError.Checkpoint { at } }
     let s = try { bloodtorch.restore_training(bytes,1,false)? } catch { std.Malformed { at } => fail GgufError.Checkpoint { at } }
-    (gguf(s,info.context)?, s.tok.merges.len())
+    (gguf(s,info.context,request)?, s.tok.merges.len())
 }
 
 // GGUF bytes of a BloodTorch inference file (BT01, BT02, BT03) or training file
 // (BTR1, BTR2, BTR3). A training file with a moving average exports the average.
-fn gguf_checkpoint(bytes: [u8]) -> Vec<u8> fails { GgufError } { convert(bytes)?.0 }
+// Pass the `request` given to compatibility(): bytes come back only when its verdict for
+// that request is not `Unsupported`.
+fn gguf_checkpoint(bytes: [u8], request: CompatibilityRequest) -> Vec<u8> fails { GgufError } { convert(bytes,request)?.0 }
 
 // Peak memory of an export in bytes, estimated from the size of the checkpoint. Measured on a
 // 325 MB BT03 file, the largest working set was 5.6 times its size. A training file already holds the
@@ -368,10 +375,10 @@ fn io_reason(kind: std.sys.IoKind, input_gone: bool) -> str {
 }
 
 // Reads one checkpoint and returns its GGUF bytes and the number of BPE merges: above 0,
-// typed text gets other IDs in llama.cpp. Nothing is written.
-fn export_gguf(checkpoint: str) -> (Vec<u8>, u64) needs { std.sys.Fs } fails { GgufError, std.sys.IoError } {
+// typed text gets other IDs in llama.cpp, and `request` must accept that. Nothing is written.
+fn export_gguf(checkpoint: str, request: CompatibilityRequest) -> (Vec<u8>, u64) needs { std.sys.Fs } fails { GgufError, std.sys.IoError } {
     let bytes = std.sys.Fs.read_regular_bounded(checkpoint,MAX_CHECKPOINT)?
-    convert(bytes.view_of())?
+    convert(bytes.view_of(),request)?
 }
 
 // Version of the compatibility manifest. Fields never change meaning; new fields may appear.
@@ -400,15 +407,23 @@ enum Verdict { FullFidelity, RequestedBaseOnly, Unsupported }
 @derive(Eq, Show)
 struct Component { name: str, present: bool, exported: bool, detail: str = "" }
 
-// A host's inspection request. `accept_base_only` is explicit consent to an export that
+// A host's request for an inspection and for the export itself. `accept_base_only` is explicit consent to an export that
 // loses a named predictor component. `external_index` and `separate_adapter` are
 // companions the host knows are associated with this checkpoint: GGUF carries neither, so
 // declaring one forces a base-only outcome. Without consent, a BPE checkpoint or a base
-// with any declared companion gives `Unsupported` with reason `needs_consent`. Defaults
+// with any declared companion gives `Unsupported` with reason `needs_consent`, and the
+// export fails with `GgufError.NeedsConsent` instead of returning bytes. Defaults
 // are no consent and no companions, so a byte-level checkpoint with no companions is
 // `FullFidelity` and every other case asks the host to opt in.
 @derive(Copy, Eq, Show)
 struct CompatibilityRequest { accept_base_only: bool = false, external_index: bool = false, separate_adapter: bool = false }
+
+// True when an export can only be a base: BPE merges (typed text gets other IDs in
+// llama.cpp) or a host-declared companion (GGUF carries no external index or adapter).
+// The inspection and the export both ask this, so they cannot disagree about consent.
+priv fn needs_base_only(merges: u64, request: CompatibilityRequest) -> bool {
+    merges > 0 || request.external_index || request.separate_adapter
+}
 
 // What a conversion of `bytes` would preserve. `compatibility` never fails. For a file that
 // is not a BloodTorch model `source_kind` names it ("adapter", "document_index",
@@ -484,9 +499,7 @@ priv fn describe(g: bloodtorch.GPT, s: bloodtorch.TrainingState, context: u64, c
     let merges = s.tok.merges.len()
     let rotary = g.absolute_head == 0
     let converts = refusal.is_empty()
-    // A base-only outcome is forced by BPE merges (typed text gets other IDs in llama.cpp)
-    // or by any host-declared companion (GGUF carries no external index or adapter).
-    let base_only_needed = merges > 0 || request.external_index || request.separate_adapter
+    let base_only_needed = needs_base_only(merges,request)
     let consented = converts && base_only_needed && request.accept_base_only
     let full_fidelity = converts && !base_only_needed
     let writes = full_fidelity || consented
@@ -530,7 +543,8 @@ priv fn describe(g: bloodtorch.GPT, s: bloodtorch.TrainingState, context: u64, c
 // explicit consent for a base-only export and the inventory of companions the host knows
 // are associated with this checkpoint (an external index, a separate adapter). Without
 // consent a BPE checkpoint or a base with any declared companion is `Unsupported` with
-// reason `needs_consent`; consent does not change the file's contents.
+// reason `needs_consent`, and the export refuses the same request. Consent does not change
+// the file's contents.
 fn compatibility(bytes: [u8], request: CompatibilityRequest) -> Compatibility {
     // Foreign tags stand out over any resemblance to a BloodTorch checkpoint.
     if bytes.len() >= 4 {
@@ -581,11 +595,12 @@ fn manifest_version() -> u64 { MANIFEST_VERSION }
 // bytes go to a new temporary file beside it, which is synced and then linked as
 // `out`. The link fails if `out` exists, even one another process created meanwhile.
 // Returns the number of BPE merges: above 0, typed text gets other IDs in llama.cpp.
+// Without the consent a base-only export needs in `request`, nothing is written.
 // A killed process leaves the temporary file. glyphraft-gguf writes with its own
 // delete-on-close file instead, see cli/temp_file.blood.
-fn save_gguf(checkpoint: str, out: str) -> u64 needs { std.sys.Fs } fails { GgufError, std.sys.IoError } {
+fn save_gguf(checkpoint: str, out: str, request: CompatibilityRequest) -> u64 needs { std.sys.Fs } fails { GgufError, std.sys.IoError } {
     if std.sys.Fs.exists(out)? { fail std.sys.io(std.sys.IoKind.Exists,out) }
-    let made = export_gguf(checkpoint)?
+    let made = export_gguf(checkpoint,request)?
     let file = made.0
     let seed = std.sys.Fs.temp_seed(out)
     let temp = "$out.${seed.0}.${seed.1}.tmp"

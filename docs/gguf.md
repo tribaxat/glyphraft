@@ -7,7 +7,7 @@ GlyphRaft writes a BloodTorch model as one GGUF file that llama.cpp runs with it
 runs\glyphraft-gguf.exe model.bt03 model.gguf
 ```
 
-A tagged Windows build with a SHA-256 file and a notice is described in the [release guide](release.md). In Blood, `glyphraft.save_gguf(checkpoint, out)` does the same, and `glyphraft.gguf_checkpoint(bytes)` returns the bytes. A host that wants to know the outcome before anything is written calls `glyphraft.compatibility(bytes, request)`, described under [compatibility manifest](#compatibility-manifest). It never fails and names every predictor component that survives or is lost. The request carries explicit consent to a base-only export and the inventory of companions (an external index, a separate adapter) the host knows are associated with the checkpoint; without consent, a BPE checkpoint or a base with any declared companion reports `Unsupported` with reason `needs_consent`.
+A tagged Windows build with a SHA-256 file and a notice is described in the [release guide](release.md). In Blood, `glyphraft.save_gguf(checkpoint, out, request)` writes the same file, `glyphraft.export_gguf(checkpoint, request)` and `glyphraft.gguf_checkpoint(bytes, request)` return the bytes, and `glyphraft.gguf(state, context, request)` does so for a state in memory. Each takes the request described under [consent](#consent) and refuses a base-only export that the request does not accept. A host that wants to know the outcome before anything is written calls `glyphraft.compatibility(bytes, request)`, described under [compatibility manifest](#compatibility-manifest). It never fails and names every predictor component that survives or is lost. The request carries explicit consent to a base-only export and the inventory of companions (an external index, a separate adapter) the host knows are associated with the checkpoint; without consent, a BPE checkpoint or a base with any declared companion reports `Unsupported` with reason `needs_consent`.
 
 ## What works
 
@@ -51,6 +51,7 @@ Every run prints one line of JSON to standard output and ends with a line feed. 
 | 1 | `document_index` | | The file is a BloodTorch external document index that passes its own checks. |
 | 1 | `imported_base` | | The file is a frozen imported base (`BTP1`), which has absolute positions and a GPT-2 vocabulary. |
 | 1 | `visual_parts_missing` | | The file is a paired text and visual checkpoint (tag `BTV1`). Only its text core could be exported, and that is a separate file. |
+| 1 | `needs_consent` | | The export would be base only and the caller did not accept that, see [consent](#consent). The program accepts it itself, so it never prints this. |
 | 1 | `not_enough_memory` | `bytes`, the estimate | See [memory](#memory). |
 | 2 | `usage` | | Wrong number of arguments, or a memory budget that is not a number. |
 | 2 | `exists` | | `OUT` exists. |
@@ -67,7 +68,7 @@ A machine without enough memory stops inside the allocator (`arena_out_of_memory
 
 ## Refusals
 
-`GgufError` names the cause. `AbsolutePositions` and `Context` come only from `glyphraft.gguf(state, context)` with a state built in Blood. BloodTorch's checkpoints hold only rotary models with a context it accepts, so a damaged header of that kind gives `Checkpoint`.
+`GgufError` names the cause. `AbsolutePositions` and `Context` come only from `glyphraft.gguf(state, context, request)` with a state built in Blood. BloodTorch's checkpoints hold only rotary models with a context it accepts, so a damaged header of that kind gives `Checkpoint`.
 
 | Error | Cause |
 | --- | --- |
@@ -79,6 +80,7 @@ A machine without enough memory stops inside the allocator (`arena_out_of_memory
 | `Context { context }` | The stored context is 0 or above BloodTorch's limit of 4,096. |
 | `Unmapped { index }` | Parameter `index` would be left out or written twice, or a state built in Blood has the wrong number of parameters for its shape. A checkpoint never gives this. |
 | `Adapter`, `DocumentIndex`, `ImportedBase`, `PairedWeights` | The file is recognized as a BloodTorch file of another kind, which is no model to export. They give the [reasons](#status-line) of the same names, and used to be reported as `Checkpoint`. The four variants are new: a Blood caller with an exhaustive `match` on `GgufError` must handle them. |
+| `NeedsConsent` | The model has BPE merges or the request declares a companion, and the request does not set `accept_base_only`. Every other cause is named first. This variant is new too, see [consent](#consent). |
 
 Files go through `std.sys.IoError`, with `IoKind.Exists` for an existing output. `glyphraft.io_reason(kind, input_gone)` turns one into the reason of the [status line](#status-line), where a full disk is `IoKind.Other` with the code `ENOSPC`. A checkpoint larger than BloodTorch's largest training file is refused as a file error, with status 2, before it is read.
 
@@ -86,7 +88,7 @@ Files go through `std.sys.IoError`, with `IoKind.Exists` for an existing output.
 
 `glyphraft.compatibility(bytes, request)` returns a versioned manifest of what a conversion of `bytes` would preserve, without writing anything. It never fails: a file that is not a model, or a model that needs a component llama.cpp has no part for, comes back with `verdict: Unsupported` and a `reason` from the [status line](#status-line) table. The manifest has a stable shape (fields never change meaning; new fields may appear) and `version` 2 in this release.
 
-- **Request.** `CompatibilityRequest { accept_base_only, external_index, separate_adapter }`. `accept_base_only` is explicit consent to an export that drops a named predictor component (typed-text fidelity for BPE merges; a companion's weights for a declared external index or separate adapter). `external_index` and `separate_adapter` declare companions the host knows are associated with this checkpoint. GGUF carries neither, so a declared companion forces a base-only outcome. Defaults are no consent and no companions. The request never changes the bytes of the export; it only drives the verdict and inventory.
+- **Request.** `CompatibilityRequest { accept_base_only, external_index, separate_adapter }`. `accept_base_only` is explicit consent to an export that drops a named predictor component (typed-text fidelity for BPE merges; a companion's weights for a declared external index or separate adapter). `external_index` and `separate_adapter` declare companions the host knows are associated with this checkpoint. GGUF carries neither, so a declared companion forces a base-only outcome. Defaults are no consent and no companions. The request never changes the bytes of an export. It drives the verdict and the inventory, and decides whether the export runs at all, see [consent](#consent).
 - **Source.** `source_kind` is one of `byte_level_checkpoint`, `bpe_merge_checkpoint`, `checkpoint_imported_tokenizer`, `adapter`, `document_index`, `imported_base`, `paired_weights` or `damaged`. For a parsed checkpoint, `architecture` is `bloodtorch-gpt`, and `layers`, `width`, `vocab`, `merges`, `context`, `memory`, `absolute_positions` and `imported_tokenizer` repeat the shape and flags. A foreign or damaged file leaves the shape fields at 0.
 - **Target.** When a conversion would run, `target_graph` is `gptneox` and `precision` is `fp32`; otherwise both are empty.
 - **Verdict.** `FullFidelity` for a byte-level model with rotary positions and no auxiliary memory, with no host-declared companion: every present component is represented in the target. `RequestedBaseOnly` when `accept_base_only` is set and the target holds a base without a named component the host accepted to lose; with BPE merges, typed-text input is not exported and the host must pass token IDs; with a declared companion, the external index or separate adapter stays alongside the target. `Unsupported` for any refusal, and for the cases that would otherwise be `RequestedBaseOnly` when consent is missing (reason `needs_consent`).
@@ -95,24 +97,39 @@ Files go through `std.sys.IoError`, with `IoKind.Exists` for an existing output.
 
 The tests beside the source build a manifest, then walk the GGUF bytes with an independent reader and check that every component marked `exported` is in the reader's keys and tensors, and every `present: false` or `exported: false` component does not appear. A foreign or damaged file returns the full list with nothing exported. A standalone index that passes BloodTorch's checks is `external_index` with `present: true`, and a recognized adapter (`BTA1`, or JSON text with `rank` 4 as described under [status line](#status-line)) is `separate_adapter` with `present: true`, both without a declaration by the host and with a `detail` that says the source file itself is the component. A host-declared companion stays `present` too. The contents of an imported base, a paired checkpoint or a damaged file are not read, so their other components are `present: false` with the `detail` `file contents not read`: that is no statement that the file lacks them. For a file that starts with `{` and is no recognized adapter, `source_kind` is `damaged` and the `detail` says that valid adapter metadata is missing. Consent does not change the verdict of such a file. Focused tests cover a byte-level checkpoint (FullFidelity), a legacy checkpoint (stored_context absent, target default of 128), a BPE checkpoint with and without consent (needs_consent and RequestedBaseOnly), a declared external index and separate adapter (needs_consent without consent, RequestedBaseOnly with), auxiliary memory, truncated checkpoints with auxiliary memory (damaged on both paths), duplicate tokens, a foreign file of each kind, JSON adapters next to malformed and unrelated JSON, and corrupted metadata.
 
-Every manifest test has `inspect` in its name. After the session setup in the [root guide](../AGENTS.md), `.tools\bin\blood.exe test -k inspect` runs these nine tests alone.
+### Consent
 
-**Recorded run.** GlyphRaft `36de833f0fe06755f767ef528edc8560d0aa1708`, BloodTorch v0.6.2:
+The export functions take the same `CompatibilityRequest` as the inspection and apply the same rule. Pass the request that was inspected:
 
-- `pwsh -NoProfile -File build.ps1`, exit 0: `ok listed=0 picked=111 executed=111 passed=111 failed=0 skipped=0 refused=0`.
-- The focused tests, run by the coordinator's own script (`focused-tests.ps1 inspect consent companion stored_context`, not in this repository), exit 0: `ok listed=0 picked=8 executed=8 passed=8 failed=0 skipped=0 refused=0`.
-- The same script for every test that this work had added or changed, exit 0: `ok listed=0 picked=11 executed=11 passed=11 failed=0 skipped=0 refused=0`. It includes the JSON identity counterexamples and the CLI refusal test in `cli/write_tests.blood`.
+```blood
+let request = glyphraft.CompatibilityRequest { accept_base_only: true }
+let manifest = glyphraft.compatibility(bytes,request)
+let file = glyphraft.gguf_checkpoint(bytes,request)?
+```
+
+- **Without consent.** A checkpoint with BPE merges, or any model with a declared companion, fails with `GgufError.NeedsConsent`. No bytes are returned and `save_gguf` leaves no file. `CompatibilityRequest {}` is enough for a byte-level model without companions.
+- **Agreement.** For one request the export returns bytes exactly when the verdict is not `Unsupported`, and fails with `NeedsConsent` exactly when the reason is `needs_consent`. Another cause, such as auxiliary memory or two tokens with the same text, is named first in both.
+- **Changed calls.** `gguf`, `gguf_checkpoint`, `export_gguf` and `save_gguf` have a new last parameter without a default, so an existing Blood caller must state its request. Before, they returned the bytes of a model with merges also when the inspection reported `Unsupported`.
+- **The program.** `glyphraft-gguf CHECKPOINT OUT` sets `accept_base_only` itself. Its arguments are a contract, and that contract writes a model with merges, reports `merges` in the status line and prints the warning. It has no argument for a companion and so cannot report one as lost. A host that wants to decide first uses the library.
+
+Every manifest test has `inspect` in its name, and the test of the refused export has `consent`. After the session setup in the [root guide](../AGENTS.md), `.tools\bin\blood.exe test -k inspect` and `.tools\bin\blood.exe test -k consent` run them.
+
+**Recorded run.** GlyphRaft `e455a0147fcdcaeb1b529d2261ac3a9ac62c2a0a`, BloodTorch v0.6.2. This revision is from before the export functions required consent, so the run does not cover that change, and no run of it is recorded yet:
+
+- `pwsh -NoProfile -File build.ps1`, exit 0: `ok listed=0 picked=112 executed=112 passed=112 failed=0 skipped=0 refused=0`.
+- The focused tests, run by the coordinator's own script (`focused-tests.ps1 inspect consent companion stored_context`, not in this repository), exit 0: `ok listed=0 picked=9 executed=9 passed=9 failed=0 skipped=0 refused=0`.
+- The same script for every test that this work had added or changed, exit 0: `ok listed=0 picked=12 executed=12 passed=12 failed=0 skipped=0 refused=0`. It includes the JSON identity counterexamples and the CLI refusal test in `cli/write_tests.blood`.
 - `pwsh -NoProfile -File verify/gguf_cli.ps1`, exit 0: `glyphraft-gguf prints one status line for every case, and no refusal leaves a file`.
 
 What the run covers:
 
 - **Fixtures.** Generated in `gguf_tests.blood`, no files: models of 2 layers and width 64 with the fixed seeds 3, 5, 7 and 9, vocabulary 257, 260 (3 merges) and 261 (4 merges, two with the same text), a model of the same size with auxiliary memory (seed 3), an external index without rows, JSON texts, and stubs with the tags `BTP1`, `BTA1` and `BTV1`.
 - **Tolerances.** None. Every manifest check is an exact comparison.
-- **Failures.** None in this run. A later review read from the source that at this revision the conversion judged auxiliary memory from the header before it restored the file, while the inspection restored it first, so the two could disagree on a truncated memory checkpoint. The conversion now restores the file first, so both report `damaged`, and a ninth manifest test cuts a BT03 and a BT02 file at three places with the complete files as controls.
-- **Failed runs of the ninth test.** Two `build.ps1` runs exited 1 with `picked=112 executed=112 passed=111 failed=1`, both from the test itself:
+- **Failures.** None in this run. A later review read from the source that at this revision the export returned the bytes of a model with merges without consent, although the inspection reported `needs_consent`. The export functions now take the request and refuse, see [consent](#consent).
+- **Earlier finding.** At `36de833` the conversion judged auxiliary memory from the header before it restored the file, while the inspection restored it first, so the two could disagree on a truncated memory checkpoint. The conversion now restores the file first, so both report `damaged`, and a ninth manifest test cuts a BT03 and a BT02 file at three places with the complete files as controls.
+- **Failed runs of the ninth test.** Before the recorded run, two `build.ps1` runs exited 1 with `picked=112 executed=112 passed=111 failed=1`, both from the test itself:
   - At `70bf994` the test made its legacy file with `bloodtorch.encode`, which stops the program for a model with auxiliary memory, so none of its checks ran. It now writes the BT02 header through `bloodtorch.Snapshot`.
   - In the next run the test read the header of a cut file with `bloodtorch.snapshot_header` and expected success. That call returned `std.Malformed`, so BloodTorch's header reader itself refuses at least one of the cut files. The output does not say which one. The test now reads the header of the complete file and compares the header bytes of each cut file with a header written alone.
-  - No passing run is recorded for this change yet.
 
 ## Layout
 
