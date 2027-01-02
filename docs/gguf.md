@@ -129,10 +129,10 @@ let file = glyphraft.gguf_checkpoint(bytes,request)?
 
 Every manifest test has `inspect` in its name, and the test of the refused export has `consent`. After the session setup in the [root guide](../AGENTS.md), `.tools\bin\blood.exe test -k inspect` and `.tools\bin\blood.exe test -k consent` run them.
 
-**Recorded run.** GlyphRaft `c0da4f727d4f1cf28124ffd213ed2e3b108a74c9`, BloodTorch v0.6.2.
+**Recorded run, 2 January 2027.** GlyphRaft `16eb71aeda3f2ada2749c014f780df3c9583d127`, BloodTorch v0.6.2. Both llama.cpp checks printed this date and the same system and build:
 
-- **Missing from this record.** The date of the run, its operating system, and the CMake and compiler versions of its llama.cpp build. The saved results name only the llama.cpp revision and "CPU build". Until these details are added from the run itself, the comparison with llama.cpp below is an incomplete record. The dated runs under [llama.cpp](#llamacpp) are other runs, and their systems and tools are not evidence for this one.
-- **Later change.** The test of added keys was changed after this revision: it now pads the header again and checks the values and the file length. In the recorded run the added key left the values misaligned, so that run shows only that the reader finds the key's name.
+- **System.** Windows 10.0.26300.0, AMD Ryzen 7 5700X 8-Core Processor.
+- **llama.cpp build.** Revision `08b5e678`, CPU build, Visual Studio 17 2022, MSVC 19.44.35229.0, CMake 3.31.6, `GGML_NATIVE=ON`, `GGML_OPENMP=OFF`.
 
 The run includes `weight_source` and its test, the consent tests of the library and of the program's export, the tests of JSON text that names an unknown architecture, `typed_text_conditions`, the details that name a refusal, the comparison of every component for every permitted request with its flipped declarations, and the added tensor written into the bytes of a file. Commands and results:
 
@@ -155,7 +155,7 @@ Both models were trained for 300 steps, and both exports continued greedily with
 
 What the run covers:
 
-- **Companions.** The run includes the comparison of the reader's keys, tensors and file length with the base model's list, the exports with a declared adapter and with both companions, and the test of added keys, tensors and bytes, each written into the file and found there by a new walk.
+- **Companions.** The run includes the comparison of the reader's keys, tensors and file length with the base model's list, the exports with a declared adapter and with both companions, and the test of added keys, tensors and bytes, each written into the file and found there by a new walk. That test pads the header again after an added key and checks the file length and the values of every tensor.
 - **Unknown architecture.** The run includes the rule that JSON text with `rank` 4 is no adapter when it names an architecture or holds unidentified contents. Its tests passed: `JSON text that names an architecture or unidentified contents next to rank four does not inspect as an adapter` and the refusal by kind in `gguf_tests.blood`, and the program's `damaged` status line in `cli/write_tests.blood`. The earlier recorded revision `efce4a56` did not have this rule and took any object with `rank` 4 and no `model_type` for an adapter.
 - **Fixtures.** Generated in `gguf_tests.blood`, no files: models of 2 layers and width 64 with the fixed seeds 3, 5, 7 and 9, vocabulary 257, 260 (3 merges) and 261 (4 merges, two with the same text), a model of the same size with auxiliary memory (seed 3), an external index without rows, JSON texts, and stubs with the tags `BTP1`, `BTA1` and `BTV1`.
 - **Tolerances.** Every manifest check is an exact comparison. Only the logits against llama.cpp have a tolerance, 1e-3 absolute.
