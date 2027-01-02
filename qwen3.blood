@@ -4,13 +4,19 @@ namespace glyphraft
 // inventory of its shards. Rules, limits and errors: docs/qwen3.md.
 const MAX_SHARD_INDEX: u64 = 1048576
 
-// Why a `model_type` other than "qwen3" is outside this import.
+// The only class that `architectures` may name.
+const QWEN3_CLASS: str = "Qwen3ForCausalLM"
+
+// Why a declared model type or class is outside this import.
 @derive(Copy, Eq, Show)
 enum Excluded { MixtureOfExperts, Vision, OtherFamily }
 
 @derive(Eq, Show)
 enum Qwen3Error {
-    Architecture { model_type: str, excluded: Excluded },
+    // `declared` is the refused `model_type` or the refused class in `architectures`.
+    Architecture { declared: str, excluded: Excluded },
+    // `file` of the folder is a link to another place.
+    LinkedFile { file: str },
     IndexTooLong { length: u64 },
     IndexJson { at: u64 },
     IndexNotObject,
@@ -48,19 +54,35 @@ fn qwen3_4b() -> Qwen3Config {
 
 // ---- Configuration ----
 
-// Training, bookkeeping and cache settings. Class heads named in `architectures`
-// bring their own tensors, which the inventory refuses.
+// Training, bookkeeping and cache settings.
 priv fn qwen3_ignored(key: str) -> bool {
-    for k in ["architectures","attention_dropout","initializer_range","transformers_version","use_cache"] {
+    for k in ["attention_dropout","initializer_range","transformers_version","use_cache"] {
         if k == key { return true }
     }
     false
 }
 
-priv fn excluded_by(model_type: str) -> Excluded {
-    if model_type.contains("_vl") || model_type.contains("omni") { return Excluded.Vision }
-    if model_type.contains("moe") || model_type == "qwen3_next" { return Excluded.MixtureOfExperts }
+// Model types are written like qwen3_vl_moe and classes like Qwen3VLMoeForConditionalGeneration.
+priv fn excluded_by(declared: str) -> Excluded {
+    for part in ["_vl","VL","omni","Omni"] {
+        if declared.contains(part) { return Excluded.Vision }
+    }
+    for part in ["moe","Moe","qwen3_next","Qwen3Next"] {
+        if declared.contains(part) { return Excluded.MixtureOfExperts }
+    }
     Excluded.OtherFamily
+}
+
+// `architectures` is a list with the dense class and nothing else. Another class is
+// named in the error, also beside the dense one.
+priv fn check_classes(v: std.json.DocNode, key: str) fails { ConfigError, Qwen3Error } {
+    require(!v.is_object(),key)?
+    for k in 0..v.len() {
+        let .Some(item) = v.at(k) else { fail ConfigError.Unsupported { key: key.clone() } }
+        let found = item.as_str() ?? { fail ConfigError.Unsupported { key: key.clone() } }
+        if found != QWEN3_CLASS { fail Qwen3Error.Architecture { declared: found.clone(), excluded: excluded_by(found) } }
+    }
+    require(v.len() == 1,key)?
 }
 
 priv fn repeated(keys: [str]) -> Option<str> {
@@ -93,8 +115,9 @@ priv fn check_qwen3_config(bytes: [u8], want: Qwen3Config) fails { ConfigError, 
         let key = f.key_str()
         if key == "model_type" {
             let found = f.value.as_str() ?? { fail ConfigError.Unsupported { key } }
-            if found != "qwen3" { fail Qwen3Error.Architecture { model_type: found.clone(), excluded: excluded_by(found) } }
+            if found != "qwen3" { fail Qwen3Error.Architecture { declared: found.clone(), excluded: excluded_by(found) } }
         }
+        if key == "architectures" { check_classes(f.value,key)? }
         keys.push(key)
     }
     if repeated(keys) is .Some(key) { fail ConfigError.Duplicate { key: key.clone() } }
@@ -119,9 +142,9 @@ priv fn check_qwen3_config(bytes: [u8], want: Qwen3Config) fails { ConfigError, 
         else if key == "tie_word_embeddings" { require(v.as_bool() ?? false,key)? }
         else if key == "attention_bias" || key == "use_sliding_window" { require(!(v.as_bool() ?? true),key)? }
         else if key == "rope_scaling" || key == "sliding_window" { require(v.is_null(),key)? }
-        else if key != "model_type" && !qwen3_ignored(key) { fail ConfigError.Unknown { key } }
+        else if key != "model_type" && key != "architectures" && !qwen3_ignored(key) { fail ConfigError.Unknown { key } }
     }
-    for k in ["model_type","num_hidden_layers","max_window_layers","hidden_size","intermediate_size","num_attention_heads",
+    for k in ["model_type","architectures","num_hidden_layers","max_window_layers","hidden_size","intermediate_size","num_attention_heads",
         "num_key_value_heads","head_dim","max_position_embeddings","vocab_size","rope_theta","bos_token_id","eos_token_id",
         "rms_norm_eps","hidden_act","torch_dtype","tie_word_embeddings","attention_bias","use_sliding_window","rope_scaling",
         "sliding_window"] {
@@ -275,6 +298,30 @@ priv fn shard_index(bytes: [u8], wanted: [Weight], total: u64) -> ShardIndex fai
     ShardIndex { files: shards, placed }
 }
 
+// ---- Links ----
+
+priv fn is_separator(c: u8) -> bool { c == 47 || c == 92 }
+
+// True if the resolved path `found` is `file` directly in the resolved folder `root`.
+priv fn is_child(root: str, found: str, file: str) -> bool {
+    let n = root.len()
+    // The root of a drive or file system already ends in a separator.
+    if n > 0 && is_separator(root.byte(n-1)) { n = n-1 }
+    // The separator at n is checked first, so both slices below start and end at a whole character.
+    if found.len() != n+1+file.len() || !is_separator(found.byte(n)) { return false }
+    found[0..n] == root[0..n] && found[(n+1)..found.len()] == file
+}
+
+// The path of `file` in `dir`. A link is refused wherever it leads, before the file
+// is opened. The folder itself may be reached through a link.
+priv fn own_file(dir: str, file: str) -> str needs { std.sys.Fs } fails { Qwen3Error, std.sys.IoError } {
+    let path = std.path.join(dir,file)
+    let root = std.sys.Fs.resolve(dir)?
+    let found = std.sys.Fs.resolve(path)?
+    if !is_child(root,found,file) { fail Qwen3Error.LinkedFile { file: file.clone() } }
+    path
+}
+
 // ---- Inventory ----
 
 // The checked header of shard `s` holds exactly the tensors that the index places
@@ -306,15 +353,15 @@ struct Qwen3 {
 
 priv fn open_qwen3(dir: str, want: Qwen3Config) -> Qwen3 needs { std.sys.Fs }
     fails { ConfigError, Qwen3Error, SafetensorsError, std.sys.IoError } {
-    let config = std.sys.Fs.read_regular_bounded(std.path.join(dir,"config.json"),MAX_CONFIG)?
+    let config = std.sys.Fs.read_regular_bounded(own_file(dir,"config.json")?,MAX_CONFIG)?
     check_qwen3_config(config.view_of(),want)?
-    let text = std.sys.Fs.read_regular_bounded(std.path.join(dir,"model.safetensors.index.json"),MAX_SHARD_INDEX)?
+    let text = std.sys.Fs.read_regular_bounded(own_file(dir,"model.safetensors.index.json")?,MAX_SHARD_INDEX)?
     let wanted = want.weights()
     let map = shard_index(text.view_of(),wanted,want.total_size())?
     let indexes = Vec.new<Index>()
     let slots = Vec.filled<u64>(wanted.len(),UNSET)
     for s in 0..map.files.len() {
-        let ix = open_index(std.path.join(dir,map.files[s]))?
+        let ix = open_index(own_file(dir,map.files[s])?)?
         let found = check_shard(ix.slots,s,map.files[s],wanted,map.placed)?
         for i in 0..found.len() { slots[found[i]] = i }
         indexes.push(ix)
@@ -329,8 +376,10 @@ fn Qwen3.open(dir: str) -> Qwen3 needs { std.sys.Fs }
     open_qwen3(dir,qwen3_4b())?
 }
 
-// Tensor `k` of `m.tensors`, read alone as BF16 bytes. The rules of `Index.entry` apply.
-fn Qwen3.entry(m: Qwen3, k: u64) -> Entry needs { std.sys.Fs } fails { SafetensorsError, std.sys.IoError } {
+// Tensor `k` of `m.tensors`, read alone as BF16 bytes. The rules of `Index.entry` apply,
+// and a shard that has become a link is refused.
+fn Qwen3.entry(m: Qwen3, k: u64) -> Entry needs { std.sys.Fs } fails { Qwen3Error, SafetensorsError, std.sys.IoError } {
     let s = m.placed[k]
-    m.indexes[s].entry(std.path.join(m.dir,m.files[s]),m.slots[k])?
+    let path = own_file(m.dir,m.files[s])?
+    m.indexes[s].entry(path,m.slots[k])?
 }

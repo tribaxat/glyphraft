@@ -8,7 +8,7 @@ priv fn qwen3_config_outcome(text: str) -> str {
         ConfigError.TooLong { .. } => "TooLong", ConfigError.Json { .. } => "Json", ConfigError.NotObject => "NotObject",
         ConfigError.Duplicate { key } => "Duplicate $key", ConfigError.Missing { key } => "Missing $key",
         ConfigError.Unknown { key } => "Unknown $key", ConfigError.Unsupported { key } => "Unsupported $key",
-        Qwen3Error.Architecture { model_type, excluded } => "Architecture $model_type $excluded", _ => "other",
+        Qwen3Error.Architecture { declared, excluded } => "Architecture $declared $excluded", _ => "other",
     }
 }
 
@@ -46,6 +46,21 @@ test "qwen3 names broader architecture families" {
     qwen3_config_case("\"architectures\"","\"vision_config\":{},\n\"architectures\"","Unknown vision_config")
 }
 
+test "qwen3 refuses another class in architectures under the dense model type" {
+    let dense = "[\"Qwen3ForCausalLM\"]"
+    qwen3_config_case(dense,"[ \"Qwen3ForCausalLM\" ]","ok")
+    qwen3_config_case(dense,"[\"Qwen3MoeForCausalLM\"]","Architecture Qwen3MoeForCausalLM Excluded.MixtureOfExperts")
+    qwen3_config_case(dense,"[\"Qwen3NextForCausalLM\"]","Architecture Qwen3NextForCausalLM Excluded.MixtureOfExperts")
+    qwen3_config_case(dense,"[\"Qwen3VLForConditionalGeneration\"]","Architecture Qwen3VLForConditionalGeneration Excluded.Vision")
+    qwen3_config_case(dense,"[\"Qwen3VLMoeForConditionalGeneration\"]","Architecture Qwen3VLMoeForConditionalGeneration Excluded.Vision")
+    qwen3_config_case(dense,"[\"Qwen3ForSequenceClassification\"]","Architecture Qwen3ForSequenceClassification Excluded.OtherFamily")
+    // The dense class does not excuse a second one.
+    qwen3_config_case(dense,"[\"Qwen3ForCausalLM\",\"Qwen3MoeForCausalLM\"]","Architecture Qwen3MoeForCausalLM Excluded.MixtureOfExperts")
+    for value in ["[]","null","\"Qwen3ForCausalLM\"","[1]","[\"Qwen3ForCausalLM\",\"Qwen3ForCausalLM\"]","{\"0\":\"Qwen3ForCausalLM\"}"] {
+        qwen3_config_case(dense,value,"Unsupported architectures")
+    }
+}
+
 test "qwen3 refuses every changed setting" {
     // Another dense size of the same family.
     qwen3_config_case("\"hidden_size\":2560","\"hidden_size\":4096","Unsupported hidden_size")
@@ -73,7 +88,7 @@ test "qwen3 refuses every changed setting" {
 }
 
 test "qwen3 refuses missing, repeated and malformed settings" {
-    for key in ["model_type","num_hidden_layers","max_window_layers","hidden_size","intermediate_size","num_attention_heads",
+    for key in ["model_type","architectures","num_hidden_layers","max_window_layers","hidden_size","intermediate_size","num_attention_heads",
         "num_key_value_heads","head_dim","max_position_embeddings","vocab_size","rope_theta","bos_token_id","eos_token_id",
         "rms_norm_eps","hidden_act","torch_dtype","tie_word_embeddings","attention_bias","use_sliding_window","rope_scaling",
         "sliding_window"] {
@@ -185,7 +200,7 @@ priv fn write_qwen3(dir: str, f: Qwen3Source) needs { std.sys.Fs } fails { Safet
 priv fn qwen3_open_outcome(dir: str) -> str needs { std.sys.Fs } {
     try { let _ = open_qwen3(dir,qwen3_tiny())?; "ok" } catch {
         Qwen3Error.Missing { name } => "Missing $name", Qwen3Error.Unknown { name } => "Unknown $name",
-        Qwen3Error.Misplaced { name, file } => "Misplaced $name $file",
+        Qwen3Error.Misplaced { name, file } => "Misplaced $name $file", Qwen3Error.LinkedFile { file } => "LinkedFile $file",
         Qwen3Error.Type { name } => "Type $name", Qwen3Error.Shape { name } => "Shape $name",
         Qwen3Error.TiedOutput => "TiedOutput", Qwen3Error.TotalSize { .. } => "TotalSize",
         ConfigError.Unsupported { key } => "Unsupported $key",
@@ -344,6 +359,60 @@ test "qwen3 checks the configuration and the index before it opens a shard" {
     }
 }
 
+test "qwen3 refuses a linked shard and reads the regular file in its place" {
+    provide { std.sys.Host } {
+    let dir = std.r#test.TempDir.with_prefix("glyphraft")?.keep()
+    let inside = std.path.join(dir,"qwen3-inside")
+    let outside = std.path.join(dir,"qwen3-outside")
+    std.sys.Fs.make_dir_all(inside)?
+    std.sys.Fs.make_dir_all(outside)?
+    let f = qwen3_source()
+    write_qwen3(inside,f)?
+    // The target is a valid shard with one other payload byte, so only the link gives it away.
+    let other = f.clone()
+    assert other.shards[1].entries[0].data[0] != 255
+    other.shards[1].entries[0].data[0] = 255
+    write_qwen3(outside,other)?
+    let shard = shard_path(inside,2)
+    let m = open_qwen3(inside,qwen3_tiny())?
+    let first = provide { Interrupt(6) } {
+        // Without the check, the bytes outside the folder are what a reader gets.
+        let ix = open_index(shard)?
+        ix.entry(shard,0)?.data[0]
+    }
+    assert first == 255
+    let linked = provide { Interrupt(6) } { qwen3_open_outcome(inside) }
+    assert linked == "LinkedFile model-00002-of-00003.safetensors"
+    // A shard that became a link after the inventory was made. The other shards stay readable.
+    for k in 0..m.tensors.len() {
+        let got = provide { Interrupt(6) } {
+            try { let _ = m.entry(k)?; "read" } catch { Qwen3Error.LinkedFile { .. } => "linked", _ => "other" }
+        }
+        let want = if m.placed[k] == 1 { "linked" } else { "read" }
+        if got != want { std.test.fail_msg("${m.tensors[k].name}: got $got, want $want") }
+    }
+    assert qwen3_open_outcome(inside) == "ok"
+    std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+test "qwen3 tells a file of the folder by its resolved path" {
+    assert is_child("/models","/models/a.json","a.json")
+    assert is_child("C:\\models","C:\\models\\a.json","a.json")
+    assert is_child("/","/a.json","a.json")
+    assert is_child("/mod\u{e9}les","/mod\u{e9}les/a.json","a.json")
+    // Another folder, also of the same length, a folder below, another name and the folder itself.
+    for found in ["/other/a.json","/modelz/a.json","/models2/a.json","/models/sub/a.json","/models/b.json","/models","/a.json",""] {
+        if is_child("/models",found,"a.json") { std.test.fail_msg("accepted $found") }
+    }
+    // The separator would fall inside a character.
+    assert !is_child("/ab","/a\u{e9}/a","aa")
+    provide { std.sys.Host } {
+    // A relative folder.
+    assert own_file(FIXTURE_DIR,"config.json")? == std.path.join(FIXTURE_DIR,"config.json")
+    }
+}
+
 // ---- Shard index ----
 
 priv fn qwen3_kind(e: Qwen3Error) -> str {
@@ -354,7 +423,7 @@ priv fn qwen3_kind(e: Qwen3Error) -> str {
         .UnsafePath { .. } => "UnsafePath", .ShardName { file: name } => "ShardName $name",
         .Duplicate { name } => "Duplicate $name", .Missing { name } => "Missing $name", .Unknown { name } => "Unknown $name",
         .Misplaced { name, .. } => "Misplaced $name", .Type { name } => "Type $name", .Shape { name } => "Shape $name",
-        .TiedOutput => "TiedOutput",
+        .TiedOutput => "TiedOutput", .LinkedFile { file: name } => "LinkedFile $name",
     }
 }
 

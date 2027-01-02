@@ -33,16 +33,19 @@ General Qwen support ([#5](https://github.com/tribaxat/glyphraft/issues/5)) stay
 | `head_dim` | 128 | `rope_scaling`, `sliding_window` | `null` |
 | `max_position_embeddings` | 40960 | `bos_token_id` | 151643 |
 | `vocab_size` | 151936 | `eos_token_id` | 151645 |
+| `architectures` | `["Qwen3ForCausalLM"]` | | |
 
-`architectures`, `attention_dropout`, `initializer_range`, `transformers_version` and `use_cache` are ignored. Any other key fails with `Unknown`, for example `num_experts` or `vision_config` under the dense `model_type`.
+`attention_dropout`, `initializer_range`, `transformers_version` and `use_cache` are ignored. Any other key fails with `Unknown`, for example `num_experts` or `vision_config` under the dense `model_type`.
 
-The family is judged before all other settings. A different `model_type` fails with `Architecture`, which carries the type and the reason:
+The family is judged before all other settings, from `model_type` and from every class in `architectures`. The first one that is not the dense model fails with `Architecture`, which carries the declared name and the reason. A dense `model_type` therefore does not excuse a class of another family, and the dense class does not excuse a second one.
 
-| Reason | `model_type` |
-| --- | --- |
-| `Vision` | Contains `_vl` or `omni` |
-| `MixtureOfExperts` | Contains `moe`, or is `qwen3_next` |
-| `OtherFamily` | Anything else, such as `qwen2` or `llama` |
+| Reason | `model_type` | Class in `architectures` |
+| --- | --- | --- |
+| `Vision` | Contains `_vl` or `omni` | Contains `VL` or `Omni`, such as `Qwen3VLForConditionalGeneration` |
+| `MixtureOfExperts` | Contains `moe` or `qwen3_next` | Contains `Moe` or `Qwen3Next`, such as `Qwen3MoeForCausalLM` |
+| `OtherFamily` | Anything else, such as `qwen2` or `llama` | Anything else, such as `Qwen3ForSequenceClassification` |
+
+An `architectures` value that is no list of names, is empty or repeats the dense class fails with `Unsupported`.
 
 The tests hold the same values as text. They show that the parser enforces the table, not that the table equals a published file. Compare it with the `config.json` of the model you use.
 
@@ -66,7 +69,7 @@ The shapes give 4,022,468,096 parameters and 8,044,936,192 bytes. The token tabl
 
 ## Order of the checks
 
-Every step finishes before the next one starts. Payload memory is allocated only by `Qwen3.entry`.
+Every step finishes before the next one starts. Payload memory is allocated only by `Qwen3.entry`. Each file must pass the [link check](#links) before it is opened.
 
 1. `config.json`, at most 1 MiB and 16 levels deep.
 2. `model.safetensors.index.json`, at most 1 MiB and 2 levels deep. It has exactly `metadata` with `total_size` and `weight_map`.
@@ -78,7 +81,8 @@ Every step finishes before the next one starts. Payload memory is allocated only
 
 | Error | Cause |
 | --- | --- |
-| `Architecture` | Another model family |
+| `Architecture` | `model_type` or `architectures` declares another model family |
+| `LinkedFile` | A file of the folder is a link |
 | `IndexTooLong`, `IndexJson`, `IndexNotObject` | The index is too large or no JSON object |
 | `IndexField` | A missing, repeated, unknown or mistyped field of the index |
 | `UnsafePath`, `ShardName` | A path outside the folder or an irregular set of shards |
@@ -90,7 +94,18 @@ Every step finishes before the next one starts. Payload memory is allocated only
 
 Settings fail with `ConfigError`, damaged shards with `SafetensorsError` and a missing file with `IoError`. A tensor twice in one shard is a `Duplicate` of `SafetensorsError`.
 
-A link with a valid shard name is followed, so choose a folder you trust to hold only model files. The files must not change while the inventory is in use. `Qwen3.entry` refuses a shard whose size changed and does not notice other changes, see [streaming](safetensors.md#streaming). It does not search for NaN or infinite values.
+### Links
+
+`config.json`, the index and each shard must be files of the folder itself. Before one is opened, the filesystem resolves the folder and the file. The result must be the same name directly in the resolved folder, otherwise the file is refused with `LinkedFile`. `Qwen3.entry` repeats this before it reads a tensor.
+
+- Every link is refused, also one that stays inside the folder. A model folder made of links, such as a download cache, must be copied to real files first.
+- The folder itself may be reached through a link.
+- A hard link is an ordinary file of the folder and is not noticed.
+- On Windows the file name on disk must have the same case as in the index if the system resolves it to the stored case.
+
+### Changes while in use
+
+The files must not change while the inventory is in use. A link that replaces a file between the check and the opening is not noticed. `Qwen3.entry` refuses a shard whose size changed and does not notice other changes, see [streaming](safetensors.md#streaming). It does not search for NaN or infinite values.
 
 ## Verification
 
@@ -103,6 +118,20 @@ The tests in [qwen3_tests.blood](../qwen3_tests.blood) generate all inputs and n
 
 - **Sharded fixture.** `qwen3_source()` builds 24 tensors in 3 shards: 2 layers, width 20, 4 query heads, 2 shared heads of width 8, hidden width 24 and 40 tokens. Its 7,652 BF16 values have the bits 0, 1, 2 and so on in file order, 15,304 bytes in total. That formula and the table `qwen3_tiny_table()` identify the fixture. Each tensor is read back from its shard and compared byte by byte.
 - **Refusals.** Missing, repeated, misplaced and unknown tensors, out-of-range offsets, cut and extended files, unsafe paths, irregular shard names, wrong types and wrong shapes, each beside a valid control. The shapes include keys without grouping, a norm over all heads and a transposed projection.
+- **Links.** The package cannot create a symbolic link, so the filesystem layer in [safetensors_files_tests.blood](../safetensors_files_tests.blood) simulates one: the second shard resolves to and opens a file in another folder. That target is a valid shard with one changed byte. The same folder with the regular file is the control. A link made by the operating system is not tested.
 - **Real dimensions.** Headers for all 398 tensors in 3 shards are built as text, without payload, and pass the same functions with the pinned configuration. The names and shapes come from a separate table in the tests.
 
 The small fixture passes through the private function behind `Qwen3.open`, which takes the expected configuration. The public function accepts the pinned model only, and a test confirms that it refuses the fixture.
+
+### Recorded run
+
+Commit `ea9ef9442e58269d823fedceff006e0c17f0b138`, with the sharded fixture described above and exact comparisons:
+
+| Command | Exit code | Time | Result |
+| --- | ---: | ---: | --- |
+| `pwsh -NoProfile -File build.ps1` | 0 | 85.5 s | 139 tests executed, 139 passed, 0 failed, 0 skipped |
+| The tests this import added, run alone by the project's coordinator | 0 | 5.0 s | 14 tests executed, 14 passed, 0 failed, 0 skipped |
+
+This run is older than the link check and the check of `architectures`. In that commit a linked shard was followed and a class of another family was ignored, which a review found. The run says nothing about the two checks.
+
+Not verified: the configuration, tensor names and shapes against the published model files. That needs the files of the model, and no test here downloads them.
