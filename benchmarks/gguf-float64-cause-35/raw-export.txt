@@ -1,0 +1,32 @@
+== 2x64
+tensors in file 28 expected 28
+compared 132992 elements bit for bit, 0 differ
+exit 0
+== 4x128
+tensors in file 52 expected 52
+compared 859136 elements bit for bit, 0 differ
+exit 0
+== 4x128-context-4096
+tensors in file 52 expected 52
+compared 859136 elements bit for bit, 0 differ
+exit 0
+== 4x128-past-stored-1024
+tensors in file 52 expected 52
+compared 859136 elements bit for bit, 0 differ
+exit 0
+== 2x2048-64-heads
+tensors in file 28 expected 28
+compared 101773312 elements bit for bit, 0 differ
+exit 0
+== 2x2048-random-weights
+tensors in file 28 expected 28
+compared 101773312 elements bit for bit, 0 differ
+exit 0
+== 2x2048-64-heads-unordered (wrong copy, must differ)
+tensors in file 28 expected 28
+mismatch blk.0.attn_qkv.weight 7864320 of 12582912 elements
+mismatch blk.0.attn_qkv.bias 3840 of 6144 elements
+mismatch blk.1.attn_qkv.weight 7864320 of 12582912 elements
+mismatch blk.1.attn_qkv.bias 3840 of 6144 elements
+compared 101773312 elements bit for bit, 15736320 differ
+exit 1

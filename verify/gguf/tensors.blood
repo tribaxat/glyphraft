@@ -1,0 +1,99 @@
+namespace ggufcheck
+
+// `ggufcheck tensors CHECKPOINT GGUF` (GlyphRaft #35, hypothesis 4 of benchmarks/gguf-float64-cause-35/protocol.md):
+// does the GGUF hold exactly the checkpoint's weights? Every element of every tensor is compared bit for bit with
+// the checkpoint's parameter it must come from, the query and key rows put back in BloodTorch's order
+// (source_row in main.blood, which is docs/gguf.md's rule). The layout comes from BloodTorch's GPT, not from
+// gguf.blood, and no code of the writer is used.
+
+struct Want { name: str, at: u64, rows: u64, cols: u64, ne: Vec<u64>, reorder: bool }
+
+fn want(move name: str, at: u64, rows: u64, cols: u64, move ne: Vec<u64>, reorder: bool) -> Want {
+    Want { name, at, rows, cols, ne, reorder }
+}
+
+fn shape(a: u64, b: u64) -> Vec<u64> {
+    let v = Vec.new<u64>()
+    v.push(a)
+    if b > 0 { v.push(b) }
+    v
+}
+
+fn wants(g: bloodtorch.GPT) -> Vec<Want> {
+    let w = g.width
+    let out = Vec.new<Want>()
+    out.push(want("token_embd.weight",0,g.vocab,w,shape(w,g.vocab),false))
+    for i in 0..g.layers {
+        let b = g.block(i)
+        out.push(want("blk.$i.attn_norm.weight",b.n1,1,w,shape(w,0),false))
+        out.push(want("blk.$i.attn_norm.bias",b.n1+w,1,w,shape(w,0),false))
+        out.push(want("blk.$i.attn_qkv.weight",b.qkv.offset,3*w,w,shape(w,3*w),true))
+        out.push(want("blk.$i.attn_qkv.bias",b.qkv.offset+3*w*w,3*w,1,shape(3*w,0),true))
+        out.push(want("blk.$i.attn_output.weight",b.out.offset,w,w,shape(w,w),false))
+        out.push(want("blk.$i.attn_output.bias",b.out.offset+w*w,w,1,shape(w,0),false))
+        out.push(want("blk.$i.ffn_norm.weight",b.n2,1,w,shape(w,0),false))
+        out.push(want("blk.$i.ffn_norm.bias",b.n2+w,1,w,shape(w,0),false))
+        out.push(want("blk.$i.ffn_up.weight",b.up.offset,4*w,w,shape(w,4*w),false))
+        out.push(want("blk.$i.ffn_up.bias",b.up.offset+4*w*w,4*w,1,shape(4*w,0),false))
+        out.push(want("blk.$i.ffn_down.weight",b.down.offset,w,4*w,shape(4*w,w),false))
+        out.push(want("blk.$i.ffn_down.bias",b.down.offset+4*w*w,w,1,shape(w,0),false))
+    }
+    out.push(want("output_norm.weight",g.start(g.layers),1,w,shape(w,0),false))
+    out.push(want("output_norm.bias",g.start(g.layers)+w,1,w,shape(w,0),false))
+    out.push(want("output.weight",0,g.vocab,w,shape(w,g.vocab),false))
+    out
+}
+
+// Lines of the report, and whether every tensor matched.
+fn tensor_report(g: bloodtorch.GPT, p: [f32], bytes: [u8]) -> (Vec<str>, bool) fails { Problem } {
+    let out = Vec.new<str>()
+    let r = std.bytes.Reader.new(bytes)
+    let _ = r.skip(8)
+    let tensors = r.u64_le() ?? 0
+    let count = r.u64_le() ?? 0
+    for _ in 0..count {
+        let _ = text_of(mut r)
+        let kind = r.u32_le() ?? 0
+        skip(mut r,kind)
+    }
+    let names = Vec.new<str>()
+    let nes = Vec.new<Vec<u64>>()
+    let types = Vec.new<u32>()
+    let offsets = Vec.new<u64>()
+    for _ in 0..tensors {
+        names.push(std.text.from_utf8_slice(text_of(mut r).view_of()) ?? "")
+        let ne = Vec.new<u64>()
+        for _ in 0..(r.u32_le() ?? 0) { ne.push(r.u64_le() ?? 0) }
+        nes.push(ne)
+        types.push(r.u32_le() ?? 99)
+        offsets.push(r.u64_le() ?? 0)
+    }
+    let data = (r.pos()+31)/32*32
+    let all = wants(g)
+    let ok = tensors == all.len()
+    out.push("tensors in file $tensors expected ${all.len()}")
+    let elements: u64 = 0
+    let bad: u64 = 0
+    for x in all {
+        let at = names.len()
+        for i in 0..names.len() { if names[i] == x.name { at = i } }
+        if at == names.len() { out.push("missing ${x.name}"); ok = false; continue }
+        let n = x.rows*x.cols
+        if nes[at] != x.ne || types[at] != 0 || data+offsets[at]+4*n > bytes.len() {
+            out.push("wrong shape, type or extent ${x.name}")
+            ok = false
+            continue
+        }
+        let wrong: u64 = 0
+        for k in 0..n {
+            let row = k/x.cols
+            let src = x.at+(if x.reorder { source_row(row,g.width) } else { row })*x.cols+k%x.cols
+            if std.bytes.load_u32_le(bytes,data+offsets[at]+4*k) != p[src].to_bits() { wrong = wrong+1 }
+        }
+        elements = elements+n
+        bad = bad+wrong
+        if wrong > 0 { out.push("mismatch ${x.name} $wrong of $n elements"); ok = false }
+    }
+    out.push("compared $elements elements bit for bit, $bad differ")
+    (out, ok)
+}
