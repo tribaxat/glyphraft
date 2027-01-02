@@ -127,11 +127,11 @@ let file = glyphraft.gguf_checkpoint(bytes,request)?
 
 Every manifest test has `inspect` in its name, and the test of the refused export has `consent`. After the session setup in the [root guide](../AGENTS.md), `.tools\bin\blood.exe test -k inspect` and `.tools\bin\blood.exe test -k consent` run them.
 
-**Recorded run.** GlyphRaft `efce4a56d618a91a0e9ef7968a3c1d44f88c4c6a`, BloodTorch v0.6.2. The run includes the consent tests of the library and of the program's export:
+**Recorded run.** GlyphRaft `38582c391aa406ba8d16a3defae6c495440e2346`, BloodTorch v0.6.2. The run includes the consent tests of the library and of the program's export, and the tests of JSON text that names an unknown architecture:
 
-- `pwsh -NoProfile -File build.ps1`, exit 0: `ok listed=0 picked=115 executed=115 passed=115 failed=0 skipped=0 refused=0`.
-- The focused tests, run by the coordinator's own script (`focused-tests.ps1 inspect consent companion stored_context`, not in this repository), exit 0: `ok listed=0 picked=12 executed=12 passed=12 failed=0 skipped=0 refused=0`.
-- The same script for every test that this work had added or changed, exit 0: `ok listed=0 picked=24 executed=24 passed=24 failed=0 skipped=0 refused=0`. It includes the `model_type` counterexamples and both export tests in `cli/write_tests.blood`.
+- `pwsh -NoProfile -File build.ps1`, exit 0: `ok listed=0 picked=116 executed=116 passed=116 failed=0 skipped=0 refused=0`.
+- The focused tests, run by the coordinator's own script (`focused-tests.ps1 inspect consent companion stored_context`, not in this repository), exit 0: `ok listed=0 picked=13 executed=13 passed=13 failed=0 skipped=0 refused=0`.
+- The same script for every test that this work had added or changed, exit 0: `ok listed=0 picked=25 executed=25 passed=25 failed=0 skipped=0 refused=0`. It includes the `model_type` and `architectures` counterexamples and the tests of the program's export and of its adapter refusals in `cli/write_tests.blood`.
 - `pwsh -NoProfile -File verify/gguf_cli.ps1`, exit 0: `glyphraft-gguf prints one status line for every case, and no refusal leaves a file`.
 - `verify/gguf.ps1` with the llama.cpp CPU build of `08b5e678`, started by the coordinator's script `glyphraft-llama.ps1`, exit 0: `GGUF export matches llama.cpp, and both wrong copies fail`.
 - `verify/gguf_merges.ps1` with the same build and script, exit 0: `predictions match for the same IDs, and both wrong copies fail`. It also printed `no rule of 69 matches every case`.
@@ -148,7 +148,7 @@ Both models were trained for 300 steps, and both exports continued greedily with
 What the run covers:
 
 - **Companions.** The run includes the comparison of the reader's keys, tensors and file length with the base model's list, the exports with a declared adapter and with both companions, and the test of added keys, tensors and bytes.
-- **Not in this run.** At this revision any object with `rank` 4 and no `model_type` was an adapter, also one that named an unknown architecture through `architectures`. The rule that refuses it and its tests, in `gguf_tests.blood` and `cli/write_tests.blood`, are newer and have no recorded result yet.
+- **Unknown architecture.** The run includes the rule that JSON text with `rank` 4 is no adapter when it names an architecture or holds unidentified contents. Its tests passed: `JSON text that names an architecture or unidentified contents next to rank four does not inspect as an adapter` and the refusal by kind in `gguf_tests.blood`, and the program's `damaged` status line in `cli/write_tests.blood`. The earlier recorded revision `efce4a56` did not have this rule and took any object with `rank` 4 and no `model_type` for an adapter.
 - **Fixtures.** Generated in `gguf_tests.blood`, no files: models of 2 layers and width 64 with the fixed seeds 3, 5, 7 and 9, vocabulary 257, 260 (3 merges) and 261 (4 merges, two with the same text), a model of the same size with auxiliary memory (seed 3), an external index without rows, JSON texts, and stubs with the tags `BTP1`, `BTA1` and `BTV1`.
 - **Tolerances.** Every manifest check is an exact comparison. Only the logits against llama.cpp have a tolerance, 1e-3 absolute.
 - **Failures.** None in this run. An earlier review had read from the source that at revision `e455a014` the export returned the bytes of a model with merges without consent, although the inspection reported `needs_consent`. The export functions now take the request and refuse, see [consent](#consent), and this recorded run covers that refusal in the focused consent test.
