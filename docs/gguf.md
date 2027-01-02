@@ -114,18 +114,18 @@ let file = glyphraft.gguf_checkpoint(bytes,request)?
 
 Every manifest test has `inspect` in its name, and the test of the refused export has `consent`. After the session setup in the [root guide](../AGENTS.md), `.tools\bin\blood.exe test -k inspect` and `.tools\bin\blood.exe test -k consent` run them.
 
-**Recorded run.** GlyphRaft `e455a0147fcdcaeb1b529d2261ac3a9ac62c2a0a`, BloodTorch v0.6.2. This revision is from before the export functions required consent, so the run does not cover that change, and no run of it is recorded yet:
+**Recorded run.** GlyphRaft `a7320d01035baafdc5c538aba5218ed702d72f43`, BloodTorch v0.6.2. This revision requires consent in the library export functions and is covered by the focused consent test:
 
-- `pwsh -NoProfile -File build.ps1`, exit 0: `ok listed=0 picked=112 executed=112 passed=112 failed=0 skipped=0 refused=0`.
-- The focused tests, run by the coordinator's own script (`focused-tests.ps1 inspect consent companion stored_context`, not in this repository), exit 0: `ok listed=0 picked=9 executed=9 passed=9 failed=0 skipped=0 refused=0`.
-- The same script for every test that this work had added or changed, exit 0: `ok listed=0 picked=12 executed=12 passed=12 failed=0 skipped=0 refused=0`. It includes the JSON identity counterexamples and the CLI refusal test in `cli/write_tests.blood`.
+- `pwsh -NoProfile -File build.ps1`, exit 0: `ok listed=0 picked=113 executed=113 passed=113 failed=0 skipped=0 refused=0`.
+- The focused tests, run by the coordinator's own script (`focused-tests.ps1 inspect consent companion stored_context`, not in this repository), exit 0: `ok listed=0 picked=10 executed=10 passed=10 failed=0 skipped=0 refused=0`.
+- The same script for every test that this work had added or changed, exit 0: `ok listed=0 picked=22 executed=22 passed=22 failed=0 skipped=0 refused=0`. It includes the JSON identity counterexamples and the CLI refusal test in `cli/write_tests.blood`.
 - `pwsh -NoProfile -File verify/gguf_cli.ps1`, exit 0: `glyphraft-gguf prints one status line for every case, and no refusal leaves a file`.
 
 What the run covers:
 
 - **Fixtures.** Generated in `gguf_tests.blood`, no files: models of 2 layers and width 64 with the fixed seeds 3, 5, 7 and 9, vocabulary 257, 260 (3 merges) and 261 (4 merges, two with the same text), a model of the same size with auxiliary memory (seed 3), an external index without rows, JSON texts, and stubs with the tags `BTP1`, `BTA1` and `BTV1`.
 - **Tolerances.** None. Every manifest check is an exact comparison.
-- **Failures.** None in this run. A later review read from the source that at this revision the export returned the bytes of a model with merges without consent, although the inspection reported `needs_consent`. The export functions now take the request and refuse, see [consent](#consent).
+- **Failures.** None in this run. An earlier review had read from the source that at revision `e455a014` the export returned the bytes of a model with merges without consent, although the inspection reported `needs_consent`. The export functions now take the request and refuse, see [consent](#consent), and this recorded run covers that refusal in the focused consent test.
 - **Earlier finding.** At `36de833` the conversion judged auxiliary memory from the header before it restored the file, while the inspection restored it first, so the two could disagree on a truncated memory checkpoint. The conversion now restores the file first, so both report `damaged`, and a ninth manifest test cuts a BT03 and a BT02 file at three places with the complete files as controls.
 - **Failed runs of the ninth test.** Before the recorded run, two `build.ps1` runs exited 1 with `picked=112 executed=112 passed=111 failed=1`, both from the test itself:
   - At `70bf994` the test made its legacy file with `bloodtorch.encode`, which stops the program for a model with auxiliary memory, so none of its checks ran. It now writes the BT02 header through `bloodtorch.Snapshot`.
