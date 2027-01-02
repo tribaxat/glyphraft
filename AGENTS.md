@@ -67,6 +67,10 @@ Codex finds the skills in `.agents/skills/`. Claude Code does not look there, so
 
 Review independently of the implementation. Apply both reviews when scopes overlap. Report findings with location, impact and evidence. Fix them and repeat affected checks.
 
+## Optional session coordination
+
+For owner-enabled multi-session work, use [coordinate-work](.agents/skills/coordinate-work/SKILL.md), [coordinate-handoff](.agents/skills/coordinate-handoff/SKILL.md) and [coordinate-review](.agents/skills/coordinate-review/SKILL.md) with the optional external `coord` CLI. These workflows add no authority. Normal local work needs no coordinator.
+
 ## Working agreements
 
 - Keep the diff small and preserve unrelated changes, including untracked files.
