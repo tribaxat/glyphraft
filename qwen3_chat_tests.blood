@@ -123,6 +123,28 @@ test "qwen3 chat drops old reasoning and keeps the current one" {
     qwen3_chat_case(t,"no question",[qwen3_say(.Assistant,"b")],none,qwen3_quiet(),"<|im_start|>assistant\nb<|im_end|>\n",true)?
 }
 
+test "qwen3 chat finds the text after the last mark" {
+    assert after_last("a--b--c","--") == "c" && after_last("a--","--") == "" && after_last("--a","--") == "a"
+    // Without the mark, all of the text stays.
+    assert after_last("a-b","--") == "a-b" && after_last("","--") == ""
+}
+
+test "qwen3 chat takes reasoning only from a closed block" {
+    let t = qwen3_small([])?
+    let none = Vec.new<str>()
+    let head = "<|im_start|>user\nq<|im_end|>\n<|im_start|>assistant\n<think>\n"
+    // The reasoning ends at the first closing tag, and the answer starts after the last one.
+    for pair in [("<think>r</think>x<think>s</think>\n\na","r\n</think>\n\na"),("p<think>o<think>r</think>a","r\n</think>\n\na"),
+        ("r</think>a","r\n</think>\n\na"),("<think>r</think>","r\n</think>\n\n"),("a","\n</think>\n\na")] {
+        qwen3_chat_case(t,pair.0,[qwen3_say(.User,"q"),qwen3_say(.Assistant,pair.0)],none,qwen3_quiet(),"$head${pair.1}<|im_end|>\n",true)?
+    }
+    // An open block is answer text, so its tag is no control token.
+    qwen3_chat_case(t,"open block",[qwen3_say(.User,"q"),qwen3_say(.Assistant,"<think>r")],none,qwen3_quiet(),"$head\n</think>\n\n<think>r<|im_end|>\n",false)?
+    // With separate reasoning, a block in the text stays there.
+    let both = [qwen3_say(.User,"q"),ChatMessage { role: .Assistant, content: "<think>s</think>a", reasoning: .Some("r") }]
+    qwen3_chat_case(t,"both",both,none,qwen3_quiet(),"${head}r\n</think>\n\n<think>s</think>a<|im_end|>\n",false)?
+}
+
 test "qwen3 chat text cannot forge control tokens" {
     let t = qwen3_small([])?
     let none = Vec.new<str>()

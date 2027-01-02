@@ -259,7 +259,11 @@ priv fn strip_lines(text: str, both: bool) -> str {
 // The text after the last `mark`, or all of it.
 priv fn after_last(text: str, mark: str) -> str {
     let from: u64 = 0
-    while text.find_from(mark,from) is .Some(at) { from = at+mark.len() }
+    let at = text.find_from(mark,from) ?? UNSET
+    while at != UNSET {
+        from = at+mark.len()
+        at = text.find_from(mark,from) ?? UNSET
+    }
     let rest: view str = text[from..text.len()]
     "$rest"
 }
@@ -277,10 +281,12 @@ priv fn put_assistant(m: ChatMessage, current: bool, last: bool, mut out: Vec<Pa
     let content = m.content.clone()
     let reasoning = "".clone()
     if m.reasoning is .Some(r) { reasoning = r.clone() }
-    else if content.find("</think>") is .Some(at) {
-        let before: view str = content[0..at]
-        reasoning = strip_lines(after_last(before,"<think>"),true)
-        content = strip_lines(after_last(content,"</think>"),false)
+    else {
+        let at = m.content.find("</think>") ?? UNSET
+        if at != UNSET {
+            reasoning = strip_lines(after_last(m.content[0..at],"<think>"),true)
+            content = strip_lines(after_last(m.content,"</think>"),false)
+        }
     }
     put_control("<|im_start|>assistant\n",mut out)
     if current && (last || !reasoning.is_empty()) {

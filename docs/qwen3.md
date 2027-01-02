@@ -155,7 +155,7 @@ let p = t.chat(messages,[],glyphraft.ChatOptions { thinking: false })?
 ```
 
 - **Messages.** Roles are system, user, assistant and tool. An assistant message may have `reasoning` and `calls`. In another role they fail with `Dropped`, because the template would leave them out. An empty conversation fails with `NoMessages`.
-- **Reasoning.** As in the template, the reasoning of answers before the last question is left out. A `<think>` block in the text of an assistant counts as reasoning if `reasoning` is absent.
+- **Reasoning.** As in the template, the reasoning of answers before the last question is left out. A `<think>` block in the text of an assistant counts as reasoning if `reasoning` is absent. With several blocks, the reasoning ends at the first `</think>` and the answer starts after the last one. The text between them is left out. A block without `</think>` is answer text.
 - **Tools.** Each tool is the text of one JSON object. An empty list gives a prompt without tools. Tools and `.Json` arguments are written as Python's `json.dumps` writes them, with the keys in their order. `.Raw` arguments are written as they are.
 - **JSON that is refused.** Syntax errors (`Json`), a repeated key (`JsonKey`), more than 64 levels (`JsonDepth`), and numbers that Python may write in another way (`JsonNumber`), such as `1e5` or `1.50`.
 
