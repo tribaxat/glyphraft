@@ -1148,8 +1148,10 @@ test "a declared companion inspects as base only and is never silently dropped" 
     }
 }
 
-// The file with one more string key in front of the others.
-priv fn with_key(bytes: [u8], name: str, value: str) -> Vec<u8> {
+// The file with one more string key in front of the others. The key moves the end of the tensor
+// entries, so the header is padded again and the values follow unchanged. The layout stays valid.
+priv fn with_key(bytes: [u8], name: str, value: str) -> Vec<u8> needs { std.test.Asserts } {
+    let w = walk(bytes)
     let key = std.bytes.of_str(name)
     let text = std.bytes.of_str(value)
     let b = std.bytes.Bytes.new()
@@ -1162,7 +1164,9 @@ priv fn with_key(bytes: [u8], name: str, value: str) -> Vec<u8> {
     b.push_u32_le(8)
     b.push_u64_le(text.len())
     b.push_bytes(text.view_of())
-    b.push_bytes(bytes[24..bytes.len()])
+    b.push_bytes(bytes[24..w.infos_end])
+    while b.len()%32 != 0 { b.push_byte(0) }
+    b.push_bytes(bytes[w.data..bytes.len()])
     std.bytes.Bytes.into_vec(move b)
 }
 
@@ -1197,11 +1201,23 @@ test "the reader that inspects an export finds a companion's key, tensor or byte
     let clean = walk(file.view_of())
     assert clean.beyond_base(file.view_of(),g.layers) == ""
     assert m.disagreement(no_request(),checkpoint.view_of(),file.view_of())? == ""
-    for name in ["adapter.type","glyphraft.external_index"] {
-        let bad = with_key(file.view_of(),name,"lora")
-        let w = walk(bad.view_of())
+    // The last name is a key that a base model may have and this file lacks. Written in the same way
+    // it must pass, so the two companion keys are refused for their names and not for the layout.
+    for name in ["adapter.type","glyphraft.external_index","glyphraft.tokenizer.pre_split"] {
+        let keyed = with_key(file.view_of(),name,"lora")
+        let w = walk(keyed.view_of())
         assert w.keys.len() == 24 && w.text(name) == std.bytes.of_str("lora")
-        assert w.beyond_base(bad.view_of(),g.layers) == "key $name"
+        // Only the header grew: every tensor has its values, and the file ends with the last one.
+        assert w.infos.len() == clean.infos.len() && keyed.len() == w.data+(file.len()-clean.data)
+        for x in clean.infos {
+            let tensor = name_text(x.name.view_of())
+            assert same_bits(w.tensor(keyed.view_of(),tensor),clean.tensor(file.view_of(),tensor))
+        }
+        let want = if name == "glyphraft.tokenizer.pre_split" { "" } else { "key $name" }
+        assert w.beyond_base(keyed.view_of(),g.layers) == want
+        if want != "" {
+            assert m.disagreement(no_request(),checkpoint.view_of(),keyed.view_of())? == "not part of the base model: $want"
+        }
     }
     // An adapter, an index, a position table and a layer the model does not have, each written into
     // the bytes of the file and read from there.
