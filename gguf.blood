@@ -599,9 +599,10 @@ fn compatibility(bytes: [u8], request: CompatibilityRequest) -> Compatibility {
         if tag == TAG_BTP1 { return refused_kind("imported_base","imported_base",UNREAD,request) }
         if is_bta1(bytes) || is_json_adapter(bytes) { return refused_kind("adapter","adapter","",request) }
         if tag == TAG_BTV1 { return refused_kind("paired_weights","visual_parts_missing",UNREAD,request) }
-        // No checkpoint starts with '{'. The manifest says that the text was looked at and not recognized.
-        if bytes[0] == 0x7b { return refused_kind("damaged","damaged","starts like JSON text, without a confirmed rank-four adapter identity",request) }
     }
+    // No checkpoint and no index starts with '{'. The manifest says that the text was looked at and
+    // not recognized, also when it is shorter than a tag.
+    if bytes.len() > 0 && bytes[0] == 0x7b { return refused_kind("damaged","damaged","starts like JSON text, without a confirmed rank-four adapter identity",request) }
     if is_index(bytes) { return refused_kind("document_index","document_index","",request) }
     // Read the header and the state. A damaged file stops here; the reason is "damaged".
     try { describe_bytes(bytes,request)? } catch { _ => refused_kind("damaged","damaged",UNREAD,request) }
