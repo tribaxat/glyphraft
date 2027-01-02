@@ -110,11 +110,12 @@ let file = glyphraft.gguf_checkpoint(bytes,request)?
 - **Without consent.** A checkpoint with BPE merges, or any model with a declared companion, fails with `GgufError.NeedsConsent`. No bytes are returned and `save_gguf` leaves no file. `CompatibilityRequest {}` is enough for a byte-level model without companions.
 - **Agreement.** For one request the export returns bytes exactly when the verdict is not `Unsupported`, and fails with `NeedsConsent` exactly when the reason is `needs_consent`. Another cause, such as auxiliary memory or two tokens with the same text, is named first in both.
 - **Changed calls.** `gguf`, `gguf_checkpoint`, `export_gguf` and `save_gguf` have a new last parameter without a default, so an existing Blood caller must state its request. Before, they returned the bytes of a model with merges also when the inspection reported `Unsupported`.
-- **The program.** `glyphraft-gguf CHECKPOINT OUT` sets `accept_base_only` itself. Its arguments are a contract, and that contract writes a model with merges, reports `merges` in the status line and prints the warning. It has no argument for a companion and so cannot report one as lost. A host that wants to decide first uses the library.
+- **The program.** `glyphraft-gguf CHECKPOINT OUT` sets `accept_base_only` itself. Its arguments are a contract, and that contract writes a model with merges, reports `merges` in the status line and prints the warning, which comes after `OUT` is written. It has no argument for a companion and so cannot report one as lost. A host that wants to decide first uses the library.
+- **Open for the owner.** So the program does not meet the rule that a base-only export is explicitly requested. Its export function already takes the request, and `cli/write_tests.blood` checks that without consent it gives exit status 1 and `needs_consent` before it creates `OUT` or a temporary file. What is missing is an argument that gives the consent and a two-argument command that does not. That makes an existing call with a merges model fail, and `verify/gguf_cli.ps1` and `verify/gguf_merges.ps1`, which expect such a call to write, must pass the new argument in the same change.
 
 Every manifest test has `inspect` in its name, and the test of the refused export has `consent`. After the session setup in the [root guide](../AGENTS.md), `.tools\bin\blood.exe test -k inspect` and `.tools\bin\blood.exe test -k consent` run them.
 
-**Recorded run.** GlyphRaft `a7320d01035baafdc5c538aba5218ed702d72f43`, BloodTorch v0.6.2. This revision requires consent in the library export functions and is covered by the focused consent test:
+**Recorded run.** GlyphRaft `fac942393a06e21454a2753703e55a5ec0f6cae2`, BloodTorch v0.6.2. This revision requires consent in the library export functions and is covered by the focused consent test. It is older than the consent test of the program's export in `cli/write_tests.blood`, which has no recorded run yet:
 
 - `pwsh -NoProfile -File build.ps1`, exit 0: `ok listed=0 picked=113 executed=113 passed=113 failed=0 skipped=0 refused=0`.
 - The focused tests, run by the coordinator's own script (`focused-tests.ps1 inspect consent companion stored_context`, not in this repository), exit 0: `ok listed=0 picked=10 executed=10 passed=10 failed=0 skipped=0 refused=0`.
@@ -123,6 +124,7 @@ Every manifest test has `inspect` in its name, and the test of the refused expor
 
 What the run covers:
 
+- **Not run.** `verify/gguf.ps1` and `verify/gguf_merges.ps1`, which need the llama.cpp build, have no result at this revision. Their results [below](#verification) belong to earlier revisions.
 - **Fixtures.** Generated in `gguf_tests.blood`, no files: models of 2 layers and width 64 with the fixed seeds 3, 5, 7 and 9, vocabulary 257, 260 (3 merges) and 261 (4 merges, two with the same text), a model of the same size with auxiliary memory (seed 3), an external index without rows, JSON texts, and stubs with the tags `BTP1`, `BTA1` and `BTV1`.
 - **Tolerances.** None. Every manifest check is an exact comparison.
 - **Failures.** None in this run. An earlier review had read from the source that at revision `e455a014` the export returned the bytes of a model with merges without consent, although the inspection reported `needs_consent`. The export functions now take the request and refuse, see [consent](#consent), and this recorded run covers that refusal in the focused consent test.

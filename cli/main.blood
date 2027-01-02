@@ -40,18 +40,20 @@ pub fn main() -> u8 {
                 return emit(report(1,"not_enough_memory",",\"bytes\":$needed","refused: the export needs about $needed bytes of memory, more than the $budget available"))
             }
         }
-        emit(export_run(args[0],args[1],0))
+        // The documented two-argument command writes a model with BPE merges and warns about typed
+        // text, so the program accepts a base-only export here, without asking its caller. An opt-in
+        // argument changes that contract and is the owner's decision, see docs/gguf.md#consent.
+        emit(export_run(args[0],args[1],glyphraft.CompatibilityRequest { accept_base_only: true },0))
     }
 }
 
 // Converts CHECKPOINT and writes OUT, and returns the exit status, the status line and the message
-// that main prints. `fault` is the injection of `write_faulty` for the tests in this package, 0 in
-// the program.
-priv fn export_run(checkpoint: str, out: str, fault: u64) -> (u8, str, str) needs { Kernel, std.sys.Fs } {
+// that main prints. A base-only export that `request` does not accept is refused before OUT or a
+// temporary file is created. `fault` is the injection of `write_faulty` for the tests in this
+// package, 0 in the program.
+priv fn export_run(checkpoint: str, out: str, request: glyphraft.CompatibilityRequest, fault: u64) -> (u8, str, str) needs { Kernel, std.sys.Fs } {
     try {
-        // The documented command writes a model with BPE merges and warns about typed text, so the
-        // program accepts a base-only export here. It knows of no index or adapter to declare.
-        let made = glyphraft.export_gguf(checkpoint,glyphraft.CompatibilityRequest { accept_base_only: true })?
+        let made = glyphraft.export_gguf(checkpoint,request)?
         write_faulty(out,made.0.view_of(),fault)?
         let merges = made.1
         // OUT is complete here, so a failed stat only drops the byte count.

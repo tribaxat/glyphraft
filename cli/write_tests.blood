@@ -2,20 +2,67 @@ namespace glyphraft_gguf
 
 // A BT03 checkpoint of 2 layers and width 64 with zero weights, which GlyphRaft accepts as a model
 // (the same file as New-Checkpoint in verify/gguf_cli.ps1).
-priv fn zero_checkpoint() -> Vec<u8> {
-    let p = 257u64*64 + 2*(12*64*64 + 13*64) + 2*64
-    let b = Vec.filled<u8>(48 + 4*p,0)
+priv fn zero_checkpoint() -> Vec<u8> { zero_checkpoint_with(Vec.new<u64>().view_of()) }
+
+// The same model with BPE merges: `parts` holds the left and right token number of each merge in rank order.
+priv fn zero_checkpoint_with(parts: [u64]) -> Vec<u8> {
+    let merges = parts.len()/2
+    let p = (257+merges)*64 + 2*(12*64*64 + 13*64) + 2*64
+    let b = Vec.filled<u8>(48 + 8*merges + 4*p,0)
     for k in 0..4 { b[k] = std.bytes.of_str("BT03")[k] }
     let at = 4
-    for v in [2u64,64,0,0,1,32,1,128,8] { for k in 0..4 { b[at] = ((v >> (8*k)) & 255).to_u8(); at = at + 1 } }
+    for v in [2u64,64,0,merges,1,32,1,128,8] { for k in 0..4 { b[at] = ((v >> (8*k)) & 255).to_u8(); at = at + 1 } }
     for k in 0..8 { b[at] = ((p >> (8*k)) & 255).to_u8(); at = at + 1 }
+    for v in parts { for k in 0..4 { b[at] = ((v >> (8*k)) & 255).to_u8(); at = at + 1 } }
     b
 }
 
 // The status line and the exit status that main prints for an export with `fault` injected in the write.
 priv fn outcome_of(checkpoint: str, out: str, fault: u64) -> (u8, str) needs { Kernel, std.sys.Fs } {
-    let r = export_run(checkpoint,out,fault)
+    outcome_with(checkpoint,out,glyphraft.CompatibilityRequest { accept_base_only: true },fault)
+}
+
+// The same for an export with another request than the one main passes.
+priv fn outcome_with(checkpoint: str, out: str, request: glyphraft.CompatibilityRequest, fault: u64) -> (u8, str) needs { Kernel, std.sys.Fs } {
+    let r = export_run(checkpoint,out,request,fault)
     (r.0, r.1)
+}
+
+test "the program's export refuses a model with merges without consent before any output, and writes it with consent" {
+    provide { std.sys.Host, Kernel } {
+        let dir = std.r#test.TempDir.with_prefix("glyphraft")?.keep()
+        let out = std.path.join(dir,"out.gguf")
+        let plain = std.path.join(dir,"plain.bt03")
+        let merges = std.path.join(dir,"merges.bt03")
+        std.sys.Fs.write(plain,zero_checkpoint())?
+        // ab, abc and bc: three merges with three different texts.
+        std.sys.Fs.write(merges,zero_checkpoint_with([97u64,98,257,99,98,99]))?
+        let refused = "{\"status\":\"refused\",\"exit\":1,\"reason\":\"needs_consent\"}\n"
+
+        // No consent: the refusal, and only the two checkpoints stay in the folder.
+        let silent = outcome_with(merges,out,glyphraft.CompatibilityRequest {},0)
+        assert silent.0 == 1 && silent.1 == refused
+        assert !std.sys.Fs.exists(out)? && std.sys.Fs.list(dir)?.len() == 2
+        // With a fault in the write the answer is still the refusal, so the write is never reached.
+        let before_write = outcome_with(merges,out,glyphraft.CompatibilityRequest {},2)
+        assert before_write.0 == 1 && before_write.1 == refused
+        // A declared companion needs consent too, also for a byte-level model.
+        let indexed = outcome_with(plain,out,glyphraft.CompatibilityRequest { external_index: true },0)
+        assert indexed.0 == 1 && indexed.1 == refused
+        assert std.sys.Fs.list(dir)?.len() == 2
+
+        // Controls: a byte-level model needs no consent, and consent writes the merges and reports their number.
+        let byte = outcome_with(plain,out,glyphraft.CompatibilityRequest {},0)
+        let byte_size = std.sys.Fs.stat(out)?.len
+        assert byte.0 == 0 && byte.1 == "{\"status\":\"ok\",\"exit\":0,\"reason\":\"written\",\"bytes\":$byte_size}\n"
+        std.sys.Fs.remove(out)?
+        let agreed = outcome_with(merges,out,glyphraft.CompatibilityRequest { accept_base_only: true },0)
+        let size = std.sys.Fs.stat(out)?.len
+        assert agreed.0 == 0 && agreed.1 == "{\"status\":\"ok\",\"exit\":0,\"reason\":\"written\",\"bytes\":$size,\"merges\":3}\n"
+        assert std.sys.Fs.list(dir)?.len() == 3
+
+        std.sys.Fs.remove_tree(dir)?
+    }
 }
 
 // A BTA1 file with at least one payload byte is a translation readout adapter.
