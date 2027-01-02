@@ -460,8 +460,9 @@ priv fn needs_base_only(merges: u64, request: CompatibilityRequest) -> bool {
 // `typed_text_conditions` names what must hold in llama.cpp for typed text to get BloodTorch's
 // IDs: "utf8_text" (llama.cpp replaces invalid UTF-8 with U+FFFD before it tokenizes) and
 // "special_token_parsing_off" (otherwise the text <|endoftext|> can become token 256 instead of
-// its 13 bytes). It is empty exactly when "typed_text_input" is not exported: no condition then
-// makes typed text exact.
+// its 13 bytes). It is empty exactly when "typed_text_input" is not exported. With a target that
+// means a written file whose typed text no condition makes exact. Without one ("" in `target_graph`)
+// it only means that nothing is written: the same checkpoint may keep typed text once the host consents.
 @derive(Eq, Show)
 struct Compatibility {
     version: u64,

@@ -249,6 +249,21 @@ priv fn refusal_with(bytes: [u8], request: CompatibilityRequest) -> str {
     }
 }
 
+// The manifest reason that belongs to a result of `refusal_with`, written out from the table in
+// docs/gguf.md. "ok" has none.
+priv fn reason_of(refused: str) -> str {
+    if refused == "ok" { return "" }
+    if refused == "NeedsConsent" { return "needs_consent" }
+    if refused == "Checkpoint" { return "damaged" }
+    if refused == "Memory" { return "aux_memory" }
+    if refused == "Adapter" { return "adapter" }
+    if refused == "DocumentIndex" { return "document_index" }
+    if refused == "ImportedBase" { return "imported_base" }
+    if refused == "PairedWeights" { return "visual_parts_missing" }
+    if refused.starts_with("Duplicate ") { return "duplicate_token" }
+    "no reason for this refusal"
+}
+
 test "a byte-level checkpoint becomes a GGUF file with sequential aligned tensors" {
     let g = byte_model()
     let p = g.init(7)
@@ -912,7 +927,7 @@ priv fn Walk.merge_fault(w: Walk, tok: bloodtorch.Tokenizer) -> str needs { std.
 // exported bytes contradicts, or "". `present` is compared with the checkpoint and the request, and
 // `exported` with what the reader finds, so "absent" and "present but lost" stay apart. The merges
 // and their token texts are compared with the checkpoint one by one, before the declarations, and
-// so are the shape, the graph settings and the tokenizer settings.
+// so are the shape, the graph settings and the tokenizer settings. The verdict comes last.
 priv fn Compatibility.disagreement(m: Compatibility, request: CompatibilityRequest, checkpoint: [u8], bytes: [u8]) -> str needs { std.test.Asserts } fails { std.Malformed } {
     let w = walk(bytes)
     let header = bloodtorch.snapshot_header(mut std.bytes.Reader.new(checkpoint))?
@@ -938,6 +953,12 @@ priv fn Compatibility.disagreement(m: Compatibility, request: CompatibilityReque
         if c.present != present { return "${c.name} present" }
         if c.exported != found { return "${c.name} exported" }
     }
+    // The file exists, so the verdict permits it. Merges lose typed text and a declared companion
+    // stays behind, so only an export without both is full fidelity.
+    let loses = merges > 0 || request.external_index || request.separate_adapter
+    let verdict = if loses { Verdict.RequestedBaseOnly } else { Verdict.FullFidelity }
+    if m.verdict != verdict { return "verdict" }
+    if m.reason != "" { return "reason" }
     ""
 }
 
@@ -962,7 +983,7 @@ priv fn assert_reader_matches(m: Compatibility, request: CompatibilityRequest, c
     for x in w.infos { assert x.kind == 0 } // 0 is FP32
     // The declared rotation is the one the reader looks for in `holds`.
     assert m.component("rotary_positions").detail == "32-channel heads, base 10000"
-    // Exact typed text always comes with its conditions, and lost typed text has none.
+    // In a written file exact typed text always comes with its conditions, and lost typed text has none.
     assert m.typed_text_conditions.is_empty() != m.component("typed_text_input").exported
 }
 
@@ -1012,15 +1033,21 @@ test "a byte-level checkpoint inspects with the conditions for exact typed text"
     assert w.keys[w.index("tokenizer.ggml.token_type")].numbers[256] == 3
     // Why UTF-8 matters: a lone byte 255 is token 255, and its replacement U+FFFD is three others.
     assert state.tok.encode("\u{fffd}") == [239u64,191,189].to_vec()
-    // No condition makes typed text exact when it is not exported: with merges, without consent
-    // and for a damaged file the list is empty.
+    // The list is empty for two causes, which the target tells apart. With merges and consent a file
+    // is written, and no condition makes typed text exact in it.
     let h = bloodtorch.GPT { layers: 2, width: 64, vocab: 260 }
     let merges = merged(h,pairs([(97,98),(257,99),(32,97)]).view_of(),h.init(7),256)
-    assert compatibility(merges.view_of(),consent()).typed_text_conditions.is_empty()
-    assert compatibility(bytes.view_of(),CompatibilityRequest { external_index: true }).typed_text_conditions.is_empty()
-    assert compatibility(bytes[0..8],no_request()).typed_text_conditions.is_empty()
-    // A declared companion with consent changes nothing about typed text.
-    assert compatibility(bytes.view_of(),CompatibilityRequest { accept_base_only: true, external_index: true }).typed_text_conditions.len() == 2
+    let lossy = compatibility(merges.view_of(),consent())
+    assert lossy.target_graph == "gptneox" && lossy.typed_text_conditions.is_empty()
+    // A refusal has no target, so there is nothing to put a condition on.
+    let silent = compatibility(bytes.view_of(),CompatibilityRequest { external_index: true })
+    assert silent.target_graph == "" && silent.typed_text_conditions.is_empty()
+    let cut = compatibility(bytes[0..8],no_request())
+    assert cut.target_graph == "" && cut.typed_text_conditions.is_empty()
+    // The refused checkpoint itself keeps typed text: with consent both conditions are back.
+    let agreed = compatibility(bytes.view_of(),CompatibilityRequest { accept_base_only: true, external_index: true })
+    assert agreed.target_graph == "gptneox" && agreed.component("typed_text_input").exported
+    assert agreed.typed_text_conditions == m.typed_text_conditions
 }
 
 // The details of a refused checkpoint: each present component that only the refusal keeps back
@@ -1091,6 +1118,16 @@ test "the fresh reader finds every false declaration when a manifest inspects a 
                 if got != want { std.test.fail_msg("$want was reported as \"$got\"") }
             }
         }
+        // Every other verdict is found too, with the components left right. So is a reason next to a file.
+        for verdict in [Verdict.FullFidelity,Verdict.RequestedBaseOnly,Verdict.Unsupported] {
+            let bad = compatibility(checkpoint,pair.1)
+            bad.verdict = verdict
+            let want = if verdict == good.verdict { "" } else { "verdict" }
+            check_reported(bad,pair.1,checkpoint,file.view_of(),want)?
+        }
+        let explained = compatibility(checkpoint,pair.1)
+        explained.reason = "needs_consent"
+        check_reported(explained,pair.1,checkpoint,file.view_of(),"reason")?
     }
 }
 
@@ -1211,6 +1248,8 @@ test "the reader that inspects an export finds merges or token texts that differ
         for adapter in [false,true] {
             let request = CompatibilityRequest { accept_base_only: true, external_index: index, separate_adapter: adapter }
             let m = compatibility(bytes.view_of(),request)
+            // Typed text is lost in all four, so consent never makes one of them full fidelity.
+            assert m.verdict == Verdict.RequestedBaseOnly && !m.component("typed_text_input").exported
             let file = gguf_checkpoint(bytes.view_of(),request)?
             // The undamaged export is the valid control.
             assert m.disagreement(request,bytes.view_of(),file.view_of())? == ""
@@ -1436,9 +1475,10 @@ test "the reader that inspects an export finds shape or tokenizer metadata of an
     assert check_metadata_changes(merged(h,pairs([(97,98),(257,99),(32,97)]).view_of(),h.init(7),256).view_of())? == 4
 }
 
-// For each of the eight requests the export returns bytes exactly when the manifest declares a
-// target, and refuses for consent exactly when the manifest asks for it. Every file is compared
-// with the manifest of its own request. Returns the number of files.
+// For each of the eight requests the export returns bytes exactly when the verdict permits it, and
+// otherwise refuses for the cause that the manifest's reason names. Every file is compared with the
+// manifest of its own request, including which of the two permitting verdicts it has. Returns the
+// number of files.
 priv fn assert_export_follows_verdict(bytes: [u8]) -> u64 needs { std.test.Asserts } fails { GgufError, std.Malformed } {
     let files: u64 = 0
     for accept in [false,true] {
@@ -1448,9 +1488,8 @@ priv fn assert_export_follows_verdict(bytes: [u8]) -> u64 needs { std.test.Asser
                 let m = compatibility(bytes,request)
                 let r = refusal_with(bytes,request)
                 let wrote = r == "ok"
-                let asked = r == "NeedsConsent"
                 assert wrote == (m.verdict != Verdict.Unsupported)
-                assert asked == (m.reason == "needs_consent")
+                if m.reason != reason_of(r) { std.test.fail_msg("the export gives $r and the manifest \"${m.reason}\"") }
                 if wrote {
                     let file = gguf_checkpoint(bytes,request)?
                     assert_reader_matches(m,request,bytes,file.view_of())?
@@ -1713,10 +1752,16 @@ priv fn own_component(kind: str) -> str {
 }
 
 test "files that are not a model inspect by kind and a standalone index or adapter is present without a declaration" {
-    for pair in [("imported_base",tagged("BTP1",64)),("adapter",tagged("BTA1",64)),("paired_weights",tagged("BTV1",64)),("document_index",empty_index())] {
-        let m = compatibility(pair.1.view_of(),no_request())
+    // The kind in the manifest, the refusal of the conversion and the file.
+    for pair in [("imported_base","ImportedBase",tagged("BTP1",64)),("adapter","Adapter",tagged("BTA1",64)),("paired_weights","PairedWeights",tagged("BTV1",64)),("document_index","DocumentIndex",empty_index())] {
+        let bytes = pair.2.view_of()
+        let reason = reason_of(pair.1)
+        let m = compatibility(bytes,no_request())
         assert_components_complete(m)
         assert m.source_kind == pair.0 && m.verdict == Verdict.Unsupported
+        // Inspection and conversion name the same cause.
+        if m.reason != reason { std.test.fail_msg("${pair.0} inspects with the reason \"${m.reason}\"") }
+        assert refusal_with(bytes,no_request()) == pair.1
         assert m.architecture == "" && m.weight_source == "" && m.target_graph == "" && m.precision == ""
         assert m.layers == 0 && m.width == 0 && m.vocab == 0 && m.merges == 0 && m.context == 0
         // Only the detected component is present, and the unread kinds say why the rest is absent.
@@ -1726,17 +1771,29 @@ test "files that are not a model inspect by kind and a standalone index or adapt
             assert c.detail.is_empty() == (own != "" && c.name != own)
         }
         // Consent cannot turn a file without a model into a base-only export.
-        let agreed = compatibility(pair.1.view_of(),consent())
-        assert agreed.verdict == Verdict.Unsupported && agreed.reason == m.reason && agreed.reason != "needs_consent"
+        let agreed = compatibility(bytes,consent())
+        assert agreed.verdict == Verdict.Unsupported && agreed.reason == reason
+        assert refusal_with(bytes,consent()) == pair.1
         // Declaring only the other companion does not hide the detected one.
-        let other = compatibility(pair.1.view_of(),CompatibilityRequest { external_index: own == "separate_adapter", separate_adapter: own == "external_index" })
+        let other = compatibility(bytes,CompatibilityRequest { external_index: own == "separate_adapter", separate_adapter: own == "external_index" })
         assert other.component("external_index").present == (own != "") && other.component("separate_adapter").present == (own != "")
+        assert other.reason == reason
         // A declared companion on a non-model file stays present and not exported, never silently dropped.
-        let with_companion = compatibility(pair.1.view_of(),CompatibilityRequest { external_index: true, separate_adapter: true })
+        let both = CompatibilityRequest { external_index: true, separate_adapter: true }
+        let with_companion = compatibility(bytes,both)
         assert with_companion.source_kind == pair.0 && with_companion.verdict == Verdict.Unsupported
         assert with_companion.component("external_index").present && !with_companion.component("external_index").exported
         assert with_companion.component("separate_adapter").present && !with_companion.component("separate_adapter").exported
+        // Without consent the file's own cause still comes before needs_consent, on both paths.
+        assert with_companion.reason == reason && refusal_with(bytes,both) == pair.1
     }
+    // Counterexamples: an index with a wrong checksum and an adapter tag without contents are damaged
+    // on both paths, so the reasons above belong to valid files only.
+    let broken = empty_index()
+    broken[20] = 7
+    let stub = tagged("BTA1",0)
+    assert compatibility(broken.view_of(),no_request()).reason == "damaged" && refusal(broken.view_of()) == "Checkpoint"
+    assert compatibility(stub.view_of(),no_request()).reason == "damaged" && refusal(stub.view_of()) == "Checkpoint"
     // A JSON object that holds only a rank of 4 is recognized without a model_type.
     let json = compatibility(std.bytes.of_str("{\"rank\":4}").view_of(),no_request())
     assert json.source_kind == "adapter" && json.verdict == Verdict.Unsupported && json.reason == "adapter"
