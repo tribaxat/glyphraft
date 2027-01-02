@@ -77,7 +77,7 @@ pwsh -NoProfile -File build.ps1
 ```
 
 **Recorded run, 2 January 2027.** GlyphRaft
-`85d8cc04c0b9c39a19d89f34fb4c8b39f81e02c1`, BloodTorch v0.6.2, CPU only. Two
+`fae810afe491438863602fdade79d71f918f81df`, BloodTorch v0.6.2, CPU only. Two
 runs of the coordinator covered identity tests, and neither had a failed test.
 Only the first is a command of the block above:
 
@@ -93,8 +93,8 @@ Only the first is a command of the block above:
   checkpoint and GGUF token and tensor tables`. The other three ran only in
   `build.ps1`.
 
-The record has no separate result for the command with
-`-k "interchange identity"`, which selects all four.
+The counts above come from these two runs. To run only the four identity
+tests, use the command with `-k "interchange identity"`.
 
 Every identity check is exact, so no tolerance applies. The
 [GGUF guide](gguf.md#consent) has the full record of this revision with the
