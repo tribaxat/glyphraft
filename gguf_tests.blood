@@ -677,15 +677,67 @@ priv fn no_request() -> CompatibilityRequest { CompatibilityRequest {} }
 // Explicit consent to a base-only export.
 priv fn consent() -> CompatibilityRequest { CompatibilityRequest { accept_base_only: true } }
 
-// Compares a FullFidelity manifest with a fresh walk of the GGUF bytes it claims to produce.
-// A component marked exported must be in the reader's output; an absent or lost one must not.
+// The keys of a base model, written out separately from the writer. Any other key is a
+// component that the manifest would have to declare.
+priv fn is_base_key(name: [u8]) -> bool {
+    for x in ["general.architecture","general.name","general.file_type","gptneox.context_length","gptneox.embedding_length","gptneox.block_count","gptneox.feed_forward_length","gptneox.attention.head_count","gptneox.attention.head_count_kv","gptneox.rope.dimension_count","gptneox.rope.freq_base","gptneox.attention.layer_norm_epsilon","gptneox.use_parallel_residual","gptneox.hidden_activation","tokenizer.ggml.model","tokenizer.ggml.pre","tokenizer.ggml.tokens","tokenizer.ggml.token_type","tokenizer.ggml.merges","tokenizer.ggml.bos_token_id","tokenizer.ggml.eos_token_id","tokenizer.ggml.add_bos_token","tokenizer.ggml.add_eos_token","glyphraft.tokenizer.pre_split","glyphraft.tokenizer.typed_text"] {
+        if name == std.bytes.of_str(x).view_of() { return true }
+    }
+    false
+}
+
+// The same for the tensors of a base model with this many layers.
+priv fn is_base_tensor(name: [u8], layers: u64) -> bool {
+    for x in ["token_embd.weight","output.weight","output_norm.weight","output_norm.bias"] {
+        if name == std.bytes.of_str(x).view_of() { return true }
+    }
+    for i in 0..layers {
+        for x in ["attn_norm","attn_qkv","attn_output","ffn_norm","ffn_up","ffn_down"] {
+            if name == std.bytes.of_str("blk.$i.$x.weight").view_of() { return true }
+            if name == std.bytes.of_str("blk.$i.$x.bias").view_of() { return true }
+        }
+    }
+    false
+}
+
+priv fn name_text(name: [u8]) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(name)
+    std.bytes.Bytes.into_str_lossy(move b)
+}
+
+// Names the first key or tensor that is no part of the base model, or bytes that no tensor
+// accounts for. "" means that the file holds the base model and nothing else.
+priv fn Walk.beyond_base(w: Walk, bytes: [u8], layers: u64) -> str {
+    for k in w.keys {
+        if !is_base_key(k.name.view_of()) { return "key ${name_text(k.name.view_of())}" }
+    }
+    let end = w.data
+    for x in w.infos {
+        if !is_base_tensor(x.name.view_of(),layers) { return "tensor ${name_text(x.name.view_of())}" }
+        let n: u64 = 1
+        for d in x.ne { n = n*d }
+        let stop = w.data+x.offset+(4*n+31)/32*32
+        if stop > end { end = stop }
+    }
+    if bytes.len() != end { return "file of ${bytes.len()} bytes, tensors end at $end" }
+    ""
+}
+
+// Compares a manifest whose verdict allows the export with a fresh walk of the GGUF bytes it
+// claims to produce. A component marked exported must be in the reader's output. A lost one must not.
 priv fn assert_reader_matches(m: Compatibility, bytes: [u8]) needs { std.test.Asserts } {
     let w = walk(bytes)
+    // The components without a GGUF form are declared as not exported, and the reader finds
+    // no key, tensor or byte that could hold one of them.
+    for name in ["external_index","separate_adapter","auxiliary_memory","absolute_positions"] { assert !m.component(name).exported }
+    let beyond = w.beyond_base(bytes,m.layers)
+    if beyond != "" { std.test.fail_msg("not part of the base model: $beyond") }
     // Weights: every tensor read by the writer is in the reader's list.
     assert w.infos.len() == 4+12*m.layers
     // byte_tokens and end_token: the first 257 tokens of the array, in order.
     let tokens = w.keys[w.index("tokenizer.ggml.tokens")]
-    assert tokens.kind == 9 && tokens.items.len() >= 257
+    assert tokens.kind == 9 && tokens.items.len() >= 257 && tokens.items.len() == m.vocab
     assert tokens.items[256] == std.bytes.of_str("<|endoftext|>")
     // rotary_positions: the gptneox rope keys appear.
     assert w.has("gptneox.rope.dimension_count") && w.has("gptneox.rope.freq_base")
@@ -875,9 +927,63 @@ test "a declared companion inspects as base only and is never silently dropped" 
     let both_silent = compatibility(bytes.view_of(),CompatibilityRequest { external_index: true, separate_adapter: true })
     assert both_silent.verdict == Verdict.Unsupported && both_silent.reason == "needs_consent"
     assert both_silent.component("external_index").present && both_silent.component("separate_adapter").present
-    // The exported bytes (with consent) still match a fresh reader for the base alone.
-    let file = gguf_checkpoint(bytes.view_of(),CompatibilityRequest { accept_base_only: true, external_index: true })?
-    assert_reader_matches(indexed,file.view_of())
+    // The export without companions is the control for the three declarations below.
+    let plain = gguf_checkpoint(bytes.view_of(),no_request())?
+    assert_reader_matches(base,plain.view_of())
+    // Index, adapter and both: the reader finds neither companion in the exported file, as the
+    // manifest says, and the file is the base model bit for bit.
+    for pair in [(true,false),(false,true),(true,true)] {
+        let request = CompatibilityRequest { accept_base_only: true, external_index: pair.0, separate_adapter: pair.1 }
+        let m = compatibility(bytes.view_of(),request)
+        assert_components_complete(m)
+        assert m.verdict == Verdict.RequestedBaseOnly
+        assert m.component("external_index").present == pair.0
+        assert m.component("separate_adapter").present == pair.1
+        let file = gguf_checkpoint(bytes.view_of(),request)?
+        assert_reader_matches(m,file.view_of())
+        assert file == plain
+    }
+}
+
+// The file with one more string key in front of the others.
+priv fn with_key(bytes: [u8], name: str, value: str) -> Vec<u8> {
+    let key = std.bytes.of_str(name)
+    let text = std.bytes.of_str(value)
+    let b = std.bytes.Bytes.new()
+    // The number of keys is the 64-bit word at byte 16, and the first key starts at byte 24.
+    b.push_bytes(bytes[0..16])
+    b.push_u32_le(std.bytes.load_u32_le(bytes,16)+1)
+    b.push_bytes(bytes[20..24])
+    b.push_u64_le(key.len())
+    b.push_bytes(key.view_of())
+    b.push_u32_le(8)
+    b.push_u64_le(text.len())
+    b.push_bytes(text.view_of())
+    b.push_bytes(bytes[24..bytes.len()])
+    std.bytes.Bytes.into_vec(move b)
+}
+
+test "the reader that inspects an export finds a companion's key, tensor or bytes" {
+    let g = byte_model()
+    let file = gguf_checkpoint(versioned(g,g.init(9),256).view_of(),no_request())?
+    // The undamaged export is the valid control.
+    assert walk(file.view_of()).beyond_base(file.view_of(),g.layers) == ""
+    for name in ["adapter.type","glyphraft.external_index"] {
+        let bad = with_key(file.view_of(),name,"lora")
+        let w = walk(bad.view_of())
+        assert w.keys.len() == 24 && w.text(name) == std.bytes.of_str("lora")
+        assert w.beyond_base(bad.view_of(),g.layers) == "key $name"
+    }
+    // An adapter, an index, a position table and a layer the model does not have.
+    for name in ["blk.0.attn_qkv.weight.lora_a","external_index.rows","position_embd.weight","blk.2.attn_qkv.weight"] {
+        let w = walk(file.view_of())
+        w.infos.push(GgufInfo { name: std.bytes.of_str(name), ne: Vec.new<u64>(), kind: 0, offset: 0 })
+        assert w.beyond_base(file.view_of(),g.layers) == "tensor $name"
+    }
+    // Bytes behind the last tensor have no name, so the length of the file shows them.
+    let longer = file.view_of().to_vec()
+    longer.push(0u8)
+    assert walk(longer.view_of()).beyond_base(longer.view_of(),g.layers) == "file of ${longer.len()} bytes, tensors end at ${file.len()}"
 }
 
 test "auxiliary memory and duplicate tokens inspect as Unsupported by cause" {
