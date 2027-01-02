@@ -75,7 +75,7 @@ pwsh -NoProfile -File build.ps1
 ```
 
 **Recorded run, 2 January 2027.** GlyphRaft
-`9cb4233c1186a2778a5bfbe607323fc9d7979f53`, BloodTorch v0.6.2, CPU only. The
+`3ec25072069474e3572ea5433a394f5ac5709dbd`, BloodTorch v0.6.2, CPU only. The
 coordinator ran both commands, and neither had a failed test:
 
 - `pwsh -NoProfile -File build.ps1`, exit 0:
