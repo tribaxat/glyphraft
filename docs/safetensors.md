@@ -73,7 +73,7 @@ The offset arithmetic uses comparisons and one subtraction that is guarded by th
 
 `ix.entry(path, i)` opens the file, reads the bytes of slot `i` in reads of at most 64 MiB and returns an `Entry` that `decode` would have returned. Memory is one payload; `Entry.tensor` adds one buffer of the same size. The file must not change in between: `entry` refuses a file whose size differs from the indexed one with `Truncated` or `Trailing`, and an `IoError` for a file that vanished. A changed file of the same size is not noticed.
 
-The checks and errors are those of `decode`, with one difference by design: the data buffer limit is 16 GiB instead of 4 GiB, and a tensor is still limited to 4 GiB (the `Limit { bound: Data }` check on its size). A file whose data buffer is between 4 and 16 GiB therefore indexes fine and `decode` refuses it. `save`, `encode` and `Gpt2.load` keep the 4 GiB whole-file limit. A sharded index and F16 or BF16 conversion are not supported.
+The checks and errors are those of `decode`, with one difference by design: the data buffer limit is 16 GiB instead of 4 GiB, and a tensor is still limited to 4 GiB (the `Limit { bound: Data }` check on its size). A file whose data buffer is between 4 and 16 GiB therefore indexes fine and `decode` refuses it. `save`, `encode` and `Gpt2.load` keep the 4 GiB whole-file limit. F16 or BF16 conversion is not supported. A sharded index is read only for the one model of the [Qwen3-4B import](qwen3.md), which opens each shard with `open_index`.
 
 ## Writing
 
