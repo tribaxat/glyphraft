@@ -113,6 +113,13 @@ test "the CLI refuses a BTA1 readout and a supported JSON adapter as adapter, an
         assert r_bogus.0 == 1 && r_bogus.1 == "{\"status\":\"refused\",\"exit\":1,\"reason\":\"damaged\",\"at\":0}\n"
         assert !std.sys.Fs.exists(out)?
 
+        // An unknown architecture named through `architectures`, without a model_type, is damaged too.
+        let foreign = std.path.join(dir,"foreign.json")
+        std.sys.Fs.write(foreign,std.bytes.of_str("{\"architectures\":[\"UnknownForCausalLM\"],\"rank\":4}"))?
+        let r_foreign = outcome_of(foreign,out,0)
+        assert r_foreign.0 == 1 && r_foreign.1 == "{\"status\":\"refused\",\"exit\":1,\"reason\":\"damaged\",\"at\":0}\n"
+        assert !std.sys.Fs.exists(out)?
+
         // The "unknown" sentinel next to a valid rank is also damaged, not an adapter.
         let unknown = std.path.join(dir,"unknown.json")
         std.sys.Fs.write(unknown,std.bytes.of_str("{\"model_type\":\"unknown\",\"rank\":4}"))?

@@ -302,10 +302,12 @@ priv fn is_supported_adapter_identity(text: str) -> bool {
 }
 
 // True for the JSON text of a rank-four adapter: one valid object with exactly one top-level
-// `rank` that is the number 4 and, when a `model_type` key is present, a string value from
-// `SUPPORTED_ADAPTER_IDENTITIES`. The "unknown" sentinel, an empty string, an unrecognized
-// identity or a missing identity are not confirmed as an adapter; they are damaged. Other
-// keys are not checked.
+// `rank` that is the number 4 and evidence of its identity. The evidence is exactly one
+// `model_type` from `SUPPORTED_ADAPTER_IDENTITIES`; other keys are then data. Without a
+// `model_type` only the object that holds nothing but the rank counts, the form
+// verify/gguf_cli.ps1 fixes: any further key is content nobody identified. A top-level
+// `architectures` or `architecture` names a model, so it is never an adapter, also next to a
+// supported `model_type`. Everything else is damaged, with every component listed.
 priv fn is_json_adapter(bytes: [u8]) -> bool {
     if bytes.len() == 0 || bytes.len() > MAX_ADAPTER_JSON || bytes[0] != 0x7b { return false }
     let doc = try { std.json.Doc.parse_bytes_with(bytes,std.json.ParseOptions { max_depth: 16, surrogates: .Reject })? } catch { _ => return false }
@@ -315,6 +317,8 @@ priv fn is_json_adapter(bytes: [u8]) -> bool {
     let four = false
     let model_types: u64 = 0
     let identified = false
+    let architectures: u64 = 0
+    let others: u64 = 0
     let fields = root.fields()
     while fields.next(root) is .Some(f) {
         let key = f.key_str()
@@ -325,9 +329,15 @@ priv fn is_json_adapter(bytes: [u8]) -> bool {
             model_types = model_types+1
             let text = f.value.as_str() ?? ""
             identified = is_supported_adapter_identity(text)
+        } else if key == "architectures" || key == "architecture" {
+            architectures = architectures+1
+        } else {
+            others = others+1
         }
     }
-    ranks == 1 && four && (model_types == 0 || (model_types == 1 && identified))
+    if ranks != 1 || !four || architectures > 0 { return false }
+    if model_types == 0 { return others == 0 }
+    model_types == 1 && identified
 }
 
 // Names the BloodTorch files that are not a model to export: by their tag, by the metadata
@@ -553,7 +563,7 @@ fn compatibility(bytes: [u8], request: CompatibilityRequest) -> Compatibility {
         if is_bta1(bytes) || is_json_adapter(bytes) { return refused_kind("adapter","adapter","",request) }
         if tag == TAG_BTV1 { return refused_kind("paired_weights","visual_parts_missing",UNREAD,request) }
         // No checkpoint starts with '{'. The manifest says that the text was looked at and not recognized.
-        if bytes[0] == 0x7b { return refused_kind("damaged","damaged","starts like JSON text, without valid rank-four adapter metadata",request) }
+        if bytes[0] == 0x7b { return refused_kind("damaged","damaged","starts like JSON text, without a confirmed rank-four adapter identity",request) }
     }
     if is_index(bytes) { return refused_kind("document_index","document_index","",request) }
     // Read the header and the state. A damaged file stops here; the reason is "damaged".

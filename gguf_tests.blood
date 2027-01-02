@@ -619,6 +619,8 @@ test "files that are not a model are refused by kind, and a damaged model is sti
     assert refusal(std.bytes.of_str("{\"model_type\":\"unknown\",\"rank\":4}").view_of()) == "Checkpoint"
     // An unrecognized adapter identity is not confirmed: no silent "separate_adapter".
     assert refusal(std.bytes.of_str("{\"model_type\":\"unrecognized-arch\",\"rank\":4}").view_of()) == "Checkpoint"
+    // An architecture named through `architectures` is no adapter either, with or without a model_type.
+    assert refusal(std.bytes.of_str("{\"architectures\":[\"UnknownForCausalLM\"],\"rank\":4}").view_of()) == "Checkpoint"
     // The one supported identity still reads as an adapter.
     assert refusal(std.bytes.of_str("{\"model_type\":\"bloodtorch-adapter\",\"rank\":4}").view_of()) == "Adapter"
 }
@@ -1078,7 +1080,7 @@ test "files that are not a model inspect by kind and a standalone index or adapt
         assert with_companion.component("external_index").present && !with_companion.component("external_index").exported
         assert with_companion.component("separate_adapter").present && !with_companion.component("separate_adapter").exported
     }
-    // A rank-four JSON adapter is recognized by its `rank`.
+    // A JSON object that holds only a rank of 4 is recognized without a model_type.
     let json = compatibility(std.bytes.of_str("{\"rank\":4}").view_of(),no_request())
     assert json.source_kind == "adapter" && json.verdict == Verdict.Unsupported && json.reason == "adapter"
     assert json.component("separate_adapter").present && !json.component("separate_adapter").exported
@@ -1087,8 +1089,8 @@ test "files that are not a model inspect by kind and a standalone index or adapt
 }
 
 test "JSON text inspects as an adapter only with valid rank-four metadata" {
-    // Valid controls: the rank alone, among other keys that are not checked, and with a named model_type.
-    for text in ["{\"rank\":4}","{\"name\":\"a\",\"rank\":4,\"values\":[0.5,-1]}","{\"model_type\":\"bloodtorch-adapter\",\"rank\":4}"] {
+    // Valid controls: the rank alone, with the supported model_type, and with that model_type among other keys.
+    for text in ["{\"rank\":4}","{\"model_type\":\"bloodtorch-adapter\",\"rank\":4}","{\"name\":\"a\",\"rank\":4,\"values\":[0.5,-1],\"model_type\":\"bloodtorch-adapter\"}"] {
         let bytes = std.bytes.of_str(text)
         let m = compatibility(bytes.view_of(),no_request())
         assert_components_complete(m)
@@ -1114,6 +1116,33 @@ test "JSON text inspects as an adapter only with valid rank-four metadata" {
         assert declared.source_kind == "damaged" && declared.verdict == Verdict.Unsupported
         assert declared.component("separate_adapter").present && !declared.component("external_index").present
     }
+}
+
+test "JSON text that names an architecture or unidentified contents next to rank four does not inspect as an adapter" {
+    // Each text has one valid rank of 4, so only the evidence of identity decides: an unknown or
+    // known architecture, an empty or wrong-typed one, the singular key, an architecture that
+    // contradicts the supported model_type, and keys that identify nothing.
+    for text in ["{\"architectures\":[\"UnknownForCausalLM\"],\"rank\":4}","{\"rank\":4,\"architectures\":[\"UnknownForCausalLM\"]}",
+        "{\"architectures\":[\"GPT2LMHeadModel\"],\"rank\":4}","{\"architectures\":[],\"rank\":4}","{\"architectures\":null,\"rank\":4}",
+        "{\"architecture\":\"unknown\",\"rank\":4}","{\"model_type\":\"bloodtorch-adapter\",\"architectures\":[\"UnknownForCausalLM\"],\"rank\":4}",
+        "{\"model_type\":\"bloodtorch-adapter\",\"rank\":4,\"architecture\":\"unknown\"}",
+        "{\"name\":\"a\",\"rank\":4,\"values\":[0.5,-1]}","{\"config\":{\"architectures\":[\"UnknownForCausalLM\"]},\"rank\":4}"] {
+        let bytes = std.bytes.of_str(text)
+        let m = compatibility(bytes.view_of(),no_request())
+        assert_components_complete(m)
+        if m.source_kind != "damaged" { std.test.fail_msg("$text inspects as ${m.source_kind}") }
+        assert m.reason == "damaged" && m.verdict == Verdict.Unsupported && m.architecture == ""
+        for c in m.components { assert !c.present && !c.exported && !c.detail.is_empty() }
+        // The export refuses the same bytes for the same reason.
+        assert refusal(bytes.view_of()) == "Checkpoint"
+        // An adapter the host declares stays listed, and consent does not make the file convertible.
+        let declared = compatibility(bytes.view_of(),CompatibilityRequest { accept_base_only: true, separate_adapter: true })
+        assert declared.source_kind == "damaged" && declared.verdict == Verdict.Unsupported
+        assert declared.component("separate_adapter").present && !declared.component("separate_adapter").exported
+    }
+    // The control: the same supported identity without a contradicting architecture is an adapter.
+    let named = compatibility(std.bytes.of_str("{\"model_type\":\"bloodtorch-adapter\",\"rank\":4}").view_of(),no_request())
+    assert named.source_kind == "adapter" && named.component("separate_adapter").present
 }
 
 test "corrupted metadata and an unknown architecture inspect as damaged and list every component" {
