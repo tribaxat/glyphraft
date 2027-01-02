@@ -40,16 +40,20 @@ pub fn main() -> u8 {
                 return emit(report(1,"not_enough_memory",",\"bytes\":$needed","refused: the export needs about $needed bytes of memory, more than the $budget available"))
             }
         }
-        emit(export_run(args[0],args[1],0))
+        // The documented two-argument command writes a model with BPE merges and warns about typed
+        // text, so the program accepts a base-only export here, without asking its caller. An opt-in
+        // argument changes that contract and is the owner's decision, see docs/gguf.md#consent.
+        emit(export_run(args[0],args[1],glyphraft.CompatibilityRequest { accept_base_only: true },0))
     }
 }
 
 // Converts CHECKPOINT and writes OUT, and returns the exit status, the status line and the message
-// that main prints. `fault` is the injection of `write_faulty` for the tests in this package, 0 in
-// the program.
-priv fn export_run(checkpoint: str, out: str, fault: u64) -> (u8, str, str) needs { Kernel, std.sys.Fs } {
+// that main prints. A base-only export that `request` does not accept is refused before OUT or a
+// temporary file is created. `fault` is the injection of `write_faulty` for the tests in this
+// package, 0 in the program.
+priv fn export_run(checkpoint: str, out: str, request: glyphraft.CompatibilityRequest, fault: u64) -> (u8, str, str) needs { Kernel, std.sys.Fs } {
     try {
-        let made = glyphraft.export_gguf(checkpoint)?
+        let made = glyphraft.export_gguf(checkpoint,request)?
         write_faulty(out,made.0.view_of(),fault)?
         let merges = made.1
         // OUT is complete here, so a failed stat only drops the byte count.
@@ -72,6 +76,7 @@ priv fn export_run(checkpoint: str, out: str, fault: u64) -> (u8, str, str) need
         glyphraft.GgufError.DocumentIndex => report(1,"document_index","","refused: a document index is not a model checkpoint"),
         glyphraft.GgufError.ImportedBase => report(1,"imported_base","","refused: a frozen imported base (BTP1) is not exported"),
         glyphraft.GgufError.PairedWeights => report(1,"visual_parts_missing","","refused: visual parts missing, only the text core of a paired checkpoint is exported"),
+        glyphraft.GgufError.NeedsConsent => report(1,"needs_consent","","refused: the export would lose a component and that was not accepted"),
         std.sys.IoError { kind: std.sys.IoKind.Exists, .. } => report(2,"exists","","refused: $out exists"),
         std.sys.IoError { kind, path } => report(2,glyphraft.io_reason(kind,path == checkpoint && !(try { let _ = std.sys.Fs.stat(checkpoint)?; true } catch { _ => false })),"","file error reading $checkpoint or writing $out"),
     }

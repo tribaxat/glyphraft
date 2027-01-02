@@ -66,7 +66,9 @@ continuations that would read past row 127 must stop before inference.
 
 ## CPU verification
 
-Run from the checkout root after the [Blood session setup](../AGENTS.md#commands).
+To reproduce the checks, run these from the checkout root after the
+[Blood session setup](../AGENTS.md#commands). The first runs every test of the
+package, the second lists the tests, and the third runs the four identity tests.
 
 ```powershell
 pwsh -NoProfile -File build.ps1
@@ -74,8 +76,26 @@ pwsh -NoProfile -File build.ps1
 .tools\bin\blood.exe test -k "interchange identity"
 ```
 
-The first coordinator run of `pwsh -NoProfile -File build.ps1` exited 1
-during type checking. Three tests called private methods on `Source` or
-`Walk` from a different file. The tests now use shared functions in the
-files that define those types. The run supplied no revision or test counts.
-The fingerprints and IDs above are expectations pending a fresh CPU run.
+**Recorded run, 2 January 2027.** GlyphRaft
+`a47ade3e690fad3f836951630b5bfcb73f135cd9`, BloodTorch v0.6.2, CPU only. Two
+runs of the coordinator covered identity tests, and neither had a failed test.
+Only the first is a command of the block above:
+
+- `pwsh -NoProfile -File build.ps1`, exit 0:
+  `ok listed=0 picked=125 executed=125 passed=125 failed=0 skipped=0 refused=0`.
+  It runs every test of the package, so the four tests above and their
+  fingerprints, IDs and controls are part of this count.
+- The coordinator's own script `focused-tests.ps1`, not in this repository,
+  for the tests that the work on
+  [#24](https://github.com/tribaxat/glyphraft/issues/24) added or changed, exit 0:
+  `ok listed=0 picked=34 executed=34 passed=34 failed=0 skipped=0 refused=0`.
+  Its selection holds one identity test, `interchange identity covers the rotary
+  checkpoint and GGUF token and tensor tables`. The other three ran only in
+  `build.ps1`.
+
+The counts above come from these two runs. To run only the four identity
+tests, use the command with `-k "interchange identity"`.
+
+Every identity check is exact, so no tolerance applies. The
+[GGUF guide](gguf.md#consent) has the full record of this revision with the
+system, the other fixtures and the comparison with llama.cpp.

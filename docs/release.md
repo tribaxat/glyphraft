@@ -24,7 +24,7 @@ The script:
 1. exports the revision (`-Ref`, default `HEAD`) with `git archive` into two new folders in the temporary folder and builds `glyphraft-gguf.exe` in each. The hashes must be equal,
 2. writes the exe, its `.sha256` file, the notice and draft release notes to `-Out`,
 3. checks the hash file: the exe passes, and a copy with one changed byte (in the middle and the last byte) is refused,
-4. runs [`gguf_cli.ps1`](../verify/AGENTS.md) with `-Program` against a copy of the exe alone in a new folder, which checks every exit status and status-line case without llama.cpp,
+4. runs [`gguf_cli.ps1`](../verify/AGENTS.md) with `-Program` against a copy of the exe alone in a new folder, which checks the exit statuses 0, 1 and 2 and the [status-line cases it covers](gguf.md#verification) without llama.cpp,
 5. compares the notice with the build inputs: the versions in `package.blood`, `package.lock` and `bootstrap.ps1`, and the DLLs in the exe's import table. It also feeds six changed notices or inputs (another commit, another version, a library left out, an unused library, an import missing from the notice, a removed row) and requires a finding for each,
 6. scans the LLVM IR of the build for Blood modules that have a third-party notice (math, Unicode, compression, cryptography, Brotli, float formatting) and fails when one is linked,
 7. with `-Release`, also fails while a component of the notice has `no` under Verified. `-Time` adds the median time of 11 starts that print the usage line to the notes.

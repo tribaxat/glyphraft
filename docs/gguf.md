@@ -1,13 +1,13 @@
 # GGUF export
 
-GlyphRaft writes a BloodTorch model as one GGUF file that llama.cpp runs with its GPT-NeoX graph. A byte-level model keeps typed text exact. A model with BPE merges keeps BloodTorch's token IDs, but no llama.cpp rule splits typed text like BloodTorch, so the caller must pass IDs (see [BPE merges](#bpe-merges)). The writer is Blood and needs neither Python nor llama.cpp. llama.cpp appears only in a [verification](#verification) program.
+GlyphRaft writes a BloodTorch model as one GGUF file that llama.cpp runs with its GPT-NeoX graph. A byte-level model keeps typed text exact when the text is UTF-8 and llama.cpp does not parse special tokens in it (see [what is lost](#what-is-lost)). A model with BPE merges keeps BloodTorch's token IDs, but no llama.cpp rule splits typed text like BloodTorch, so the caller must pass IDs (see [BPE merges](#bpe-merges)). The writer is Blood and needs neither Python nor llama.cpp. llama.cpp appears only in a [verification](#verification) program.
 
 ```powershell
 .tools\bin\blood.exe build glyphraft_gguf.main --release -o runs\glyphraft-gguf.exe   # after the session setup in AGENTS.md
 runs\glyphraft-gguf.exe model.bt03 model.gguf
 ```
 
-A tagged Windows build with a SHA-256 file and a notice is described in the [release guide](release.md). In Blood, `glyphraft.save_gguf(checkpoint, out)` does the same, and `glyphraft.gguf_checkpoint(bytes)` returns the bytes.
+A tagged Windows build with a SHA-256 file and a notice is described in the [release guide](release.md). In Blood, `glyphraft.save_gguf(checkpoint, out, request)` writes the same file, `glyphraft.export_gguf(checkpoint, request)` and `glyphraft.gguf_checkpoint(bytes, request)` return the bytes, and `glyphraft.gguf(state, context, request)` does so for a state in memory. Each takes the request described under [consent](#consent) and refuses a base-only export that the request does not accept. A host that wants to know the outcome before anything is written calls `glyphraft.compatibility(bytes, request)`, described under [compatibility manifest](#compatibility-manifest). It never fails and names every predictor component that survives or is lost. The request carries explicit consent to a base-only export and the inventory of companions (an external index, a separate adapter) the host knows are associated with the checkpoint. Without consent, a checkpoint that could otherwise be exported and has BPE merges or a declared companion reports `Unsupported` with reason `needs_consent`. Any other cause is named first, such as `duplicate_token` or `aux_memory`.
 
 ## What works
 
@@ -41,16 +41,17 @@ Every run prints one line of JSON to standard output and ends with a line feed. 
 | ---: | --- | --- | --- |
 | 0 | `written` | `bytes`, the size of `OUT`, and `merges`, the number of BPE merges, when there are any | `OUT` was written. With merges the program also prints the `warning:` line. |
 | 1 | `damaged` | `at`, the byte | Not a BloodTorch checkpoint, truncated or damaged. |
-| 1 | `aux_memory` | | The model has auxiliary memory. |
+| 1 | `aux_memory` | | The model has auxiliary memory. The checkpoint is complete: a truncated one is `damaged`, also when its header names the memory. |
 | 1 | `absolute_positions` | | Learned position table instead of rotary positions. |
 | 1 | `imported_tokenizer` | `count`, the merges | The tokenizer of a state built in Blood was imported from another file and has merges. A checkpoint never gives this. |
 | 1 | `duplicate_token` | `first`, `second`, the token numbers | Two tokens have the same text, which llama.cpp does not accept. |
 | 1 | `context` | `context` | The stored context is 0 or above 4,096. |
 | 1 | `unmapped` | `index` | A parameter has no tensor. |
-| 1 | `adapter` | | The file is an adapter: a translation readout (`BTA1`) or a rank-four adapter in JSON text. |
+| 1 | `adapter` | | The file is an adapter: a translation readout (`BTA1` with at least one payload byte) or a rank-four adapter in JSON text (a valid object with `rank` 4 and the `model_type` `bloodtorch-adapter`, or with `rank` 4 as its only key). Other JSON text, including an unrecognized `model_type` and any object with `architectures`, is `damaged`. |
 | 1 | `document_index` | | The file is a BloodTorch external document index that passes its own checks. |
 | 1 | `imported_base` | | The file is a frozen imported base (`BTP1`), which has absolute positions and a GPT-2 vocabulary. |
 | 1 | `visual_parts_missing` | | The file is a paired text and visual checkpoint (tag `BTV1`). Only its text core could be exported, and that is a separate file. |
+| 1 | `needs_consent` | | The export would be base only and the caller did not accept that, see [consent](#consent). The program accepts it itself, so it never prints this. |
 | 1 | `not_enough_memory` | `bytes`, the estimate | See [memory](#memory). |
 | 2 | `usage` | | Wrong number of arguments, or a memory budget that is not a number. |
 | 2 | `exists` | | `OUT` exists. |
@@ -59,7 +60,15 @@ Every run prints one line of JSON to standard output and ends with a line feed. 
 | 2 | `out_of_memory` | | The operating system reported no memory for a file operation. |
 | 2 | `file_error` | | Every other file error: a folder as input, a missing output folder, no permission. |
 
-The keys, the status values and the reasons are a contract for callers in other languages, like the exit statuses. A reason never changes its meaning, and a new reason gets a new name. A damaged checkpoint that merely resembles another kind (an index with one wrong checksum word) is `damaged`. A file is told apart by its first bytes: the tags `BTP1`, `BTA1` and `BTV1`, a `{` for a JSON adapter (best effort: any JSON text counts, its keys are not read), and for an index its first word 1 and BloodTorch's own checks. The tag `BTV1` is reserved here. BloodTorch v0.6.2 writes no paired checkpoint, so only a placeholder file has been refused with it, and the tag follows BloodTorch's format once that exists.
+The keys, the status values and the reasons are a contract for callers in other languages, like the exit statuses. A reason never changes its meaning, and a new reason gets a new name. A damaged checkpoint that merely resembles another kind (an index with one wrong checksum word) is `damaged`. A file is told apart by the tags `BTP1`, `BTA1` and `BTV1` in its first bytes, for a JSON adapter by its metadata, and for an index by its first word 1 and BloodTorch's own checks. `BTA1` requires at least one byte of payload past the tag: a file that is only the four tag bytes is not a confirmed adapter and inspects as `damaged`. The tag `BTV1` is reserved here. BloodTorch v0.6.2 writes no paired checkpoint, so only a placeholder file has been refused with it, and the tag follows BloodTorch's format once that exists.
+
+JSON text is an adapter only when it starts with `{`, is at most 64 MiB, parses completely as one object of at most 16 levels, has exactly one top-level `rank` that is the number 4, and gives evidence of its identity:
+
+- **Named.** Exactly one top-level `model_type` with a supported adapter identity, currently only `"bloodtorch-adapter"`, case sensitive. Other keys are then data and are not checked, except the two below.
+- **Rank only.** Without a `model_type`, `rank` must be the only key. `verify/gguf_cli.ps1` fixes `{"rank":4}` as an adapter. Any further key, as in `{"name":"a","rank":4}`, is content that nothing identifies, and the file is `damaged`.
+- **Never with an architecture.** A top-level `architectures` or `architecture` names a model. `{"architectures":["UnknownForCausalLM"],"rank":4}` is `damaged`, and so is the same key next to a supported `model_type`.
+
+Malformed or unrelated JSON, such as `{"model_type":"unknown"}` with or without a `rank` or `{"model_type":"unrecognized-arch","rank":4}`, is `damaged`: a new identity is data, not a silent `separate_adapter`. The rule was written without BloodTorch's adapter writer at hand and tested on generated text only, not on a file BloodTorch wrote. An adapter file with other keys and no supported `model_type` is therefore refused as `damaged`, not as `adapter`.
 
 ### Memory
 
@@ -67,20 +76,182 @@ A machine without enough memory stops inside the allocator (`arena_out_of_memory
 
 ## Refusals
 
-`GgufError` names the cause. `AbsolutePositions` and `Context` come only from `glyphraft.gguf(state, context)` with a state built in Blood. BloodTorch's checkpoints hold only rotary models with a context it accepts, so a damaged header of that kind gives `Checkpoint`.
+`GgufError` names the cause. `AbsolutePositions` and `Context` come only from `glyphraft.gguf(state, context, request)` with a state built in Blood. BloodTorch's checkpoints hold only rotary models with a context it accepts, so a damaged header of that kind gives `Checkpoint`.
 
 | Error | Cause |
 | --- | --- |
 | `Checkpoint { at }` | The file is not a BloodTorch checkpoint, or is truncated or damaged at byte `at`. |
-| `Memory` | The model has auxiliary memory, which llama.cpp has no part for. |
+| `Memory` | The model has auxiliary memory, which llama.cpp has no part for. A truncated checkpoint of such a model gives `Checkpoint`. |
 | `AbsolutePositions` | The model uses a learned position table instead of rotary positions. |
 | `Merges { count }` | The tokenizer of a state built in Blood was imported from another file (`external`, as for GPT-2) and has `count` merges. Its splitting differs from a checkpoint's, and it was not compared. A checkpoint never gives this. |
 | `DuplicateToken { first, second }` | Tokens `first` and `second` (BloodTorch's IDs) have the same text, for example "abc" built as (ab, c) and as (a, bc), or a merge that spells `<|endoftext|>`. llama.cpp stops the whole program on such a file. BloodTorch accepts it, because it refuses only a repeated pair of parts. |
 | `Context { context }` | The stored context is 0 or above BloodTorch's limit of 4,096. |
 | `Unmapped { index }` | Parameter `index` would be left out or written twice, or a state built in Blood has the wrong number of parameters for its shape. A checkpoint never gives this. |
-| `Adapter`, `DocumentIndex`, `ImportedBase`, `PairedWeights` | The file is a valid BloodTorch file of another kind, which is no model to export. They give the [reasons](#status-line) of the same names, and used to be reported as `Checkpoint`. The four variants are new: a Blood caller with an exhaustive `match` on `GgufError` must handle them. |
+| `Adapter`, `DocumentIndex`, `ImportedBase`, `PairedWeights` | The file is recognized as a BloodTorch file of another kind, which is no model to export. They give the [reasons](#status-line) of the same names, and used to be reported as `Checkpoint`. The four variants are new: a Blood caller with an exhaustive `match` on `GgufError` must handle them. |
+| `NeedsConsent` | The model has BPE merges or the request declares a companion, and the request does not set `accept_base_only`. Every other cause is named first. This variant is new too, see [consent](#consent). |
 
 Files go through `std.sys.IoError`, with `IoKind.Exists` for an existing output. `glyphraft.io_reason(kind, input_gone)` turns one into the reason of the [status line](#status-line), where a full disk is `IoKind.Other` with the code `ENOSPC`. A checkpoint larger than BloodTorch's largest training file is refused as a file error, with status 2, before it is read.
+
+## Compatibility manifest
+
+`glyphraft.compatibility(bytes, request)` returns a versioned manifest of what a conversion of `bytes` would preserve, without writing anything. It never fails: a file that is not a model, or a model that needs a component llama.cpp has no part for, comes back with `verdict: Unsupported` and a `reason` from the [status line](#status-line) table. The manifest has a stable shape (fields never change meaning; new fields may appear) and `version` 2 in this release.
+
+- **Request.** `CompatibilityRequest { accept_base_only, external_index, separate_adapter }`. `accept_base_only` is explicit consent to an export that drops a named predictor component (typed-text fidelity for BPE merges; a companion's weights for a declared external index or separate adapter). `external_index` and `separate_adapter` declare companions the host knows are associated with this checkpoint. GGUF carries neither, so a declared companion forces a base-only outcome. Defaults are no consent and no companions. The request never changes the bytes of an export. It drives the verdict and the inventory, and decides whether the export runs at all, see [consent](#consent).
+- **Source.** `source_kind` is one of `byte_level_checkpoint`, `bpe_merge_checkpoint`, `checkpoint_imported_tokenizer`, `adapter`, `document_index`, `imported_base`, `paired_weights` or `damaged`. For a parsed checkpoint, `architecture` is `bloodtorch-gpt`, and `layers`, `width`, `vocab`, `merges`, `context`, `memory`, `absolute_positions` and `imported_tokenizer` repeat the shape and flags. A foreign or damaged file leaves the shape fields at 0.
+- **Weights.** `weight_source` names the weights that the component `weights` stands for, the ones an export writes. `moving_average` is a training file (BTR2 or BTR3) with a moving average: the average is exported, as BloodTorch's own inference uses it, and the final training weights stay in the checkpoint. `stored` is every other checkpoint, which holds one set of weights. The `detail` of `weights` says the same in words. The field is also set when the conversion is refused, and it is empty for a foreign or damaged file. `FullFidelity` refers to the named weights: the final weights next to an average are training state, like the optimizer moments (see [what is lost](#what-is-lost)).
+- **Target.** When a conversion would run, `target_graph` is `gptneox` and `precision` is `fp32`; otherwise both are empty.
+- **Typed text.** `typed_text_conditions` lists what must hold in llama.cpp for typed text to get BloodTorch's token IDs. For an exported byte-level model it holds two names. `utf8_text`: the text is valid UTF-8, because llama.cpp replaces anything else with U+FFFD before it tokenizes. `special_token_parsing_off`: llama.cpp does not parse special tokens in the text, because it can otherwise read a typed `<|endoftext|>` as token 256, where BloodTorch gives its 13 bytes. Token IDs passed by the host need no condition. The list is empty exactly when `typed_text_input` is not exported, which has two causes that `target_graph` tells apart:
+  - **Written, typed text lost.** With BPE merges and consent, `target_graph` is `gptneox` and the file is written. No condition makes typed text exact in it.
+  - **Refused.** `target_graph` is empty and nothing is written, so there is no file to put a condition on. The empty list does not say that typed text would be lost. A byte-level checkpoint with a declared index has an empty list without consent, and with consent the same checkpoint keeps typed text under both conditions.
+- **Verdict.** `FullFidelity` for a byte-level model with rotary positions and no auxiliary memory, with no host-declared companion: every present component is represented in the target. For typed text the verdict holds only under `typed_text_conditions`, so a host that passes text and not IDs must check them too. `RequestedBaseOnly` when `accept_base_only` is set and the target holds a base without a named component the host accepted to lose; with BPE merges, typed-text input is not exported and the host must pass token IDs; with a declared companion, the external index or separate adapter stays alongside the target. `Unsupported` for any refusal, and for the cases that would otherwise be `RequestedBaseOnly` when consent is missing (reason `needs_consent`).
+- **Components.** The canonical list names every predictor component and companion the manifest covers: `weights`, `byte_tokens`, `end_token`, `bpe_merges`, `rotary_positions`, `absolute_positions`, `auxiliary_memory`, `stored_context`, `typed_text_input`, `external_index`, `separate_adapter`. Every manifest lists all eleven. Each carries `present` (the source has it or is it, or the host's declared inventory has it), `exported` (it appears in the target) and a `detail` string that describes the component in the source and names the reason when the two differ. The `detail` speaks of the target only when one is written. In a refused checkpoint a component that only the refusal keeps back keeps its description and ends with the cause, for example `the stored weights, the only set in the checkpoint; not exported, the conversion is refused: needs_consent`. `stored_context` is `present: false` for legacy inference (BT01, BT02) and training (BTR1, BTR2) checkpoints that have no context of their own; the manifest's `context` field is then the 128 default, and the component's `detail` names that default so a host never mistakes it for a stored value. It says that the target uses the default only when there is a target. A component a host does not know is kept as text so it never silently disappears.
+- **Reason.** Empty for `FullFidelity` and `RequestedBaseOnly`. For `Unsupported` the reason follows the [status line](#status-line) (`aux_memory`, `absolute_positions`, `imported_tokenizer`, `duplicate_token`, `context`, `unmapped`, `adapter`, `document_index`, `imported_base`, `visual_parts_missing`, `damaged`), plus `needs_consent` when a base-only export is all that is missing. Inspection and conversion both restore the whole checkpoint before they judge the model, so a truncated checkpoint is `damaged` in both, whatever its header says.
+
+The tests beside the source build a manifest, then walk the GGUF bytes with an independent reader and compare the two. For each of the eleven components `exported` must equal what the reader finds in the file, in both directions, and `present` must equal what the checkpoint and the request hold, so a component that is absent and one that is lost stay apart. A file shows a context length but not whether the checkpoint stored it, so that part comes from the checkpoint's tag. The verdict must be `RequestedBaseOnly` when the checkpoint has merges or the request declares a companion, and `FullFidelity` otherwise. The comparison runs for every request that permits an export, for a byte-level, a legacy and a BPE checkpoint. As its counterexample, a test flips `present` and `exported` of each component in turn, then sets each other verdict and a reason, and the comparison must name exactly that declaration.
+
+**Conditions and descriptions.** For every permitted export the tests also compare two more parts of the manifest:
+
+- **Typed text.** Where the reader finds typed-text support in the file, `typed_text_conditions` must be exactly `utf8_text` and `special_token_parsing_off`. Otherwise it must be empty. As counterexamples, each condition is left out alone and both together, a condition is added to lost typed text, and an unknown one is added. This runs for a byte-level checkpoint with and without a declared index, for a legacy one and for one with merges.
+- **Descriptions.** The `detail` of every component must be the text that belongs to the checkpoint and the request. The tests write these texts out themselves and choose between them from the restored checkpoint, its header and the request. As counterexamples, the `detail` of each component is replaced in turn, and the descriptions of the stored weights and of the moving average are swapped for all four [training checkpoints](#generated-models), in an export and in a refusal. A changed wording therefore needs the same change in `expected_detail` in `gguf_tests.blood`.
+
+**Source.** For every permitted export the tests also compare the fields that describe the source with the restored checkpoint: `source_kind`, `architecture`, `layers`, `width`, `vocab`, `merges`, `context`, `memory`, `absolute_positions`, `imported_tokenizer` and `weight_source`. The context and the choice of weights come from the checkpoint's header. As counterexamples, one field at a time is made false for each of the 14 permitted requests of a byte-level, a legacy and a BPE checkpoint, for example an empty `architecture` or an imported tokenizer for the three merges. Each must be reported under its name.
+
+**Refusals.** A refused checkpoint has no file to read, so its manifest is compared with the checkpoint and the request alone. The source fields must be right, all eleven components must be listed, `present` must equal what the checkpoint holds or the request declares, and every `detail` must be the expected text with the manifest's `reason` as the cause. Nothing may be `exported`, and there is no target, precision or condition for typed text. This runs for every refused request of the checkpoints under [consent](#consent), so auxiliary memory with a declared index, a declared adapter or both must list each of them. As counterexamples, each source field, each `present` and `exported`, the `detail` of each component, the target, the precision, the conditions and the verdict are made false in turn for five refused checkpoints: auxiliary memory in a BT03 and in a BT02 file, missing consent without and with merges, and two tokens with the same text. A file that gives no checkpoint is checked for all eight requests too: only the component it is by itself and the declared companions are `present`, and nothing is `exported`. These files are an imported base, a `BTA1` adapter, a paired stub, an index, a damaged index, an unknown tag and cut checkpoints.
+
+**Nothing beyond the base model.** An external index, a separate adapter, auxiliary memory and absolute positions are never exported, so every key and tensor name must be on a list of the base model's names, written apart from the writer, and the file must end with its last tensor. This is checked for a declared index, a declared adapter and both, and each of these exports must equal the export without companions bit for bit. As counterexamples, a file with an added adapter or index key, an added tensor or one added byte must be found. Each is written into the bytes of the file, the tensor with its entry, count, padding and values, and read by a new walk of those bytes. A key also moves the end of the header, so the padding before the values is written again, and the test checks the length of the file and the values of every tensor. As the control, a key that a base model may have is added in the same way and must be accepted, so a companion's key is found by its name and not by a broken layout.
+
+**Merges in order.** For every permitted export the reader also compares the contents of `bpe_merges` with the checkpoint. Merge `i` in the file must name the same two parts as merge `i` of the checkpoint, because the order is the rank, and token `257+i` must be the joined text of those parts. The tests build the expected texts from the checkpoint's ranked pairs, not with the writer's code. As counterexamples, the bytes of an export with three merges are changed without changing its length or any count: the first two merges swapped, the same token text split in another way (`a bc` for `ab c`), another part in the last merge, two token texts swapped and one token text changed. Each must be reported with its merge or token number, for all four requests that permit this export. A second checkpoint with the same three token texts in another order has an equal manifest, and the file must be refused as its export.
+
+**Shape and tokenizer settings.** For every permitted export the reader also compares the type and the value of every other key. No key is read by its value alone, because the bits of a UINT32 can be read as another type.
+
+- **Shape.** `general.architecture`, `general.name`, `general.file_type`, `gptneox.context_length`, `gptneox.embedding_length` and `gptneox.block_count` must equal the checkpoint's model. The numbers must be UINT32. The context is the stored one, or 128 for a legacy checkpoint.
+- **Tokenizer.** `tokenizer.ggml.model` must be `gpt2`. The tokens and merges must be arrays of strings and the token types an array of INT32. Token 256 must be a control token and every other token a normal one. Both boundary IDs must be the UINT32 256, `add_bos_token` the BOOL true and `add_eos_token` the BOOL false. With merges there must be no `tokenizer.ggml.pre`, and the two `glyphraft.tokenizer` keys must have their values. Without merges those two must be absent.
+- **Number of keys.** The file must hold exactly 23 keys, or 24 with merges, so a key that appears twice is found too.
+- **Counterexamples.** One setting at a time is changed in the bytes of an export: numbers to another value and to another type with the same bits, strings to another text, token types to another element type, and the type of tokens 0, 97, 255, 256 and every merge token. A key is also added in front of the others. For an array of strings with entries another element type would make the file unreadable, so that change is made in what the reader has read. This runs for all 14 permitted requests of a byte-level, a legacy and a BPE checkpoint. Each change must be reported under its key, token or component, and the unchanged export must pass.
+
+**Rotation and graph settings.** For every permitted export the reader also compares the type and the value of the keys that decide how the weights are used. `rotary_positions` counts as exported only when `gptneox.rope.freq_base` is the FLOAT32 10,000 that the component's `detail` declares, `gptneox.rope.dimension_count` is the UINT32 32, and both head counts are the width divided by 32. The feed-forward length, the norm epsilon, the sequential residuals and the GELU activation belong to `target_graph` and must equal the checkpoint's model. As counterexamples, one key at a time is changed in the bytes of a byte-level export and of an export with three merges: the base to 5,000, to the next FP32 number and to the type UINT32, and each of the other keys to another value. Every change must be reported. For `weights` this comparison looks only for the name and type of every tensor. The values are compared bit for bit by the tests of the [training checkpoints](#generated-models), of the [interchange identity](interchange.md) and of the tensors in `gguf_tests.blood`.
+
+A foreign or damaged file returns the full list with nothing exported. A standalone index that passes BloodTorch's checks is `external_index` with `present: true`, and a recognized adapter (`BTA1`, or JSON text with `rank` 4 and a confirmed identity as described under [status line](#status-line)) is `separate_adapter` with `present: true`, both without a declaration by the host and with a `detail` that says the source file itself is the component. A host-declared companion stays `present` too. The contents of an imported base, a paired checkpoint or a damaged file are not read, so their other components are `present: false` with the `detail` `file contents not read`: that is no statement that the file lacks them. For a file that starts with `{` and is no recognized adapter, `source_kind` is `damaged` and the `detail` says that a confirmed adapter identity is missing. This depends on the first byte only, so it also holds for a text shorter than a file tag, such as `{` or `{}`. Consent does not change the verdict of such a file.
+
+Focused tests cover a byte-level checkpoint (FullFidelity) and its conditions for typed text, the details of refused checkpoints next to the same files when they convert, a legacy checkpoint (stored_context absent, target default of 128), training checkpoints with and without a moving average (`weight_source`, with every tensor of the export compared with the named weights), a BPE checkpoint with and without consent (needs_consent and RequestedBaseOnly), a declared external index and separate adapter (needs_consent without consent, RequestedBaseOnly with), auxiliary memory, truncated checkpoints with auxiliary memory (damaged on both paths), duplicate tokens, a foreign file of each kind, JSON adapters next to malformed and unrelated JSON, JSON with `rank` 4 that names an architecture or unidentified contents, short and cut JSON texts, and corrupted metadata.
+
+### Consent
+
+The export functions take the same `CompatibilityRequest` as the inspection and apply the same rule. Pass the request that was inspected:
+
+```blood
+let request = glyphraft.CompatibilityRequest { accept_base_only: true }
+let manifest = glyphraft.compatibility(bytes,request)
+let file = glyphraft.gguf_checkpoint(bytes,request)?
+```
+
+- **Without consent.** A model that could otherwise be exported and has BPE merges or a declared companion fails with `GgufError.NeedsConsent`. A model with another cause of refusal fails with that cause: two tokens with the same text give `DuplicateToken` and auxiliary memory gives `Memory`, also when a companion is declared. No bytes are returned and `save_gguf` leaves no file. `CompatibilityRequest {}` is enough for a byte-level model without companions.
+- **Agreement.** For one request the export returns bytes exactly when the verdict is not `Unsupported`, and fails with `NeedsConsent` exactly when the reason is `needs_consent`. Another cause, such as auxiliary memory or two tokens with the same text, is named first in both. The tests compare the `reason` with the error of the conversion for all eight requests of five checkpoints, and for an imported base, a `BTA1` adapter, a paired stub and a standalone index.
+- **Changed calls.** `gguf`, `gguf_checkpoint`, `export_gguf` and `save_gguf` have a new last parameter without a default, so an existing Blood caller must state its request. Before #24 there was no inspection and no request, and these functions exported every eligible model with merges without asking.
+- **The program.** `glyphraft-gguf CHECKPOINT OUT` sets `accept_base_only` itself. Its arguments are a contract, and that contract writes a model with merges, reports `merges` in the status line and prints the warning, which comes after `OUT` is written. It has no argument for a companion and so cannot report one as lost. A host that wants to decide first uses the library.
+- **Owner decision.** The two-argument command stays as it is, with its warning about merges, and [#24](https://github.com/tribaxat/glyphraft/issues/24) adds no argument. Calling it is the request for a base-only export of a model with merges. The export function behind it takes the request like the library, and `cli/write_tests.blood` checks that without consent it gives exit status 1 and `needs_consent` before it creates `OUT` or a temporary file.
+
+The focused selection has four filters. Run them one after another, after the session setup in the [root guide](../AGENTS.md):
+
+```powershell
+.tools\bin\blood.exe test -k inspect
+.tools\bin\blood.exe test -k consent
+.tools\bin\blood.exe test -k companion
+.tools\bin\blood.exe test -k stored_context
+```
+
+`-k` matches any part of a name, so `inspect` also selects names with `inspects`, such as `a training checkpoint exports its moving average, and inspects with the weights it exports` and `a declared companion inspects as base only and is never silently dropped`. A test can match several filters. The recorded focused run below used the same four and counted each test once.
+
+**Recorded run, 2 January 2027.** GlyphRaft `a47ade3e690fad3f836951630b5bfcb73f135cd9`, BloodTorch v0.6.2. Both llama.cpp checks printed this date and the same system and build:
+
+- **System.** Windows 10.0.26300.0, AMD Ryzen 7 5700X 8-Core Processor.
+- **llama.cpp build.** Revision `08b5e678`, CPU build, Visual Studio 17 2022, MSVC 19.44.35229.0, CMake 3.31.6, `GGML_NATIVE=ON`, `GGML_OPENMP=OFF`.
+
+The run includes `weight_source` and its test, the consent tests of the library and of the program's export, the tests of JSON text that names an unknown architecture, `typed_text_conditions`, the details that name a refusal, the comparison of every component for every permitted request with its flipped declarations, the comparison of merges in order, the comparison of the rotation and graph settings, the added tensor written into the bytes of a file, the comparison of the [shape and tokenizer settings](#compatibility-manifest), the comparison of the verdict and of the refusal reasons, the comparisons of the [source and of refusals](#compatibility-manifest), and the explanation for JSON texts shorter than a file tag. Commands and results:
+
+- `pwsh -NoProfile -File build.ps1`, exit 0: `ok listed=0 picked=125 executed=125 passed=125 failed=0 skipped=0 refused=0`.
+- The focused tests, run by the coordinator's own script (`focused-tests.ps1 inspect consent companion stored_context`, not in this repository), exit 0: `ok listed=0 picked=23 executed=23 passed=23 failed=0 skipped=0 refused=0`.
+- The same script for every test that this work had added or changed, exit 0: `ok listed=0 picked=34 executed=34 passed=34 failed=0 skipped=0 refused=0`. It includes the `model_type` and `architectures` counterexamples and the tests of the program's export and of its adapter refusals in `cli/write_tests.blood`.
+- `pwsh -NoProfile -File verify/gguf_cli.ps1`, exit 0: `glyphraft-gguf prints one status line for every case, and no refusal leaves a file`. This is the script's own closing line. What it checks for each case, and that it does not cover `needs_consent`, is under [verification](#cases-of-the-program-check). The focused tests above ran that refusal.
+- `verify/gguf.ps1` with the llama.cpp CPU build of `08b5e678`, started by the coordinator's script `glyphraft-llama.ps1`, exit 0: `GGUF export matches llama.cpp, and both wrong copies fail`.
+- `verify/gguf_merges.ps1` with the same build and script, exit 0: `predictions match for the same IDs, and both wrong copies fail`. It also printed `no rule of 69 matches every case`.
+- The fault runs, by the coordinator's script `glyphraft-faults.ps1` (not in this repository), exit 0: each of 11 faults put into `gguf.blood` made at least one test fail, see the [table below](#fault-runs).
+- `verify/gguf_large.ps1` and `verify/gguf_backends.ps1` are not part of this record. Their last results are the dated ones under [larger and longer models](#larger-and-longer-models) and [default caches, flash attention and GPUs](#default-caches-flash-attention-and-gpus).
+
+The largest logit distances to llama.cpp in that run, with a tolerance of 1e-3. The wrong copies must be above it:
+
+| Model | 1, 2, 127, 128 and 256 tokens | All 256 positions | Largest logit | Unordered copy | Parallel copy |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Byte level, loss 5.571241 to 2.7094036e-5 | 9.536743e-7, 1.9073486e-6, 9.536743e-7, 1.9073486e-6, 4.553795e-5 | 0.0001103878 | 15.974219 | 18.806896 | 13.827806 |
+| 219 merges, loss 6.1411505 to 2.0705163e-5 | 2.861023e-6, 9.536743e-7, 2.360344e-5, 5.9604645e-6, 2.861023e-6 | 0.00022995472 | 15.331765 | 21.259745 | 16.63869 |
+
+Both models were trained for 300 steps, and both exports continued greedily with BloodTorch's 64 tokens.
+
+What the run covers:
+
+- **Companions.** The run includes the comparison of the reader's keys, tensors and file length with the base model's list, the exports with a declared adapter and with both companions, and the test of added keys, tensors and bytes, each written into the file and found there by a new walk. That test pads the header again after an added key and checks the file length and the values of every tensor.
+- **Merge contents.** The run includes the comparison of [merges in order](#compatibility-manifest) and its test `the reader that inspects an export finds merges or token texts that differ from the checkpoint under the same counts`. At the earlier revision `3ec25072` the comparison checked only the number of merges and the vocabulary size. The review of that revision found the gap.
+- **Rotary base.** The run includes the comparison of the [rotation and graph settings](#compatibility-manifest) and its test `the reader that inspects an export finds rotary positions or graph settings that differ from the manifest`. At the earlier revision `fd0a3b8c` the comparison checked only that the key of the rotary base exists, so a file with the base 5,000 would have passed it. The review of that revision found the gap.
+- **Verdict and refusal reasons.** The run includes the comparison of the verdict and of the `reason` with the error of the conversion. At the earlier revision `85d8cc04` the tests over all eight requests checked only whether the verdict was `Unsupported`, so a model with merges and a declared companion could have been called `FullFidelity` unnoticed. For a standalone index or adapter they accepted every reason except `needs_consent`. The review of that revision found both gaps.
+- **Conditions and descriptions.** At the recorded revision `a47ade3e` the tests compared the conditions for typed text exactly only for a BT03 file, and for every other export only whether there were any. The test of the training checkpoints asked only that the two descriptions of the weights differ, so swapped ones would have passed. The review of that revision found both gaps, and the comparison of [conditions and descriptions](#compatibility-manifest) was added to close them. This record does not cover that comparison.
+- **Source and refused inventory.** The run includes the comparisons of [source and refusals](#compatibility-manifest) and their two tests, `an exported checkpoint inspects with the source that the restored checkpoint has, and every false source field is found` and `a refused checkpoint inspects with its whole inventory, and every false declaration in it is found`. At the earlier revision `fae810af` the tests compared the source's architecture and tokenizer flags only for a byte-level checkpoint, and the tests over all eight requests checked only the verdict and the reason of a refusal. A manifest without an architecture for a model with merges, or without the declared companions of a model with auxiliary memory, would have passed. The review of that revision found both gaps.
+- **Shape and tokenizer settings.** The run includes the comparison of the [shape and tokenizer settings](#compatibility-manifest) and its test `the reader that inspects an export finds shape or tokenizer metadata of another type or value`. At the earlier revision `efb17a6f` the comparison did not check the tokenizer's model, the boundary flags, the array types or the types of the merge tokens, and it read the context, width and layer count without their type. For a byte-level export these were checked by `a byte-level checkpoint becomes a GGUF file with sequential aligned tensors`, but not for every permitted export. The review of that revision found the gap.
+- **Short JSON.** The run includes the explanation for short texts and its test `short or cut JSON text inspects as damaged with the missing adapter identity as the explanation`. At the earlier revision `efb17a6f` a text of one to three bytes that starts with `{` was `damaged` with the `detail` `file contents not read` instead of the missing adapter identity. The same review found this.
+- **Unknown architecture.** The run includes the rule that JSON text with `rank` 4 is no adapter when it names an architecture or holds unidentified contents. Its tests passed: `JSON text that names an architecture or unidentified contents next to rank four does not inspect as an adapter` and the refusal by kind in `gguf_tests.blood`, and the program's `damaged` status line in `cli/write_tests.blood`. The earlier recorded revision `efce4a56` did not have this rule and took any object with `rank` 4 and no `model_type` for an adapter.
+- **Fixtures.** The 34 tests that this work had added or changed generate every input, and the repository holds no fixture file for them. The models are listed under [generated models](#generated-models). The other inputs are an external index without rows, JSON texts, short texts of no known format, an empty file, and stubs with the tags `BTP1`, `BTA1`, `BTV1` and `BT03`.
+- **Tolerances.** Every manifest check is an exact comparison. Only the logits against llama.cpp have a tolerance, 1e-3 absolute.
+- **Failures.** None in this run, apart from the tests that the [fault runs](#fault-runs) made fail on purpose. An earlier review had read from the source that at revision `e455a014` the export returned the bytes of a model with merges without consent, although the inspection reported `needs_consent`. The export functions now take the request and refuse, see [consent](#consent), and this recorded run covers that refusal in the focused consent test.
+- **Earlier finding.** At `36de833` the conversion judged auxiliary memory from the header before it restored the file, while the inspection restored it first, so the two could disagree on a truncated memory checkpoint. The conversion now restores the file first, so both report `damaged`, and a ninth manifest test cuts a BT03 and a BT02 file at three places with the complete files as controls.
+- **Earlier failure of the ninth test.** At `70bf994`, `build.ps1` exited 1 with `picked=112 executed=112 passed=111 failed=1`. The test made its legacy file with `bloodtorch.encode`, which stops the program for a model with auxiliary memory, so none of its checks ran. It now writes the BT02 header through `bloodtorch.Snapshot`.
+- **Headers of cut files.** The ninth test does not call `bloodtorch.snapshot_header` on a cut file, because BloodTorch's header reader may refuse such a file itself. It reads the header of the complete file and compares the header bytes of each cut file with a header written alone.
+
+#### Generated models
+
+The models of the 34 added or changed tests in the recorded run above. Where a seed is the only source of the weights, they are BloodTorch's initial weights for that seed.
+
+| Layers × width | Vocabulary | Checkpoint | Seed or weights | Used for |
+| --- | --- | --- | --- | --- |
+| 2×64 | 257 | BT03, and a legacy file without a stored context | Seeds 3, 5, 7 and 9 | Byte-level exports, manifests, companions and file errors |
+| 2×64 | 257 | BTR1 without and BTR2 with a moving average | Set by the test, see below | `weight_source` |
+| 1×96 | 257 | BTR3 without and BTR3 with a moving average | Set by the test, see below | `weight_source` |
+| 2×64 | 259 (2 merges) | BT03 | Seed 5 | The merge count that saving reports |
+| 2×64 | 260 (3 merges) | BT03 | Seed 7 | BPE exports, consent and manifests |
+| 2×64 | 261 (4 merges, two with the same text) | BT03 | Seeds 3 and 5 | `duplicate_token` |
+| 2×64 with auxiliary memory | 257 | BT03 and BT02 | Seed 3 | `aux_memory` and truncated files |
+| 1×512 and 1×2048 | 257 | BT03, context 1,024 and 4,096 | Parameter `i` has the bits `0x3f000000 + i` | The row order of 16 and 64 heads |
+| 2×64 | 260 (3 merges) | BT03 | Fixed bits, see [interchange identity](interchange.md) | Token and tensor tables |
+| 2×64 | 257 and 260 (3 merges) | BT03 | All zero, in `cli/write_tests.blood` | Status lines of the program's export |
+
+**Training checkpoints.** The test `a training checkpoint exports its moving average, and inspects with the weights it exports` in `gguf_tests.blood` builds both shapes with `TrainingState.configured` and seed 3, then replaces every weight: parameter `i` is the number `i`, and its moving average is `-i`. Each shape is written once before the average is set and once after, which gives four checkpoints:
+
+| Shape | Moving average | Tag | Expected `weight_source` | Exported weights |
+| --- | --- | --- | --- | --- |
+| 2×64 | no | `BTR1` | `stored` | `i` |
+| 2×64 | yes | `BTR2` | `moving_average` | `-i` |
+| 1×96 | no | `BTR3` | `stored` | `i` |
+| 1×96 | yes | `BTR3` | `moving_average` | `-i` |
+
+The tag of the 1×96 files is the same with and without an average, so only the contents tell them apart. Every tensor of each export is compared bit for bit with the named weights. As the counterexample, the first 8 bytes of each file with an average must inspect as `damaged` with an empty `weight_source`.
+
+#### Fault runs
+
+These belong to the recorded run above, at GlyphRaft `a47ade3e690fad3f836951630b5bfcb73f135cd9`. The script broke `gguf.blood` in one way at a time and ran all 125 tests. A fault counts as found when a test fails. All 11 were found:
+
+| Fault in `gguf.blood` | Failed tests of 125 | First failed test |
+| --- | ---: | --- |
+| Query and key bias rows stay in place | 4 | `a training checkpoint exports its moving average, and inspects with the weights it exports` |
+| Query and key rows swap their halves | 5 | `a training checkpoint exports its moving average, and inspects with the weights it exports` |
+| The end token has the type of a normal token | 16 | `a byte-level checkpoint becomes a GGUF file with sequential aligned tensors` |
+| A metadata key has a wrong name | 13 | `a byte-level checkpoint becomes a GGUF file with sequential aligned tensors` |
+| A context over 4,096 is not refused | 1 | `unsupported models and damaged checkpoints are refused by cause` |
+| The export does not ask for consent | 3 | `a checkpoint with BPE merges inspects as needing consent and reports typed text as lost` |
+| A declared companion needs no consent | 10 | `a byte-level checkpoint inspects with the conditions for exact typed text` |
+| The manifest calls an external index exported | 8 | `a declared companion inspects as base only and is never silently dropped` |
+| A legacy default counts as a stored context | 9 | `a legacy checkpoint inspects with stored_context absent and names the 128 default` |
+| The manifest hides the moving average | 1 | `a training checkpoint exports its moving average, and inspects with the weights it exports` |
+| Typed text with merges counts as exact | 8 | `a byte-level checkpoint inspects with the conditions for exact typed text` |
+
+The file was then restored. `gguf.blood` had the SHA-256 `ab2ce577e6250a354c0d56c7d9bb1055d6784defa3ecbf187d5f3443116d9cc9` before the first fault and again after the last.
 
 ## Layout
 
@@ -96,7 +267,7 @@ Files go through `std.sys.IoError`, with `IoKind.Exists` for an existing output.
 
 BloodTorch rotates the channel pairs (2j, 2j+1) of each 32-channel head, and llama.cpp rotates (j, j+16). In the query and key parts of the projection, row j of each head in the file is BloodTorch's row 2j, and row j+16 is row 2j+1. The bias follows its rows, and the value part stays as it is. Attention scores are unchanged, because queries and keys get the same order.
 
-The metadata selects 32-channel heads, rotary positions over the whole head with base 10,000, exact GELU, sequential residuals and BloodTorch's norm epsilon. `tokenizer.ggml.model` is `gpt2`. Without merges the pre-tokenizer rule is `gpt-2` and every byte of a text is one token. The tokens are in BloodTorch's order and use GPT-2's printable form of each byte. Token 256 is `<|endoftext|>`, a control token that is both the start and the end token, and the file tells llama.cpp to add it at the start. With merges, see below.
+The metadata selects 32-channel heads, rotary positions over the whole head with base 10,000, exact GELU, sequential residuals and BloodTorch's norm epsilon. `tokenizer.ggml.model` is `gpt2`. Without merges the pre-tokenizer rule is `gpt-2` and every byte of a UTF-8 text is one token while special tokens are not parsed. The tokens are in BloodTorch's order and use GPT-2's printable form of each byte. Token 256 is `<|endoftext|>`, a control token that is both the start and the end token, and the file tells llama.cpp to add it at the start. With merges, see below.
 
 ## BPE merges
 
@@ -119,10 +290,10 @@ BloodTorch splits a text into pieces before it applies merges: an optional ASCII
 
 ## What is lost
 
-- **Training state.** Optimizer moments, the step counter, the random state and batch settings stay in the checkpoint. A training file with an average exports only the average.
+- **Training state.** Optimizer moments, the step counter, the random state and batch settings stay in the checkpoint. A training file with an average exports only the average, and the [manifest](#compatibility-manifest) says so in `weight_source`.
 - **Typed text with merges.** The IDs of a text differ between BloodTorch and llama.cpp for a model with merges, see [BPE merges](#bpe-merges).
 - **Text that is not UTF-8.** BloodTorch takes any bytes. llama.cpp replaces invalid UTF-8 with U+FFFD before tokenizing, which gives other IDs.
-- **The text of token 256.** BloodTorch reads `<|endoftext|>` in a text as 13 bytes. llama.cpp may read it as token 256 when it parses special tokens.
+- **The text of token 256.** BloodTorch reads `<|endoftext|>` in a text as 13 bytes. llama.cpp may read it as token 256 when it parses special tokens. The manifest names this condition and the one above in `typed_text_conditions`.
 - **Precision at run time.** The file is FP32. llama.cpp's default F16 caches for keys and values round them, so its predictions differ slightly from BloodTorch's. The check below uses FP32 caches, and [default caches, flash attention and GPUs](#default-caches-flash-attention-and-gpus) measures the rest: on the CPU the logits of the generated model moved by up to 1.25e-2 with llama.cpp's defaults and the greedy continuation stayed the same. [Quantized copies](#quantized-copies) are made with llama.cpp, not by GlyphRaft.
 
 ## Limits
@@ -143,9 +314,41 @@ pwsh -NoProfile -File verify/gguf.ps1 -LlamaBuild runs\gguf-check   # needs the 
 pwsh -NoProfile -File verify/gguf_backends.ps1 -LlamaBuild runs\gguf-check   # F16 caches, flash attention and llama.cpp's defaults
 ```
 
-The tests beside the source read every file with their own GGUF reader. They check the header, sequential aligned offsets, the type and value of every key, the text and type of every token, that each parameter is read once (the token table twice), the shape and values of every tensor with a distinct value in every parameter, the average of the training files BTR1, BTR2 and BTR3, every refusal, the files that are valid but no model (an adapter, an index, a frozen base and a paired stub, each next to a damaged copy), the reason of every file error, a full disk that leaves nothing behind (the library write), and that an existing file is kept and no temporary file stays. For a model with merges they also check the 24 keys without `tokenizer.ggml.pre`, each token and merge text, the token table's 260 rows, the refusal of two tokens with the same text by both numbers with a valid control, an imported tokenizer and that a refused export leaves nothing. One test applies BloodTorch's rotation and llama.cpp's rotation to reordered rows and gets the same attention scores within 1e-4. Without the reordering they differ by more than 0.1.
+The tests beside the source have their own GGUF reader, which reads [some of the exports](#exports-that-the-reader-checks). Together they check the header, sequential aligned offsets, the type and value of every key, the text and type of every token, that each parameter is read once (the token table twice), the shape and values of every tensor with a distinct value in every parameter, the average of the training files BTR1, BTR2 and BTR3, every refusal, the files that are valid but no model (an adapter, an index, a frozen base and a paired stub, with a damaged index and malformed and unrelated JSON as counterexamples), the reason of every file error, a full disk that leaves nothing behind (the library write), and that an existing file is kept and no temporary file stays. For a model with merges they also check the 24 keys without `tokenizer.ggml.pre`, each token and merge text, the token table's 260 rows, the refusal of two tokens with the same text by both numbers with a valid control, an imported tokenizer and that a refused export leaves nothing. One test applies BloodTorch's rotation and llama.cpp's rotation to reordered rows and gets the same attention scores within 1e-4. Without the reordering they differ by more than 0.1.
 
-`verify/gguf_cli.ps1` builds the program and starts it in new processes. For every case in the table it reads standard output and the exit code, and fails when the output is not exactly one line, has other keys than the table, or has another status, exit or reason. Each refusal has one invalid input and the valid control that converts, and after each one the output folder must be empty. It covers a damaged file, auxiliary memory, merges (written with their number and the warning, as the valid control), two tokens with the same text, an adapter of both kinds, an index and one with a wrong checksum, a BTP1 file written by the import, the paired stub (next to which the text core still converts), a missing and an existing output, a missing input, a folder as input, a memory budget below and above the estimate, a file whose estimate is above the available memory reported by the system (the variable is not set; the file is sparse and needs no disk space), a process of a large export stopped as soon as its temporary file shows (repeated up to 20 times when a run ends first), and paths with non-ASCII characters on both arguments. Not covered at this level: a real full disk (the program's write is checked with injected faults by `cli/write_tests.blood` in `build.ps1`), which needs a volume of a few megabytes and an administrator, and a real shortage of memory, which stops the program before it can print (the refusal is checked with a file length, not with an allocation).
+#### Exports that the reader checks
+
+- **Read.** Bytes that `gguf_checkpoint` returns: the byte-level layout test, the tensor tests with 2, 16 and 64 heads, the training files, the models with three merges, the [interchange identity](interchange.md) model and every export that the [manifest](#compatibility-manifest) tests compare with their manifest. Each test checks the parts it is about, not all of the list above.
+- **Not read.** The files of `save_gguf`, the result of `export_gguf` and the files of the program's export in `cli/write_tests.blood`. For the model with two merges the test checks only the merge count that `save_gguf` returns. Other tests check that `export_gguf` returns the bytes `save_gguf` writes, for a byte-level model, and that the program reports the size of its file. The valid controls of the refusal tests only have to convert without an error.
+
+#### Cases of the program check
+
+`verify/gguf_cli.ps1` builds the program and starts it in new processes. It runs the cases listed here, which are not all rows of the [status line](#status-line) table.
+
+**Status line.** For each case whose process ends by itself the script reads standard output and the exit code. It fails when the output is not exactly one line, or has other keys, or another status, exit or reason than the case expects. Two kinds of run have no such check: the export that only prepares the file for the case of an existing output, and the large export that the script stops, including tries that end before the stop.
+
+**Output folder.** What must be in it depends on the case:
+
+| Case | Expected in the output folder |
+| --- | --- |
+| Refused models and files, a missing input, a folder as input, a missing output folder, wrong arguments, a refused or invalid memory budget, a file above the available memory | Nothing. The two calls with wrong arguments share one check. |
+| An existing output | Only that file, with the same SHA-256 as the valid control |
+| An existing output and then a missing input, both with non-ASCII paths | Only the file that the non-ASCII export wrote before them, by name. One check follows both calls. |
+| The valid control, the export with merges and the large control | Only `OUT`, without a temporary file |
+| The text core beside the paired stub and the large enough memory budget | No check of the folder. The text core must have the SHA-256 of the valid control. |
+| The large export stopped with its temporary file open | Nothing: neither `OUT` nor the temporary file, within 5 seconds of the stop |
+
+The valid control is the same small model without a fault. The export with merges is the control for two tokens with the same text.
+
+The script covers wrong arguments, a damaged file, auxiliary memory, merges (written with their number and the warning, as the valid control), two tokens with the same text, an adapter of both kinds, an index and one with a wrong checksum, a BTP1 file written by the import, the paired stub (next to which the text core still converts), a missing and an existing output, a missing input, a folder as input, a memory budget below and above the estimate, a file whose estimate is above the available memory reported by the system (the variable is not set; the file is sparse and needs no disk space), a process of a large export stopped as soon as its temporary file shows (repeated up to 20 times when a run ends first), and paths with non-ASCII characters on both arguments.
+
+The script does not cover these rows and cases. The native tests named here run in `build.ps1`:
+
+- **`needs_consent`.** The program always accepts a base-only export, so no arguments lead to this row, and the script sees a checkpoint with merges only as `written` with the warning. The refusal is checked by the test `the program's export refuses a model with merges without consent before any output, and writes it with consent` in `cli/write_tests.blood`. It calls `export_run` without consent and compares the status line, the exit status 1 and the folder, with consent as the control. The library's refusal has its own test in `gguf_tests.blood`, `the export refuses a base-only model without consent, in agreement with the manifest, and writes nothing`.
+- **`absolute_positions`, `imported_tokenizer`, `context` and `unmapped`.** No checkpoint file gives them, see [refusals](#refusals). `gguf_tests.blood` checks the `GgufError` of each with a state built in Blood. No test reads their status lines.
+- **`disk_full`.** A real full disk needs a volume of a few megabytes and an administrator. `cli/write_tests.blood` checks the program's write and its status line with injected faults.
+- **`out_of_memory`.** `gguf_tests.blood` checks only that `io_reason` gives this reason for the system's error code.
+- **A real shortage of memory.** It stops the program before it can print. The script checks the refusal `not_enough_memory` with a file length, not with an allocation.
 
 ### llama.cpp
 

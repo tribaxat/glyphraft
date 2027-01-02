@@ -6,7 +6,8 @@ namespace glyphraft
 // array's elements in `items` (strings) or `numbers`, with their type in `element`.
 priv struct Key { name: Vec<u8>, kind: u32, value: u64 = 0, text: Vec<u8> = Vec.new<u8>(), element: u32 = 99, items: Vec<Vec<u8>> = Vec.new<Vec<u8>>(), numbers: Vec<u64> = Vec.new<u64>() }
 priv struct GgufInfo { name: Vec<u8>, ne: Vec<u64>, kind: u32, offset: u64 }
-priv struct Walk { keys: Vec<Key>, infos: Vec<GgufInfo>, data: u64 }
+// `infos_end` is the byte after the last tensor's entry, and `data` the padded start of the values.
+priv struct Walk { keys: Vec<Key>, infos: Vec<GgufInfo>, infos_end: u64, data: u64 }
 
 priv fn walk_text(mut r: std.bytes.Reader) -> Vec<u8> {
     let n = r.u64_le() ?? 0
@@ -58,9 +59,10 @@ priv fn walk(bytes: [u8]) -> Walk needs { std.test.Asserts } {
         for _ in 0..(r.u32_le() ?? 0) { ne.push(r.u64_le() ?? 0) }
         infos.push(GgufInfo { name, ne, kind: r.u32_le() ?? 99, offset: r.u64_le() ?? 0 })
     }
-    let data = (r.pos()+31)/32*32
+    let infos_end = r.pos()
+    let data = (infos_end+31)/32*32
     assert r.remaining() > 0
-    Walk { keys, infos, data }
+    Walk { keys, infos, infos_end, data }
 }
 
 priv fn Walk.index(w: Walk, name: str) -> u64 needs { std.test.Asserts } {
@@ -71,6 +73,7 @@ priv fn Walk.index(w: Walk, name: str) -> u64 needs { std.test.Asserts } {
     0
 }
 
+// The raw value without its type, for the length of an array. Read a number through `typed`.
 priv fn Walk.key(w: Walk, name: str) -> u64 needs { std.test.Asserts } { w.keys[w.index(name)].value }
 
 // A number or bool of the given GGUF type.
@@ -122,8 +125,12 @@ priv fn same_bits(a: [f32], b: [f32]) -> bool {
     true
 }
 
-priv fn state_refusal(move t: bloodtorch.TrainingState, context: u64) -> str {
-    try { let _ = gguf(t,context)?; "ok" } catch {
+// The refusal with consent given, so a missing consent cannot stand in for another cause.
+priv fn state_refusal(move t: bloodtorch.TrainingState, context: u64) -> str { state_refusal_with(t,context,consent()) }
+
+priv fn state_refusal_with(move t: bloodtorch.TrainingState, context: u64, request: CompatibilityRequest) -> str {
+    try { let _ = gguf(t,context,request)?; "ok" } catch {
+        GgufError.NeedsConsent => "NeedsConsent",
         GgufError.AbsolutePositions => "AbsolutePositions", GgufError.Merges { count } => "Merges $count",
         GgufError.Context { .. } => "Context", GgufError.Unmapped { .. } => "Unmapped",
         GgufError.DuplicateToken { first, second } => "Duplicate $first $second", _ => "other",
@@ -148,6 +155,16 @@ priv fn byte_model() -> bloodtorch.GPT { bloodtorch.GPT { layers: 2, width: 64 }
 
 priv fn versioned(g: bloodtorch.GPT, p: [f32], context: u64) -> Vec<u8> {
     let s = bloodtorch.Snapshot { g, resume: false, averaged: false, versioned: true, context }
+    let b = std.bytes.Bytes.new()
+    s.header(mut b)
+    for x in p { b.push_u32_le(x.to_bits()) }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+// An inference file without a stored context. bloodtorch.encode takes only byte-level models
+// without memory and stops the program for others, so the header comes from the Snapshot.
+priv fn legacy(g: bloodtorch.GPT, p: [f32]) -> Vec<u8> {
+    let s = bloodtorch.Snapshot { g, resume: false, averaged: false, versioned: false, context: 128 }
     let b = std.bytes.Bytes.new()
     s.header(mut b)
     for x in p { b.push_u32_le(x.to_bits()) }
@@ -217,8 +234,12 @@ priv fn check_gguf_merged_tokens(w: Walk, products: [str], merges: [str]) needs 
     for i in 0..merges.len() { assert ranks.items[i] == std.bytes.of_str(merges[i]) }
 }
 
-priv fn refusal(bytes: [u8]) -> str {
-    try { let _ = gguf_checkpoint(bytes)?; "ok" } catch {
+// The refusal with consent given, so a missing consent cannot stand in for another cause.
+priv fn refusal(bytes: [u8]) -> str { refusal_with(bytes,consent()) }
+
+priv fn refusal_with(bytes: [u8], request: CompatibilityRequest) -> str {
+    try { let _ = gguf_checkpoint(bytes,request)?; "ok" } catch {
+        GgufError.NeedsConsent => "NeedsConsent",
         GgufError.Checkpoint { .. } => "Checkpoint", GgufError.Memory => "Memory",
         GgufError.AbsolutePositions => "AbsolutePositions", GgufError.Merges { count } => "Merges $count",
         GgufError.Context { .. } => "Context", GgufError.Unmapped { .. } => "Unmapped",
@@ -228,10 +249,25 @@ priv fn refusal(bytes: [u8]) -> str {
     }
 }
 
+// The manifest reason that belongs to a result of `refusal_with`, written out from the table in
+// docs/gguf.md. "ok" has none.
+priv fn reason_of(refused: str) -> str {
+    if refused == "ok" { return "" }
+    if refused == "NeedsConsent" { return "needs_consent" }
+    if refused == "Checkpoint" { return "damaged" }
+    if refused == "Memory" { return "aux_memory" }
+    if refused == "Adapter" { return "adapter" }
+    if refused == "DocumentIndex" { return "document_index" }
+    if refused == "ImportedBase" { return "imported_base" }
+    if refused == "PairedWeights" { return "visual_parts_missing" }
+    if refused.starts_with("Duplicate ") { return "duplicate_token" }
+    "no reason for this refusal"
+}
+
 test "a byte-level checkpoint becomes a GGUF file with sequential aligned tensors" {
     let g = byte_model()
     let p = g.init(7)
-    let file = gguf_checkpoint(versioned(g,p,256).view_of())?
+    let file = gguf_checkpoint(versioned(g,p,256).view_of(),no_request())?
     let w = walk(file.view_of())
     assert w.keys.len() == 23 && w.infos.len() == 4+12*g.layers
     let seen = Map.new<str,bool>()
@@ -273,7 +309,7 @@ test "a byte-level checkpoint becomes a GGUF file with sequential aligned tensor
     for b in 0..256u64 { assert tokens.items[b] == printable[b] && types.numbers[b] == 1 }
     assert tokens.items[256] == std.bytes.of_str("<|endoftext|>") && types.numbers[256] == 3
     // A legacy file of a preset has no context of its own and gets 128.
-    assert walk(gguf_checkpoint(bloodtorch.encode(g,p).view_of())?.view_of()).key("gptneox.context_length") == 128
+    assert walk(gguf_checkpoint(bloodtorch.encode(g,p).view_of(),no_request())?.view_of()).typed("gptneox.context_length",4) == 128
 }
 
 test "tensors hold BloodTorch's weights with only query and key rows reordered" {
@@ -290,13 +326,13 @@ priv fn check_tensors(g: bloodtorch.GPT, context: u64) needs { std.test.Asserts 
     // Distinct bit patterns everywhere (f32 cannot count past 2^24): initial biases and norm offsets are all zero.
     let p = g.init(11)
     for i in 0..p.len() { p[i] = std.f32.from_bits((i+0x3f000000).to_u32()) }
-    let file = gguf_checkpoint(versioned(g,p,context).view_of())?
+    let file = gguf_checkpoint(versioned(g,p,context).view_of(),no_request())?
     check_gguf_tensors(g,p,file,walk(file.view_of()),context)
 }
 
 priv fn check_gguf_tensors(g: bloodtorch.GPT, p: [f32], file: Vec<u8>, w: Walk, context: u64) needs { std.test.Asserts } {
-    assert w.key("gptneox.context_length") == context
-    assert w.key("gptneox.attention.head_count") == g.width/32
+    assert w.typed("gptneox.context_length",4) == context
+    assert w.typed("gptneox.attention.head_count",4) == g.width/32
     for x in w.infos { assert x.kind == 0 }
     let n = g.width
     let checked: u64 = 0
@@ -335,7 +371,35 @@ priv fn check_gguf_tensors(g: bloodtorch.GPT, p: [f32], file: Vec<u8>, w: Walk, 
     assert checked == w.infos.len()
 }
 
-test "a training checkpoint exports its moving average" {
+// The manifest of a training checkpoint names `source` as its weights and describes them as
+// `described`, and a fresh reader finds `want` in every tensor of the export. The description
+// `other`, of the weights that are not exported, must be found as false.
+priv fn check_weight_source(bytes: [u8], g: bloodtorch.GPT, want: [f32], source: str, described: str, other: str) needs { std.test.Asserts } fails { GgufError, std.Malformed } {
+    let m = compatibility(bytes,no_request())
+    assert_components_complete(m)
+    assert m.verdict == Verdict.FullFidelity && m.weight_source == source
+    let weights = m.component("weights")
+    assert weights.present && weights.exported
+    if weights.detail != described { std.test.fail_msg("$source weights are described as \"${weights.detail}\"") }
+    let file = gguf_checkpoint(bytes,no_request())?
+    assert_reader_matches(m,no_request(),bytes,file.view_of())?
+    check_gguf_tensors(g,want,file,walk(file.view_of()),m.context)
+    let swapped = compatibility(bytes,no_request())
+    assert swapped.components[0].name == "weights"
+    swapped.components[0].detail = other.clone()
+    check_reported(swapped,no_request(),bytes,file.view_of(),"weights detail")?
+    // Without consent nothing is exported, and the manifest still names the same weights and adds the cause.
+    let index = CompatibilityRequest { external_index: true }
+    let silent = compatibility(bytes,index)
+    assert silent.reason == "needs_consent" && !silent.component("weights").exported
+    assert silent.weight_source == source && silent.component("weights").detail == "$described; not exported, the conversion is refused: needs_consent"
+    check_refusal_reported(silent,index,bytes,"")?
+    let refused = compatibility(bytes,index)
+    refused.components[0].detail = "$other; not exported, the conversion is refused: needs_consent"
+    check_refusal_reported(refused,index,bytes,"weights detail")?
+}
+
+test "a training checkpoint exports its moving average, and inspects with the weights it exports" {
     // BTR1 and BTR2 hold a preset shape, BTR3 another shape.
     for g in [byte_model(),bloodtorch.GPT { layers: 1, width: 96 }] {
         let s = bloodtorch.TrainingState.configured(g,bloodtorch.Tokenizer.restore(Vec.new<bloodtorch.Merge>().view_of())?,3)?
@@ -347,10 +411,19 @@ test "a training checkpoint exports its moving average" {
         let magic = if g.width == 64 { ["BTR1","BTR2"] } else { ["BTR3","BTR3"] }
         assert plain[0..4] == std.bytes.of_str(magic[0]).view_of() && averaged[0..4] == std.bytes.of_str(magic[1]).view_of()
         let table = g.vocab*g.width
-        let a = gguf_checkpoint(plain.view_of())?
+        let a = gguf_checkpoint(plain.view_of(),no_request())?
         assert same_bits(walk(a.view_of()).tensor(a.view_of(),"token_embd.weight"),s.p[0..table])
-        let b = gguf_checkpoint(averaged.view_of())?
+        let b = gguf_checkpoint(averaged.view_of(),no_request())?
         assert same_bits(walk(b.view_of()).tensor(b.view_of(),"token_embd.weight"),s.average[0..table])
+        // Every weight and its average have opposite signs, so a tensor from the wrong set fails.
+        // The descriptions are written out here, next to the weights that the tensors must hold.
+        let only = "the stored weights, the only set in the checkpoint"
+        let average = "the moving average; the final training weights stay in the checkpoint"
+        check_weight_source(plain.view_of(),g,s.p.view_of(),"stored",only,average)?
+        check_weight_source(averaged.view_of(),g,s.average.view_of(),"moving_average",average,only)?
+        // A file cut inside its header is damaged, and the manifest names no weights for it.
+        let cut = compatibility(averaged[0..8],no_request())
+        assert cut.source_kind == "damaged" && cut.weight_source == "" && !cut.component("weights").present
     }
 }
 
@@ -456,14 +529,14 @@ test "an export never replaces an existing file" {
     let checkpoint = std.path.join(dir,"model.bt03")
     let out = std.path.join(dir,"model.gguf")
     std.sys.Fs.write(checkpoint,versioned(g,g.init(5),128))?
-    save_gguf(checkpoint,out)?
+    save_gguf(checkpoint,out,no_request())?
     let first = std.sys.Fs.read(out)?
-    let again = try { save_gguf(checkpoint,out)?; "saved" } catch { std.sys.IoError { kind: std.sys.IoKind.Exists, .. } => "exists", _ => "other" }
+    let again = try { save_gguf(checkpoint,out,no_request())?; "saved" } catch { std.sys.IoError { kind: std.sys.IoKind.Exists, .. } => "exists", _ => "other" }
     assert again == "exists" && std.sys.Fs.read(out)? == first
     // Only the checkpoint and the export: no temporary file stays behind.
     assert std.sys.Fs.list(dir)?.len() == 2
     let missing = std.path.join(dir,"none.gguf")
-    let r = try { save_gguf(std.path.join(dir,"none.bt03"),missing)?; "saved" } catch { std.sys.IoError { .. } => "io", _ => "other" }
+    let r = try { save_gguf(std.path.join(dir,"none.bt03"),missing,no_request())?; "saved" } catch { std.sys.IoError { .. } => "io", _ => "other" }
     assert r == "io" && !std.sys.Fs.exists(missing)?
     std.sys.Fs.remove_tree(dir)?
     }
@@ -476,10 +549,10 @@ test "export_gguf returns the bytes that save_gguf writes and refuses a missing 
     let checkpoint = std.path.join(dir,"model.bt03")
     let out = std.path.join(dir,"model.gguf")
     std.sys.Fs.write(checkpoint,versioned(g,g.init(5),128))?
-    save_gguf(checkpoint,out)?
-    let made = export_gguf(checkpoint)?
+    save_gguf(checkpoint,out,no_request())?
+    let made = export_gguf(checkpoint,no_request())?
     assert made.0 == std.sys.Fs.read(out)? && made.1 == 0
-    let r = try { export_gguf(std.path.join(dir,"none.bt03"))?; "exported" } catch { std.sys.IoError { .. } => "io", _ => "other" }
+    let r = try { export_gguf(std.path.join(dir,"none.bt03"),no_request())?; "exported" } catch { std.sys.IoError { .. } => "io", _ => "other" }
     assert r == "io"
     std.sys.Fs.remove_tree(dir)?
     }
@@ -489,7 +562,7 @@ test "a model with merges keeps BloodTorch's token IDs and names no pre-tokenize
     let g = bloodtorch.GPT { layers: 2, width: 64, vocab: 260 }
     let p = g.init(7)
     let merges = pairs([(97,98),(257,99),(32,97)])
-    let file = gguf_checkpoint(merged(g,merges.view_of(),p,256).view_of())?
+    let file = gguf_checkpoint(merged(g,merges.view_of(),p,256).view_of(),consent())?
     let w = walk(file.view_of())
     // 22 keys of a byte-level file without its rule, and the two that say how to use it.
     assert w.keys.len() == 24 && w.infos.len() == 4+12*g.layers
@@ -513,7 +586,7 @@ test "a model with merges keeps BloodTorch's token IDs and names no pre-tokenize
     assert w.shape("token_embd.weight") == [64u64,260] && w.shape("output.weight") == [64u64,260]
     assert same_bits(w.tensor(file.view_of(),"token_embd.weight").view_of(),p[0..(260*64)]) && same_bits(w.tensor(file.view_of(),"output.weight").view_of(),p[0..(260*64)])
     // Counterexample: the same model without merges keeps its rule and 23 keys.
-    let plain = walk(gguf_checkpoint(versioned(byte_model(),byte_model().init(7),256).view_of())?.view_of())
+    let plain = walk(gguf_checkpoint(versioned(byte_model(),byte_model().init(7),256).view_of(),no_request())?.view_of())
     assert plain.keys.len() == 23 && plain.has("tokenizer.ggml.pre") && !plain.has("glyphraft.tokenizer.pre_split")
 }
 
@@ -549,10 +622,10 @@ test "saving reports the merge count and a refused model leaves nothing" {
     std.sys.Fs.write(std.path.join(dir,"merges.bt03"),merged(g,pairs([(97,98),(257,99)]).view_of(),g.init(5),128))?
     let h = bloodtorch.GPT { layers: 2, width: 64, vocab: 261 }
     std.sys.Fs.write(std.path.join(dir,"same.bt03"),merged(h,pairs([(97,98),(257,99),(98,99),(97,259)]).view_of(),h.init(5),128))?
-    assert save_gguf(std.path.join(dir,"byte.bt03"),std.path.join(dir,"byte.gguf"))? == 0
-    assert save_gguf(std.path.join(dir,"merges.bt03"),std.path.join(dir,"merges.gguf"))? == 2
+    assert save_gguf(std.path.join(dir,"byte.bt03"),std.path.join(dir,"byte.gguf"),no_request())? == 0
+    assert save_gguf(std.path.join(dir,"merges.bt03"),std.path.join(dir,"merges.gguf"),consent())? == 2
     let same = std.path.join(dir,"same.gguf")
-    let r = try { let _ = save_gguf(std.path.join(dir,"same.bt03"),same)?; "saved" } catch { GgufError.DuplicateToken { .. } => "duplicate", _ => "other" }
+    let r = try { let _ = save_gguf(std.path.join(dir,"same.bt03"),same,consent())?; "saved" } catch { GgufError.DuplicateToken { .. } => "duplicate", _ => "other" }
     assert r == "duplicate" && !std.sys.Fs.exists(same)?
     // Three checkpoints and two exports: no temporary file stays behind.
     assert std.sys.Fs.list(dir)?.len() == 5
@@ -596,6 +669,15 @@ test "files that are not a model are refused by kind, and a damaged model is sti
     assert refusal(broken.view_of()) == "Checkpoint"
     assert refusal(tagged("BT03",3).view_of()) == "Checkpoint"
     assert refusal(good[0..8]) == "Checkpoint"
+    // A BTA1 tag with no payload and the "unknown" JSON sentinel are not adapters.
+    assert refusal(tagged("BTA1",0).view_of()) == "Checkpoint"
+    assert refusal(std.bytes.of_str("{\"model_type\":\"unknown\",\"rank\":4}").view_of()) == "Checkpoint"
+    // An unrecognized adapter identity is not confirmed: no silent "separate_adapter".
+    assert refusal(std.bytes.of_str("{\"model_type\":\"unrecognized-arch\",\"rank\":4}").view_of()) == "Checkpoint"
+    // An architecture named through `architectures` is no adapter either, with or without a model_type.
+    assert refusal(std.bytes.of_str("{\"architectures\":[\"UnknownForCausalLM\"],\"rank\":4}").view_of()) == "Checkpoint"
+    // The one supported identity still reads as an adapter.
+    assert refusal(std.bytes.of_str("{\"model_type\":\"bloodtorch-adapter\",\"rank\":4}").view_of()) == "Adapter"
 }
 
 test "a full disk leaves no export and no temporary file, and has its own reason" {
@@ -606,12 +688,12 @@ test "a full disk leaves no export and no temporary file, and has its own reason
     let out = std.path.join(dir,"model.gguf")
     std.sys.Fs.write(checkpoint,versioned(g,g.init(5),128))?
     let reason = provide { Interrupt(5) } {
-        try { save_gguf(checkpoint,out)?; "saved" } catch { std.sys.IoError { kind, path } => io_reason(kind,false), _ => "other" }
+        try { save_gguf(checkpoint,out,no_request())?; "saved" } catch { std.sys.IoError { kind, path } => io_reason(kind,false), _ => "other" }
     }
     assert reason == "disk_full"
     assert std.sys.Fs.list(dir)?.len() == 1 && !std.sys.Fs.exists(out)?
     // The same export on the real disk is the control.
-    save_gguf(checkpoint,out)?
+    save_gguf(checkpoint,out,no_request())?
     assert std.sys.Fs.list(dir)?.len() == 2
     std.sys.Fs.remove_tree(dir)?
     }
@@ -627,4 +709,1523 @@ test "file errors get their own reason" {
     assert io_reason(std.sys.IoKind.Denied,true) == "file_error" && io_reason(std.sys.IoKind.IsDir,true) == "file_error"
     // The estimate is above the measured peak of 5.6 times the file.
     assert gguf_memory_bytes(325000000) > 5600000*325 && gguf_memory_bytes(0) == 0
+}
+
+// Finds the component by name, which is a stable identifier in the manifest.
+priv fn Compatibility.component(m: Compatibility, name: str) -> Component needs { std.test.Asserts } {
+    for c in m.components {
+        if c.name == name { return c.clone() }
+    }
+    std.test.fail_msg("no component $name")
+    Component { name: "", present: false, exported: false }
+}
+
+// Every manifest must list every canonical component. A missing name is a silent omission.
+priv fn assert_components_complete(m: Compatibility) needs { std.test.Asserts } {
+    let expected = ["weights","byte_tokens","end_token","bpe_merges","rotary_positions","absolute_positions","auxiliary_memory","stored_context","typed_text_input","external_index","separate_adapter"]
+    assert m.components.len() == expected.len()
+    for name in expected { let _ = m.component(name) }
+    assert m.version == manifest_version() && m.version == 2
+}
+
+// Defaults: no consent and no host-declared companions. A byte-level checkpoint is full fidelity here.
+priv fn no_request() -> CompatibilityRequest { CompatibilityRequest {} }
+
+// Explicit consent to a base-only export.
+priv fn consent() -> CompatibilityRequest { CompatibilityRequest { accept_base_only: true } }
+
+// The keys of a base model, written out separately from the writer. Any other key is a
+// component that the manifest would have to declare.
+priv fn is_base_key(name: [u8]) -> bool {
+    for x in ["general.architecture","general.name","general.file_type","gptneox.context_length","gptneox.embedding_length","gptneox.block_count","gptneox.feed_forward_length","gptneox.attention.head_count","gptneox.attention.head_count_kv","gptneox.rope.dimension_count","gptneox.rope.freq_base","gptneox.attention.layer_norm_epsilon","gptneox.use_parallel_residual","gptneox.hidden_activation","tokenizer.ggml.model","tokenizer.ggml.pre","tokenizer.ggml.tokens","tokenizer.ggml.token_type","tokenizer.ggml.merges","tokenizer.ggml.bos_token_id","tokenizer.ggml.eos_token_id","tokenizer.ggml.add_bos_token","tokenizer.ggml.add_eos_token","glyphraft.tokenizer.pre_split","glyphraft.tokenizer.typed_text"] {
+        if name == std.bytes.of_str(x).view_of() { return true }
+    }
+    false
+}
+
+// The same for the tensors of a base model with this many layers.
+priv fn is_base_tensor(name: [u8], layers: u64) -> bool {
+    for x in ["token_embd.weight","output.weight","output_norm.weight","output_norm.bias"] {
+        if name == std.bytes.of_str(x).view_of() { return true }
+    }
+    for i in 0..layers {
+        for x in ["attn_norm","attn_qkv","attn_output","ffn_norm","ffn_up","ffn_down"] {
+            if name == std.bytes.of_str("blk.$i.$x.weight").view_of() { return true }
+            if name == std.bytes.of_str("blk.$i.$x.bias").view_of() { return true }
+        }
+    }
+    false
+}
+
+priv fn name_text(name: [u8]) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(name)
+    std.bytes.Bytes.into_str_lossy(move b)
+}
+
+// Names the first key or tensor that is no part of the base model, or bytes that no tensor
+// accounts for. "" means that the file holds the base model and nothing else.
+priv fn Walk.beyond_base(w: Walk, bytes: [u8], layers: u64) -> str {
+    for k in w.keys {
+        if !is_base_key(k.name.view_of()) { return "key ${name_text(k.name.view_of())}" }
+    }
+    let end = w.data
+    for x in w.infos {
+        if !is_base_tensor(x.name.view_of(),layers) { return "tensor ${name_text(x.name.view_of())}" }
+        let n: u64 = 1
+        for d in x.ne { n = n*d }
+        let stop = w.data+x.offset+(4*n+31)/32*32
+        if stop > end { end = stop }
+    }
+    if bytes.len() != end { return "file of ${bytes.len()} bytes, tensors end at $end" }
+    ""
+}
+
+// True when the file lists an FP32 tensor of this name.
+priv fn Walk.has_tensor(w: Walk, name: str) -> bool {
+    for x in w.infos {
+        if x.kind == 0 && x.name.view_of() == std.bytes.of_str(name).view_of() { return true }
+    }
+    false
+}
+
+// True when the file has this key with exactly this GGUF type and value. A FLOAT32 value is its bits.
+priv fn Walk.has_number(w: Walk, name: str, kind: u32, value: u64) -> bool {
+    for k in w.keys {
+        if k.name.view_of() == std.bytes.of_str(name).view_of() { return k.kind == kind && k.value == value }
+    }
+    false
+}
+
+// True when the file has this key as a STRING (8) with exactly this text.
+priv fn Walk.has_text(w: Walk, name: str, value: str) -> bool {
+    for k in w.keys {
+        if k.name.view_of() == std.bytes.of_str(name).view_of() { return k.kind == 8 && k.text.view_of() == std.bytes.of_str(value).view_of() }
+    }
+    false
+}
+
+// True when the file has this key as an ARRAY (9) with elements of this GGUF type.
+priv fn Walk.has_array(w: Walk, name: str, element: u32) -> bool {
+    for k in w.keys {
+        if k.name.view_of() == std.bytes.of_str(name).view_of() { return k.kind == 9 && k.element == element }
+    }
+    false
+}
+
+// The first key of the model's shape and graph settings that differs from the checkpoint's model, or
+// "". These keys are part of what `target_graph` and `precision` declare. `context` is the stored
+// context, or the 128 default of a legacy checkpoint.
+priv fn Walk.graph_fault(w: Walk, g: bloodtorch.GPT, context: u64) -> str {
+    if !w.has_text("general.architecture","gptneox") { return "general.architecture" }
+    if !w.has_text("general.name","BloodTorch ${g.layers}x${g.width}") { return "general.name" }
+    if !w.has_number("general.file_type",4,0) { return "general.file_type" }
+    if !w.has_number("gptneox.context_length",4,context) { return "gptneox.context_length" }
+    if !w.has_number("gptneox.embedding_length",4,g.width) { return "gptneox.embedding_length" }
+    if !w.has_number("gptneox.block_count",4,g.layers) { return "gptneox.block_count" }
+    if !w.has_number("gptneox.feed_forward_length",4,4*g.width) { return "gptneox.feed_forward_length" }
+    if !w.has_number("gptneox.attention.layer_norm_epsilon",6,g.epsilon.to_bits().to_u64()) { return "gptneox.attention.layer_norm_epsilon" }
+    if !w.has_number("gptneox.use_parallel_residual",7,0) { return "gptneox.use_parallel_residual" }
+    if !w.has_text("gptneox.hidden_activation","gelu") { return "gptneox.hidden_activation" }
+    ""
+}
+
+// The first tokenizer setting that differs from the export of a model with this many merges, or "".
+// It covers what no component names: the tokenizer's model, the array types, the type of every merge
+// token, the two flags and the keys that say whether typed text works. The boundary IDs and the types
+// of tokens 0 to 256 belong to the components "byte_tokens" and "end_token", see `holds`.
+priv fn Walk.tokenizer_fault(w: Walk, merges: u64) -> str needs { std.test.Asserts } {
+    if !w.has_text("tokenizer.ggml.model","gpt2") { return "tokenizer.ggml.model" }
+    if !w.has_array("tokenizer.ggml.tokens",8) { return "tokenizer.ggml.tokens" }
+    // INT32, which llama.cpp reads the token types as.
+    if !w.has_array("tokenizer.ggml.token_type",5) { return "tokenizer.ggml.token_type" }
+    if !w.has_array("tokenizer.ggml.merges",8) { return "tokenizer.ggml.merges" }
+    let types = w.keys[w.index("tokenizer.ggml.token_type")]
+    if types.numbers.len() != 257+merges { return "tokenizer.ggml.token_type" }
+    for i in 257..types.numbers.len() {
+        if types.numbers[i] != 1 { return "type of token $i" }
+    }
+    if !w.has_number("tokenizer.ggml.add_bos_token",7,1) { return "tokenizer.ggml.add_bos_token" }
+    if !w.has_number("tokenizer.ggml.add_eos_token",7,0) { return "tokenizer.ggml.add_eos_token" }
+    if merges == 0 {
+        if w.has("glyphraft.tokenizer.pre_split") { return "glyphraft.tokenizer.pre_split" }
+        if w.has("glyphraft.tokenizer.typed_text") { return "glyphraft.tokenizer.typed_text" }
+        return ""
+    }
+    if w.has("tokenizer.ggml.pre") { return "tokenizer.ggml.pre" }
+    if !w.has_text("glyphraft.tokenizer.pre_split","bloodtorch") { return "glyphraft.tokenizer.pre_split" }
+    if !w.has_number("glyphraft.tokenizer.typed_text",7,0) { return "glyphraft.tokenizer.typed_text" }
+    ""
+}
+
+// What the reader finds of one component, from the file alone and without the manifest.
+// The stored context is not here: a file shows a length but not whether the checkpoint stored it.
+// A component without a GGUF form is never found, because `beyond_base` runs first and refuses
+// every key, tensor and byte outside the base model. For the merges this sees only that there are
+// some with a token each. Which ones they are needs the checkpoint, see `merge_fault`.
+priv fn Walk.holds(w: Walk, name: str) -> bool needs { std.test.Asserts } {
+    let tokens = w.keys[w.index("tokenizer.ggml.tokens")]
+    let types = w.keys[w.index("tokenizer.ggml.token_type")]
+    let merges = w.keys[w.index("tokenizer.ggml.merges")]
+    if name == "weights" {
+        for i in 0..w.typed("gptneox.block_count",4) {
+            for x in ["attn_norm","attn_qkv","attn_output","ffn_norm","ffn_up","ffn_down"] {
+                if !w.has_tensor("blk.$i.$x.weight") || !w.has_tensor("blk.$i.$x.bias") { return false }
+            }
+        }
+        return w.has_tensor("token_embd.weight") && w.has_tensor("output.weight") && w.has_tensor("output_norm.weight") && w.has_tensor("output_norm.bias")
+    }
+    if name == "byte_tokens" {
+        let want = printable_bytes()
+        if tokens.items.len() < 256 || types.numbers.len() < 256 { return false }
+        for b in 0..256u64 {
+            if tokens.items[b] != want[b] || types.numbers[b] != 1 { return false }
+        }
+        return true
+    }
+    if name == "end_token" {
+        if tokens.items.len() < 257 || types.numbers.len() < 257 { return false }
+        return tokens.items[256] == std.bytes.of_str("<|endoftext|>") && types.numbers[256] == 3 && w.has_number("tokenizer.ggml.bos_token_id",4,256) && w.has_number("tokenizer.ggml.eos_token_id",4,256)
+    }
+    if name == "bpe_merges" { return merges.items.len() > 0 && tokens.items.len() == 257+merges.items.len() }
+    if name == "rotary_positions" {
+        // The manifest declares 32-channel heads and base 10000. Another base, type or head size
+        // rotates the same weights to other positions.
+        let heads = w.typed("gptneox.embedding_length",4)/32
+        if !w.has_number("gptneox.attention.head_count",4,heads) || !w.has_number("gptneox.attention.head_count_kv",4,heads) { return false }
+        return w.has_number("gptneox.rope.freq_base",6,10000.0f32.to_bits().to_u64()) && w.has_number("gptneox.rope.dimension_count",4,32)
+    }
+    if name == "typed_text_input" {
+        // Only the rule name gives typed text BloodTorch's IDs, and only without merges.
+        return w.has("tokenizer.ggml.pre") && w.text("tokenizer.ggml.pre") == std.bytes.of_str("gpt-2") && merges.items.len() == 0 && !w.has("glyphraft.tokenizer.typed_text")
+    }
+    false
+}
+
+// The first difference between the file's merges and those of the checkpoint's tokenizer, or "".
+// The order is the rank, so merge i must name the same two parts as the checkpoint's merge i, and
+// token 257+i must be their joined text. The texts are built here from the ranked pairs and not
+// taken from the writer. Equal counts alone would accept swapped ranks.
+priv fn Walk.merge_fault(w: Walk, tok: bloodtorch.Tokenizer) -> str needs { std.test.Asserts } {
+    let tokens = w.keys[w.index("tokenizer.ggml.tokens")]
+    let merges = w.keys[w.index("tokenizer.ggml.merges")]
+    let n = tok.merges.len()
+    if merges.items.len() != n { return "${merges.items.len()} merges instead of $n" }
+    if tokens.items.len() != 257+n { return "${tokens.items.len()} tokens instead of ${257+n}" }
+    let texts = printable_bytes()
+    texts.push(std.bytes.of_str("<|endoftext|>"))
+    let i: u64 = 0
+    for m in tok.merges {
+        let parts = texts[m.left].view_of().to_vec()
+        let joined = texts[m.left].view_of().to_vec()
+        parts.push(32u8)
+        for x in texts[m.right] {
+            parts.push(x)
+            joined.push(x)
+        }
+        if merges.items[i] != parts {
+            return "merge $i is \"${name_text(merges.items[i].view_of())}\" instead of \"${name_text(parts.view_of())}\""
+        }
+        if tokens.items[257+i] != joined {
+            return "token ${257+i} is \"${name_text(tokens.items[257+i].view_of())}\" instead of \"${name_text(joined.view_of())}\""
+        }
+        texts.push(joined)
+        i = i+1
+    }
+    ""
+}
+
+// The first field that describes the source and differs from the restored checkpoint, or "". The
+// restored state has the shape, the tokenizer and the flags. Only whether the weights are an average
+// and the context come from the header. A restored checkpoint is always a "bloodtorch-gpt", and its
+// kind follows from its merges, because no checkpoint holds an imported tokenizer.
+priv fn Compatibility.source_fault(m: Compatibility, source: bloodtorch.TrainingState, averaged: bool, context: u64) -> str {
+    let merges = source.tok.merges.len()
+    let kind = if merges > 0 { "bpe_merge_checkpoint" } else { "byte_level_checkpoint" }
+    let weights = if averaged { "moving_average" } else { "stored" }
+    if m.source_kind != kind { return "source_kind" }
+    if m.architecture != "bloodtorch-gpt" { return "architecture" }
+    if m.layers != source.g.layers { return "layers" }
+    if m.width != source.g.width { return "width" }
+    if m.vocab != source.tok.vocab() { return "vocab" }
+    if m.merges != merges { return "merges" }
+    if m.context != context { return "context" }
+    if m.memory != source.g.memory { return "memory" }
+    if m.absolute_positions != (source.g.absolute_head != 0) { return "absolute_positions" }
+    if m.imported_tokenizer != source.tok.external { return "imported_tokenizer" }
+    if m.weight_source != weights { return "weight_source" }
+    ""
+}
+
+// Whether the restored checkpoint has this component or the request declares it. `stored` is true
+// for a checkpoint with a context of its own. Weights and the byte-level tokenizer are in every one.
+priv fn source_has(name: str, source: bloodtorch.TrainingState, stored: bool, request: CompatibilityRequest) -> bool {
+    if name == "bpe_merges" { return source.tok.merges.len() > 0 }
+    if name == "rotary_positions" { return source.g.absolute_head == 0 }
+    if name == "absolute_positions" { return source.g.absolute_head != 0 }
+    if name == "auxiliary_memory" { return source.g.memory }
+    if name == "stored_context" { return stored }
+    if name == "external_index" { return request.external_index }
+    if name == "separate_adapter" { return request.separate_adapter }
+    true
+}
+
+// The description that a component must have, written out here and chosen from the restored checkpoint,
+// its header and the request, not from the manifest's other fields. `refused` is the reason of a
+// refusal, or "" when a file is written: only then may a description speak of the target.
+priv fn expected_detail(name: str, source: bloodtorch.TrainingState, averaged: bool, stored: bool, request: CompatibilityRequest, refused: str) -> str {
+    let merges = source.tok.merges.len()
+    let writes = refused.is_empty()
+    let cause = if writes { "" } else { "; not exported, the conversion is refused: $refused" }
+    if name == "weights" {
+        if averaged { return "the moving average; the final training weights stay in the checkpoint$cause" }
+        return "the stored weights, the only set in the checkpoint$cause"
+    }
+    if name == "byte_tokens" {
+        if writes { return "tokens 0 to 255, one for each byte, in GPT-2's printable form" }
+        return "tokens 0 to 255, one for each byte$cause"
+    }
+    if name == "end_token" { return "<|endoftext|> as token 256$cause" }
+    if name == "bpe_merges" && merges > 0 { return "$merges merges as tokens 257..256+$merges$cause" }
+    if name == "rotary_positions" && source.g.absolute_head == 0 { return "32-channel heads, base 10000$cause" }
+    if name == "absolute_positions" && source.g.absolute_head != 0 { return "no llama.cpp target" }
+    if name == "auxiliary_memory" && source.g.memory { return "no llama.cpp target" }
+    if name == "stored_context" {
+        // A stored context that is exported is the plain case and has no description.
+        if stored && writes { return "" }
+        if stored { return "the context stored in the checkpoint$cause" }
+        if writes { return "legacy checkpoint with no stored context; the target uses the 128 default" }
+        return "legacy checkpoint with no stored context; 128 is only the default"
+    }
+    if name == "typed_text_input" {
+        if merges > 0 {
+            if writes { return "no llama.cpp rule splits text like BloodTorch does before its merges; pass token IDs" }
+            return "no llama.cpp rule splits text like BloodTorch does before its merges$cause"
+        }
+        if writes { return "one token for each byte of any text; the same IDs under the gpt-2 rule for UTF-8 text with special-token parsing off" }
+        return "one token for each byte of any text$cause"
+    }
+    if name == "external_index" && request.external_index { return "host-declared companion; no GGUF target" }
+    if name == "separate_adapter" && request.separate_adapter { return "host-declared companion; no GGUF target" }
+    ""
+}
+
+// The first declaration in the manifest of a refused checkpoint that the checkpoint or the request
+// contradicts, or "". Nothing is written, so no component is exported and there is no target. Each
+// detail must describe the source and name the manifest's reason as the cause.
+priv fn Compatibility.refusal_fault(m: Compatibility, request: CompatibilityRequest, checkpoint: [u8]) -> str fails { std.Malformed } {
+    let header = bloodtorch.snapshot_header(mut std.bytes.Reader.new(checkpoint))?
+    let source = bloodtorch.restore_training(checkpoint,1,false)?
+    let described = m.source_fault(source,header.averaged,header.context)
+    if described != "" { return "source $described" }
+    let stored = checkpoint[3] == 0x33
+    for c in m.components {
+        if c.present != source_has(c.name,source,stored,request) { return "${c.name} present" }
+        if c.exported { return "${c.name} exported" }
+        if c.present && c.detail.is_empty() { return "${c.name} detail" }
+        if c.detail != expected_detail(c.name,source,header.averaged,stored,request,m.reason) { return "${c.name} detail" }
+    }
+    if m.target_graph != "" { return "target_graph" }
+    if m.precision != "" { return "precision" }
+    if !m.typed_text_conditions.is_empty() { return "typed_text_conditions" }
+    if m.verdict != Verdict.Unsupported { return "verdict" }
+    ""
+}
+
+// The first declaration of a manifest that the checkpoint, the request or a fresh walk of the
+// exported bytes contradicts, or "". `present` is compared with the checkpoint and the request, and
+// `exported` with what the reader finds, so "absent" and "present but lost" stay apart. The merges
+// and their token texts are compared with the checkpoint one by one, before the declarations, and
+// so are the shape, the graph settings and the tokenizer settings. Then come the fields that
+// describe the source, the components with their descriptions, the conditions for typed text and last
+// the verdict.
+priv fn Compatibility.disagreement(m: Compatibility, request: CompatibilityRequest, checkpoint: [u8], bytes: [u8]) -> str needs { std.test.Asserts } fails { std.Malformed } {
+    let w = walk(bytes)
+    let header = bloodtorch.snapshot_header(mut std.bytes.Reader.new(checkpoint))?
+    let beyond = w.beyond_base(bytes,header.g.layers)
+    if beyond != "" { return "not part of the base model: $beyond" }
+    let source = bloodtorch.restore_training(checkpoint,1,false)?
+    let merges = source.tok.merges.len()
+    let fault = w.merge_fault(source.tok)
+    if fault != "" { return "bpe_merges contents: $fault" }
+    let setting = w.graph_fault(header.g,header.context)
+    if setting != "" { return "target_graph contents: $setting" }
+    let token_setting = w.tokenizer_fault(merges)
+    if token_setting != "" { return "tokenizer contents: $token_setting" }
+    // Every name is a base key, so a wrong number means a key twice or a missing one.
+    let count = if merges > 0 { 24u64 } else { 23u64 }
+    if w.keys.len() != count { return "metadata: ${w.keys.len()} keys instead of $count" }
+    let described = m.source_fault(source,header.averaged,header.context)
+    if described != "" { return "source $described" }
+    // BT03 and BTR3 store their context. The older tags end in 1 or 2 and do not.
+    let stored = checkpoint[3] == 0x33
+    for c in m.components {
+        let present = source_has(c.name,source,stored,request)
+        // The same length in the file is the stored context or the 128 default, by the checkpoint.
+        let found = if c.name == "stored_context" { stored && w.has_number("gptneox.context_length",4,header.context) } else { w.holds(c.name) }
+        if c.present != present { return "${c.name} present" }
+        if c.exported != found { return "${c.name} exported" }
+        if c.detail != expected_detail(c.name,source,header.averaged,stored,request,"") { return "${c.name} detail" }
+    }
+    // Typed text that the reader finds is exact only under both conditions. Without it there is none.
+    let conditions = if w.holds("typed_text_input") { ["utf8_text","special_token_parsing_off"].to_vec() } else { Vec.new<str>() }
+    if m.typed_text_conditions != conditions { return "typed_text_conditions" }
+    // The file exists, so the verdict permits it. Merges lose typed text and a declared companion
+    // stays behind, so only an export without both is full fidelity.
+    let loses = merges > 0 || request.external_index || request.separate_adapter
+    let verdict = if loses { Verdict.RequestedBaseOnly } else { Verdict.FullFidelity }
+    if m.verdict != verdict { return "verdict" }
+    if m.reason != "" { return "reason" }
+    ""
+}
+
+// Compares a manifest whose verdict allows the export with a fresh walk of the GGUF bytes that
+// the same request gave for `checkpoint`: every component, then the shape and the target.
+priv fn assert_reader_matches(m: Compatibility, request: CompatibilityRequest, checkpoint: [u8], bytes: [u8]) needs { std.test.Asserts } fails { std.Malformed } {
+    assert_components_complete(m)
+    let wrong = m.disagreement(request,checkpoint,bytes)?
+    if wrong != "" { std.test.fail_msg("the manifest and the reader disagree: $wrong") }
+    let w = walk(bytes)
+    assert w.infos.len() == 4+12*m.layers && w.typed("gptneox.block_count",4) == m.layers
+    assert w.typed("gptneox.embedding_length",4) == m.width
+    let tokens = w.keys[w.index("tokenizer.ggml.tokens")]
+    assert tokens.kind == 9 && tokens.items.len() == m.vocab
+    // Stored or default, the context that the manifest names is the one in the file.
+    assert w.typed("gptneox.context_length",4) == m.context
+    let merges = w.keys[w.index("tokenizer.ggml.merges")]
+    assert merges.value == m.merges
+    // target_graph and precision: declared matches the file's gptneox gpt2 fp32 layout.
+    assert m.target_graph == "gptneox" && m.precision == "fp32"
+    assert w.text("general.architecture") == std.bytes.of_str(m.target_graph)
+    for x in w.infos { assert x.kind == 0 } // 0 is FP32
+    // The declared rotation is the one the reader looks for in `holds`.
+    assert m.component("rotary_positions").detail == "32-channel heads, base 10000"
+}
+
+test "a byte-level checkpoint with no companions inspects as FullFidelity and the manifest matches a fresh reader" {
+    let g = byte_model()
+    let p = g.init(5)
+    let bytes = versioned(g,p,256)
+    let m = compatibility(bytes.view_of(),no_request())
+    assert_components_complete(m)
+    assert m.source_kind == "byte_level_checkpoint" && m.architecture == "bloodtorch-gpt"
+    assert m.verdict == Verdict.FullFidelity && m.reason == ""
+    assert m.layers == g.layers && m.width == g.width && m.vocab == 257
+    assert m.merges == 0 && m.context == 256
+    assert !m.memory && !m.absolute_positions && !m.imported_tokenizer
+    // An inference file holds one set of weights.
+    assert m.weight_source == "stored"
+    assert m.target_graph == "gptneox" && m.precision == "fp32"
+    // Every listed component is in the one form or the other: present+exported, or absent.
+    for c in m.components {
+        if c.name == "weights" || c.name == "byte_tokens" || c.name == "end_token" || c.name == "rotary_positions" || c.name == "stored_context" || c.name == "typed_text_input" {
+            assert c.present && c.exported
+        } else {
+            assert !c.present && !c.exported
+        }
+    }
+    let file = gguf_checkpoint(bytes.view_of(),no_request())?
+    assert_reader_matches(m,no_request(),bytes.view_of(),file.view_of())?
+    // A versioned checkpoint stores its own context; stored_context has no detail.
+    let sc = m.component("stored_context")
+    assert sc.present && sc.exported && sc.detail.is_empty()
+}
+
+test "a byte-level checkpoint inspects with the conditions for exact typed text" {
+    let g = byte_model()
+    let bytes = versioned(g,g.init(5),256)
+    let m = compatibility(bytes.view_of(),no_request())
+    assert m.verdict == Verdict.FullFidelity && m.component("typed_text_input").exported
+    assert m.typed_text_conditions.len() == 2
+    assert m.typed_text_conditions[0] == "utf8_text" && m.typed_text_conditions[1] == "special_token_parsing_off"
+    // Why special-token parsing matters: BloodTorch reads the marker as 13 bytes, and the file has
+    // a control token (3) with exactly that text.
+    let state = bloodtorch.restore_training(bytes.view_of(),1,false)?
+    assert state.tok.encode("<|endoftext|>") == [60u64,124,101,110,100,111,102,116,101,120,116,124,62].to_vec()
+    let file = gguf_checkpoint(bytes.view_of(),no_request())?
+    let w = walk(file.view_of())
+    assert w.keys[w.index("tokenizer.ggml.tokens")].items[256] == std.bytes.of_str("<|endoftext|>")
+    assert w.keys[w.index("tokenizer.ggml.token_type")].numbers[256] == 3
+    // Why UTF-8 matters: a lone byte 255 is token 255, and its replacement U+FFFD is three others.
+    assert state.tok.encode("\u{fffd}") == [239u64,191,189].to_vec()
+    // The list is empty for two causes, which the target tells apart. With merges and consent a file
+    // is written, and no condition makes typed text exact in it.
+    let h = bloodtorch.GPT { layers: 2, width: 64, vocab: 260 }
+    let merges = merged(h,pairs([(97,98),(257,99),(32,97)]).view_of(),h.init(7),256)
+    let lossy = compatibility(merges.view_of(),consent())
+    assert lossy.target_graph == "gptneox" && lossy.typed_text_conditions.is_empty()
+    // A refusal has no target, so there is nothing to put a condition on.
+    let silent = compatibility(bytes.view_of(),CompatibilityRequest { external_index: true })
+    assert silent.target_graph == "" && silent.typed_text_conditions.is_empty()
+    let cut = compatibility(bytes[0..8],no_request())
+    assert cut.target_graph == "" && cut.typed_text_conditions.is_empty()
+    // The refused checkpoint itself keeps typed text: with consent both conditions are back.
+    let agreed = compatibility(bytes.view_of(),CompatibilityRequest { accept_base_only: true, external_index: true })
+    assert agreed.target_graph == "gptneox" && agreed.component("typed_text_input").exported
+    assert agreed.typed_text_conditions == m.typed_text_conditions
+}
+
+// The details of a refused checkpoint: each present component that only the refusal keeps back
+// names `reason`, and an absent one that has no explanation stays empty.
+priv fn assert_refusal_explained(m: Compatibility, reason: str) needs { std.test.Asserts } {
+    assert m.verdict == Verdict.Unsupported && m.reason == reason && m.target_graph == ""
+    for name in ["weights","byte_tokens","end_token","rotary_positions","typed_text_input"] {
+        let c = m.component(name)
+        assert c.present && !c.exported
+        if !c.detail.contains("not exported, the conversion is refused: $reason") { std.test.fail_msg("$name: ${c.detail}") }
+    }
+    for c in m.components { assert !c.exported && (!c.present || !c.detail.is_empty()) }
+}
+
+test "a refused checkpoint inspects with its source described and the refusal as the cause" {
+    let g = byte_model()
+    let plain = versioned(g,g.init(5),256)
+    // A declared index without consent: nothing is written, so no detail speaks of the gpt-2 rule.
+    let silent = compatibility(plain.view_of(),CompatibilityRequest { external_index: true })
+    assert_refusal_explained(silent,"needs_consent")
+    assert silent.component("stored_context").detail.contains("needs_consent")
+    assert !silent.component("typed_text_input").detail.contains("gpt-2")
+    assert !silent.component("byte_tokens").detail.contains("printable")
+    assert silent.component("external_index").detail == "host-declared companion; no GGUF target"
+    // A legacy memory checkpoint has no target whose context could be 128.
+    let memory = bloodtorch.GPT { layers: 2, width: 64, memory: true }
+    let refused = compatibility(legacy(memory,memory.init(3)).view_of(),consent())
+    assert_refusal_explained(refused,"aux_memory")
+    let context = refused.component("stored_context")
+    assert !context.present && context.detail.contains("128") && !context.detail.contains("target")
+    assert refused.component("auxiliary_memory").detail == "no llama.cpp target"
+    // Merges without consent: the pass-IDs advice belongs to a file, and there is none.
+    let h = bloodtorch.GPT { layers: 2, width: 64, vocab: 260 }
+    let merges = merged(h,pairs([(97,98),(257,99),(32,97)]).view_of(),h.init(7),256)
+    let unasked = compatibility(merges.view_of(),no_request())
+    assert_refusal_explained(unasked,"needs_consent")
+    assert unasked.component("bpe_merges").detail.contains("needs_consent")
+    assert !unasked.component("typed_text_input").detail.contains("pass token IDs")
+    // Controls: the same files as conversions that run describe their target and no refusal.
+    let agreed = compatibility(plain.view_of(),CompatibilityRequest { accept_base_only: true, external_index: true })
+    let old = compatibility(bloodtorch.encode(g,g.init(5)).view_of(),no_request())
+    let asked = compatibility(merges.view_of(),consent())
+    for c in agreed.components { assert !c.detail.contains("refused") }
+    for c in old.components { assert !c.detail.contains("refused") }
+    for c in asked.components { assert !c.detail.contains("refused") }
+    assert agreed.component("typed_text_input").detail.contains("gpt-2")
+    assert old.component("stored_context").detail.contains("the target uses the 128 default")
+    assert asked.component("typed_text_input").detail.contains("pass token IDs")
+}
+
+test "the fresh reader finds every false declaration when a manifest inspects a component wrongly" {
+    let g = byte_model()
+    let h = bloodtorch.GPT { layers: 2, width: 64, vocab: 260 }
+    let with_index = CompatibilityRequest { accept_base_only: true, external_index: true }
+    // A plain export, one with a declared index, one with merges and one without a stored context.
+    for pair in [(versioned(g,g.init(5),256),no_request()),(versioned(g,g.init(5),256),with_index),(merged(h,pairs([(97,98),(257,99),(32,97)]).view_of(),h.init(7),256),consent()),(bloodtorch.encode(g,g.init(5)),no_request())] {
+        let checkpoint = pair.0.view_of()
+        let file = gguf_checkpoint(checkpoint,pair.1)?
+        // The manifest as returned is the valid control.
+        let good = compatibility(checkpoint,pair.1)
+        assert good.disagreement(pair.1,checkpoint,file.view_of())? == ""
+        for i in 0..good.components.len() {
+            for exported in [false,true] {
+                let bad = compatibility(checkpoint,pair.1)
+                let want = if exported { "${good.components[i].name} exported" } else { "${good.components[i].name} present" }
+                if exported { bad.components[i].exported = !good.components[i].exported } else { bad.components[i].present = !good.components[i].present }
+                let got = bad.disagreement(pair.1,checkpoint,file.view_of())?
+                if got != want { std.test.fail_msg("$want was reported as \"$got\"") }
+            }
+            let described = compatibility(checkpoint,pair.1)
+            described.components[i].detail = "another description"
+            check_reported(described,pair.1,checkpoint,file.view_of(),"${good.components[i].name} detail")?
+        }
+        // Both conditions belong to exact typed text, in the legacy file too, and none to lost typed text.
+        let exact = good.component("typed_text_input").exported
+        for utf8 in [false,true] {
+            for parsing_off in [false,true] {
+                let bad = compatibility(checkpoint,pair.1)
+                bad.typed_text_conditions = Vec.new<str>()
+                if utf8 { bad.typed_text_conditions.push("utf8_text") }
+                if parsing_off { bad.typed_text_conditions.push("special_token_parsing_off") }
+                let want = if utf8 == exact && parsing_off == exact { "" } else { "typed_text_conditions" }
+                check_reported(bad,pair.1,checkpoint,file.view_of(),want)?
+            }
+        }
+        let extra = compatibility(checkpoint,pair.1)
+        extra.typed_text_conditions.push("another_condition")
+        check_reported(extra,pair.1,checkpoint,file.view_of(),"typed_text_conditions")?
+        // Every other verdict is found too, with the components left right. So is a reason next to a file.
+        for verdict in [Verdict.FullFidelity,Verdict.RequestedBaseOnly,Verdict.Unsupported] {
+            let bad = compatibility(checkpoint,pair.1)
+            bad.verdict = verdict
+            let want = if verdict == good.verdict { "" } else { "verdict" }
+            check_reported(bad,pair.1,checkpoint,file.view_of(),want)?
+        }
+        let explained = compatibility(checkpoint,pair.1)
+        explained.reason = "needs_consent"
+        check_reported(explained,pair.1,checkpoint,file.view_of(),"reason")?
+    }
+}
+
+// The fields of a manifest that describe the source checkpoint.
+priv const SOURCE_FIELDS: [str; 11] = ["source_kind","architecture","layers","width","vocab","merges","context","memory","absolute_positions","imported_tokenizer","weight_source"]
+
+// The manifest of `checkpoint` with one field about the source made false and all others left right.
+priv fn false_source(checkpoint: [u8], request: CompatibilityRequest, field: str) -> Compatibility needs { std.test.Asserts } {
+    let bad = compatibility(checkpoint,request)
+    if field == "source_kind" {
+        let other = if bad.merges > 0 { "byte_level_checkpoint" } else { "bpe_merge_checkpoint" }
+        bad.source_kind = other
+    } else if field == "architecture" { bad.architecture = "" } else if field == "layers" { bad.layers = bad.layers+1 } else if field == "width" { bad.width = bad.width+32 } else if field == "vocab" { bad.vocab = bad.vocab+1 } else if field == "merges" { bad.merges = bad.merges+1 } else if field == "context" { bad.context = bad.context+1 } else if field == "memory" { bad.memory = !bad.memory } else if field == "absolute_positions" { bad.absolute_positions = !bad.absolute_positions } else if field == "imported_tokenizer" { bad.imported_tokenizer = !bad.imported_tokenizer } else if field == "weight_source" {
+        let other = if bad.weight_source == "stored" { "moving_average" } else { "stored" }
+        bad.weight_source = other
+    } else { std.test.fail_msg("no source field $field") }
+    bad
+}
+
+// For every request that permits an export of `checkpoint`, the manifest as returned passes and each
+// false field about the source is reported. Returns the number of permitted requests.
+priv fn check_source_changes(checkpoint: [u8]) -> u64 needs { std.test.Asserts } fails { GgufError, std.Malformed } {
+    let permitted: u64 = 0
+    for accept in [false,true] {
+        for index in [false,true] {
+            for adapter in [false,true] {
+                let request = CompatibilityRequest { accept_base_only: accept, external_index: index, separate_adapter: adapter }
+                let m = compatibility(checkpoint,request)
+                if m.verdict == Verdict.Unsupported { continue }
+                let file = gguf_checkpoint(checkpoint,request)?
+                check_reported(m,request,checkpoint,file.view_of(),"")?
+                for field in SOURCE_FIELDS {
+                    let bad = false_source(checkpoint,request,field)
+                    check_reported(bad,request,checkpoint,file.view_of(),"source $field")?
+                }
+                permitted = permitted+1
+            }
+        }
+    }
+    permitted
+}
+
+test "an exported checkpoint inspects with the source that the restored checkpoint has, and every false source field is found" {
+    let g = byte_model()
+    let h = bloodtorch.GPT { layers: 2, width: 64, vocab: 260 }
+    let bytes = merged(h,pairs([(97,98),(257,99),(32,97)]).view_of(),h.init(7),256)
+    assert check_source_changes(versioned(g,g.init(5),256).view_of())? == 5
+    assert check_source_changes(bloodtorch.encode(g,g.init(5)).view_of())? == 5
+    assert check_source_changes(bytes.view_of())? == 4
+    // The source of the model with merges written out, so the comparison has a fixed point.
+    let m = compatibility(bytes.view_of(),consent())
+    assert m.source_kind == "bpe_merge_checkpoint" && m.architecture == "bloodtorch-gpt" && m.weight_source == "stored"
+    assert m.layers == 2 && m.width == 64 && m.vocab == 260 && m.merges == 3 && m.context == 256
+    assert !m.memory && !m.absolute_positions && !m.imported_tokenizer
+}
+
+// The comparison of a refused checkpoint's manifest with the checkpoint and the request must report
+// exactly `want`.
+priv fn check_refusal_reported(m: Compatibility, request: CompatibilityRequest, checkpoint: [u8], want: str) needs { std.test.Asserts } fails { std.Malformed } {
+    let got = m.refusal_fault(request,checkpoint)?
+    if got != want { std.test.fail_msg("$want was reported as \"$got\"") }
+}
+
+test "a refused checkpoint inspects with its whole inventory, and every false declaration in it is found" {
+    let g = byte_model()
+    let memory = bloodtorch.GPT { layers: 2, width: 64, memory: true }
+    let h = bloodtorch.GPT { layers: 2, width: 64, vocab: 260 }
+    let d = bloodtorch.GPT { layers: 2, width: 64, vocab: 261 }
+    let index = CompatibilityRequest { accept_base_only: true, external_index: true }
+    let adapter = CompatibilityRequest { separate_adapter: true }
+    let both = CompatibilityRequest { external_index: true, separate_adapter: true }
+    let both_accepted = CompatibilityRequest { accept_base_only: true, external_index: true, separate_adapter: true }
+    // Auxiliary memory with both companions and, in a legacy file, with an index. Then missing consent
+    // without and with merges, and two tokens with the same text.
+    for pair in [(versioned(memory,memory.init(3),128),both_accepted),(legacy(memory,memory.init(3)),index),(versioned(g,g.init(5),256),both),(merged(h,pairs([(97,98),(257,99),(32,97)]).view_of(),h.init(7),256),adapter),(merged(d,pairs([(97,98),(257,99),(98,99),(97,259)]).view_of(),d.init(3),128),both_accepted)] {
+        let checkpoint = pair.0.view_of()
+        let good = compatibility(checkpoint,pair.1)
+        // The manifest as returned is the valid control.
+        assert_components_complete(good)
+        check_refusal_reported(good,pair.1,checkpoint,"")?
+        assert good.component("external_index").present == pair.1.external_index
+        assert good.component("separate_adapter").present == pair.1.separate_adapter
+        for i in 0..good.components.len() {
+            let hidden = compatibility(checkpoint,pair.1)
+            hidden.components[i].present = !good.components[i].present
+            check_refusal_reported(hidden,pair.1,checkpoint,"${good.components[i].name} present")?
+            let promised = compatibility(checkpoint,pair.1)
+            promised.components[i].exported = true
+            check_refusal_reported(promised,pair.1,checkpoint,"${good.components[i].name} exported")?
+            let described = compatibility(checkpoint,pair.1)
+            described.components[i].detail = "another description"
+            check_refusal_reported(described,pair.1,checkpoint,"${good.components[i].name} detail")?
+            if good.components[i].present {
+                let silent = compatibility(checkpoint,pair.1)
+                silent.components[i].detail = ""
+                check_refusal_reported(silent,pair.1,checkpoint,"${good.components[i].name} detail")?
+            }
+        }
+        for field in SOURCE_FIELDS {
+            let bad = false_source(checkpoint,pair.1,field)
+            check_refusal_reported(bad,pair.1,checkpoint,"source $field")?
+        }
+        // A target or a permitting verdict would promise a file that is never written.
+        let target = compatibility(checkpoint,pair.1)
+        target.target_graph = "gptneox"
+        check_refusal_reported(target,pair.1,checkpoint,"target_graph")?
+        let precise = compatibility(checkpoint,pair.1)
+        precise.precision = "fp32"
+        check_refusal_reported(precise,pair.1,checkpoint,"precision")?
+        let typed = compatibility(checkpoint,pair.1)
+        typed.typed_text_conditions.push("utf8_text")
+        check_refusal_reported(typed,pair.1,checkpoint,"typed_text_conditions")?
+        for verdict in [Verdict.FullFidelity,Verdict.RequestedBaseOnly] {
+            let bad = compatibility(checkpoint,pair.1)
+            bad.verdict = verdict
+            check_refusal_reported(bad,pair.1,checkpoint,"verdict")?
+        }
+    }
+}
+
+test "a legacy checkpoint inspects with stored_context absent and names the 128 default" {
+    let g = byte_model()
+    let p = g.init(5)
+    let bytes = bloodtorch.encode(g,p)
+    let m = compatibility(bytes.view_of(),no_request())
+    assert_components_complete(m)
+    // A legacy file converts at full fidelity; only the context survives as a target default.
+    assert m.source_kind == "byte_level_checkpoint" && m.verdict == Verdict.FullFidelity && m.reason == ""
+    assert m.context == 128
+    let sc = m.component("stored_context")
+    assert !sc.present && !sc.exported && !sc.detail.is_empty()
+    // Every other byte-level component remains present and exported.
+    for name in ["weights","byte_tokens","end_token","rotary_positions","typed_text_input"] {
+        let c = m.component(name)
+        assert c.present && c.exported
+    }
+    // The exported bytes carry the 128 default as the context key.
+    let file = gguf_checkpoint(bytes.view_of(),no_request())?
+    assert walk(file.view_of()).typed("gptneox.context_length",4) == 128
+    assert_reader_matches(m,no_request(),bytes.view_of(),file.view_of())?
+    // A truncated legacy file is damaged, not silently promoted to a versioned checkpoint.
+    let cut = compatibility(bytes[0..(bytes.len()-1)],no_request())
+    assert cut.source_kind == "damaged" && cut.verdict == Verdict.Unsupported && cut.reason == "damaged"
+    let cut_sc = cut.component("stored_context")
+    assert !cut_sc.present && !cut_sc.exported
+}
+
+test "a checkpoint with BPE merges inspects as needing consent and reports typed text as lost" {
+    let g = bloodtorch.GPT { layers: 2, width: 64, vocab: 260 }
+    let merges = pairs([(97,98),(257,99),(32,97)])
+    let bytes = merged(g,merges.view_of(),g.init(7),256)
+    // Without consent: Unsupported and the host must opt in.
+    let silent = compatibility(bytes.view_of(),no_request())
+    assert_components_complete(silent)
+    assert silent.source_kind == "bpe_merge_checkpoint" && silent.verdict == Verdict.Unsupported
+    assert silent.reason == "needs_consent" && silent.target_graph == "" && silent.precision == ""
+    assert silent.merges == 3 && !silent.component("weights").exported && !silent.component("bpe_merges").exported
+    // With consent: RequestedBaseOnly and every byte-level component exports.
+    let m = compatibility(bytes.view_of(),consent())
+    assert_components_complete(m)
+    assert m.source_kind == "bpe_merge_checkpoint" && m.verdict == Verdict.RequestedBaseOnly && m.reason == ""
+    assert m.merges == 3 && m.vocab == 260
+    let bm = m.component("bpe_merges")
+    assert bm.present && bm.exported
+    let typed = m.component("typed_text_input")
+    assert typed.present && !typed.exported && !typed.detail.is_empty()
+    assert m.component("weights").exported && m.component("byte_tokens").exported && m.component("end_token").exported
+    assert m.component("rotary_positions").exported && m.component("stored_context").exported
+    assert !m.component("absolute_positions").present && !m.component("auxiliary_memory").present
+    assert !m.component("external_index").present && !m.component("separate_adapter").present
+    // The export follows the verdict: no bytes without consent, the declared contents with it.
+    assert refusal_with(bytes.view_of(),no_request()) == "NeedsConsent"
+    let file = gguf_checkpoint(bytes.view_of(),consent())?
+    assert_reader_matches(m,consent(),bytes.view_of(),file.view_of())?
+}
+
+// Strings as a GGUF array holds them: each a 64-bit length and its bytes, without a gap.
+priv fn string_entries(xs: [str]) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    for x in xs {
+        let text = std.bytes.of_str(x)
+        b.push_u64_le(text.len())
+        b.push_bytes(text.view_of())
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+// The file with the adjacent array strings `from` replaced by `to`.
+priv fn with_entries(bytes: [u8], from: [str], to: [str]) -> Vec<u8> needs { std.test.Asserts } {
+    let before = string_entries(from)
+    let after = string_entries(to)
+    with_bytes(bytes,before.view_of(),after.view_of())
+}
+
+// The file with the bytes `before` replaced by as many bytes `after`, so every count and offset
+// stays valid. `before` must occur exactly once in the header.
+priv fn with_bytes(bytes: [u8], before: [u8], after: [u8]) -> Vec<u8> needs { std.test.Asserts } {
+    assert before.len() == after.len()
+    let end = walk(bytes).infos_end
+    let found: u64 = 0
+    let at: u64 = 0
+    for i in 0..(end-before.len()+1) {
+        if bytes[i..(i+before.len())] == before {
+            found = found+1
+            at = i
+        }
+    }
+    assert found == 1
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(bytes[0..at])
+    b.push_bytes(after)
+    b.push_bytes(bytes[(at+before.len())..bytes.len()])
+    std.bytes.Bytes.into_vec(move b)
+}
+
+// Changes strings in the export of a model with three merges. The file keeps its length, its
+// counts and a base model's names, and the comparison with the checkpoint must report `want`.
+priv fn check_changed_entries(m: Compatibility, request: CompatibilityRequest, checkpoint: [u8], file: [u8], from: [str], to: [str], want: str) needs { std.test.Asserts } fails { std.Malformed } {
+    let bad = with_entries(file,from,to)
+    let w = walk(bad.view_of())
+    assert bad.len() == file.len() && w.beyond_base(bad.view_of(),m.layers) == ""
+    assert w.key("tokenizer.ggml.merges") == 3 && w.key("tokenizer.ggml.tokens") == 260
+    // The counts alone do not show the change.
+    assert w.holds("bpe_merges")
+    let got = m.disagreement(request,checkpoint,bad.view_of())?
+    if got != "bpe_merges contents: $want" { std.test.fail_msg("$want was reported as: $got") }
+}
+
+test "the reader that inspects an export finds merges or token texts that differ from the checkpoint under the same counts" {
+    let g = bloodtorch.GPT { layers: 2, width: 64, vocab: 260 }
+    let p = g.init(7)
+    let bytes = merged(g,pairs([(97,98),(257,99),(32,97)]).view_of(),p,256)
+    // The four requests that permit an export of a model with merges.
+    for index in [false,true] {
+        for adapter in [false,true] {
+            let request = CompatibilityRequest { accept_base_only: true, external_index: index, separate_adapter: adapter }
+            let m = compatibility(bytes.view_of(),request)
+            // Typed text is lost in all four, so consent never makes one of them full fidelity.
+            assert m.verdict == Verdict.RequestedBaseOnly && !m.component("typed_text_input").exported
+            let file = gguf_checkpoint(bytes.view_of(),request)?
+            // The undamaged export is the valid control.
+            assert m.disagreement(request,bytes.view_of(),file.view_of())? == ""
+            // The first two ranks swapped.
+            check_changed_entries(m,request,bytes.view_of(),file.view_of(),["a b","ab c"],["ab c","a b"],"merge 0 is \"ab c\" instead of \"a b\"")?
+            // Another split of the same token text, and another part in the last merge.
+            check_changed_entries(m,request,bytes.view_of(),file.view_of(),["ab c"],["a bc"],"merge 1 is \"a bc\" instead of \"ab c\"")?
+            check_changed_entries(m,request,bytes.view_of(),file.view_of(),["\u{120} a"],["\u{120} b"],"merge 2 is \"\u{120} b\" instead of \"\u{120} a\"")?
+            // The merges stay, and two token texts are swapped or one is changed.
+            check_changed_entries(m,request,bytes.view_of(),file.view_of(),["ab","abc"],["abc","ab"],"token 257 is \"abc\" instead of \"ab\"")?
+            check_changed_entries(m,request,bytes.view_of(),file.view_of(),["abc"],["abd"],"token 258 is \"abd\" instead of \"abc\"")?
+        }
+    }
+    // A checkpoint with the same three token texts in another order has an equal manifest, so only
+    // the contents show that the file is not its export.
+    let file = gguf_checkpoint(bytes.view_of(),consent())?
+    let other = merged(g,pairs([(32,97),(97,98),(258,99)]).view_of(),p,256)
+    let same = compatibility(other.view_of(),consent())
+    assert same == compatibility(bytes.view_of(),consent())
+    assert same.disagreement(consent(),other.view_of(),file.view_of())? == "bpe_merges contents: merge 0 is \"a b\" instead of \"\u{120} a\""
+    // A checkpoint without merges does not accept a file that has some.
+    let b = byte_model()
+    let plain = versioned(b,b.init(7),256)
+    let none = compatibility(plain.view_of(),no_request())
+    assert none.disagreement(no_request(),plain.view_of(),file.view_of())? == "bpe_merges contents: 3 merges instead of 0"
+}
+
+// A number or bool key as the header holds it: its name, its type and its value.
+priv fn number_entry(name: str, kind: u32, value: u64) -> Vec<u8> {
+    let text = std.bytes.of_str(name)
+    let b = std.bytes.Bytes.new()
+    b.push_u64_le(text.len())
+    b.push_bytes(text.view_of())
+    b.push_u32_le(kind)
+    // UINT8 (0) and BOOL (7) take one byte, the other types used here four.
+    if kind == 0 || kind == 7 { b.push_byte(value.to_u8()) } else { b.push_u32_le(value.to_u32()) }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+// Changes the type or value of one key from `from` to `to`, both (type, value). The file keeps its
+// length and every name, and the comparison with the manifest must report `want`.
+priv fn check_changed_number(m: Compatibility, request: CompatibilityRequest, checkpoint: [u8], file: [u8], name: str, from: (u32, u64), to: (u32, u64), want: str) needs { std.test.Asserts } fails { std.Malformed } {
+    let before = number_entry(name,from.0,from.1)
+    let after = number_entry(name,to.0,to.1)
+    let bad = with_bytes(file,before.view_of(),after.view_of())
+    let w = walk(bad.view_of())
+    assert bad.len() == file.len() && w.has_number(name,to.0,to.1) && w.beyond_base(bad.view_of(),m.layers) == ""
+    let got = m.disagreement(request,checkpoint,bad.view_of())?
+    if got != want { std.test.fail_msg("$name as type ${to.0} with ${to.1}: $want was reported as \"$got\"") }
+}
+
+test "the reader that inspects an export finds rotary positions or graph settings that differ from the manifest" {
+    let g = byte_model()
+    let h = bloodtorch.GPT { layers: 2, width: 64, vocab: 260 }
+    let base = 10000.0f32.to_bits().to_u64()
+    let epsilon = g.epsilon.to_bits().to_u64()
+    for pair in [(versioned(g,g.init(5),256),no_request()),(merged(h,pairs([(97,98),(257,99),(32,97)]).view_of(),h.init(7),256),consent())] {
+        let checkpoint = pair.0.view_of()
+        let file = gguf_checkpoint(checkpoint,pair.1)?
+        let m = compatibility(checkpoint,pair.1)
+        // The unchanged export is the valid control.
+        assert m.component("rotary_positions").exported && m.disagreement(pair.1,checkpoint,file.view_of())? == ""
+        // Half the base, the next FP32 number, and the right bits or the right number as UINT32.
+        for to in [(6u32,5000.0f32.to_bits().to_u64()),(6u32,base+1),(4u32,base),(4u32,10000u64)] {
+            check_changed_number(m,pair.1,checkpoint,file.view_of(),"gptneox.rope.freq_base",(6u32,base),to,"rotary_positions exported")?
+        }
+        // Half of each head rotated, and one head of 64 channels instead of two of 32.
+        check_changed_number(m,pair.1,checkpoint,file.view_of(),"gptneox.rope.dimension_count",(4u32,32u64),(4u32,16u64),"rotary_positions exported")?
+        for name in ["gptneox.attention.head_count","gptneox.attention.head_count_kv"] {
+            check_changed_number(m,pair.1,checkpoint,file.view_of(),name,(4u32,2u64),(4u32,1u64),"rotary_positions exported")?
+        }
+        // The settings of the graph that belong to no component.
+        check_changed_number(m,pair.1,checkpoint,file.view_of(),"gptneox.feed_forward_length",(4u32,256u64),(4u32,128u64),"target_graph contents: gptneox.feed_forward_length")?
+        check_changed_number(m,pair.1,checkpoint,file.view_of(),"gptneox.attention.layer_norm_epsilon",(6u32,epsilon),(6u32,epsilon+1),"target_graph contents: gptneox.attention.layer_norm_epsilon")?
+        check_changed_number(m,pair.1,checkpoint,file.view_of(),"gptneox.use_parallel_residual",(7u32,0u64),(7u32,1u64),"target_graph contents: gptneox.use_parallel_residual")?
+        let other = with_entries(file.view_of(),["gelu"],["relu"])
+        assert m.disagreement(pair.1,checkpoint,other.view_of())? == "target_graph contents: gptneox.hidden_activation"
+    }
+}
+
+// The comparison of `bad`, a changed file, with the manifest must report exactly `want`.
+priv fn check_reported(m: Compatibility, request: CompatibilityRequest, checkpoint: [u8], bad: [u8], want: str) needs { std.test.Asserts } fails { std.Malformed } {
+    let got = m.disagreement(request,checkpoint,bad)?
+    if got != want { std.test.fail_msg("$want was reported as \"$got\"") }
+}
+
+// An array key as the header holds it, up to its first element: name, type, element type, count.
+priv fn array_entry(name: str, element: u32, count: u64) -> Vec<u8> {
+    let text = std.bytes.of_str(name)
+    let b = std.bytes.Bytes.new()
+    b.push_u64_le(text.len())
+    b.push_bytes(text.view_of())
+    b.push_u32_le(9)
+    b.push_u32_le(element)
+    b.push_u64_le(count)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+// The whole token type key of a model with `n` tokens: 1 for each, 3 for token 256, and `kind`
+// for token `at`.
+priv fn type_entry(element: u32, n: u64, at: u64, kind: u32) -> Vec<u8> {
+    let head = array_entry("tokenizer.ggml.token_type",element,n)
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(head.view_of())
+    for i in 0..n { b.push_u32_le(if i == at { kind } else if i == 256 { 3u32 } else { 1u32 }) }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+// The keys of the model's shape: the right bits as FLOAT32 or INT32, and the next number as UINT32.
+priv fn check_shape_changes(m: Compatibility, request: CompatibilityRequest, checkpoint: [u8], file: [u8]) needs { std.test.Asserts } fails { std.Malformed } {
+    for x in [("gptneox.context_length",m.context),("gptneox.embedding_length",m.width),("gptneox.block_count",m.layers),("general.file_type",0u64)] {
+        for to in [(6u32,x.1),(5u32,x.1),(4u32,x.1+1)] {
+            check_changed_number(m,request,checkpoint,file,x.0,(4u32,x.1),to,"target_graph contents: ${x.0}")?
+        }
+    }
+    let graph = with_entries(file,["gptneox"],["gptneoy"])
+    check_reported(m,request,checkpoint,graph.view_of(),"target_graph contents: general.architecture")?
+    let name = with_entries(file,["BloodTorch 2x64"],["BloodTorch 2x32"])
+    check_reported(m,request,checkpoint,name.view_of(),"target_graph contents: general.name")?
+}
+
+// The tokenizer's model, boundary IDs, flags, array types and token types, one change at a time.
+priv fn check_tokenizer_changes(m: Compatibility, request: CompatibilityRequest, checkpoint: [u8], file: [u8]) needs { std.test.Asserts } fails { std.Malformed } {
+    let model = with_entries(file,["gpt2"],["bert"])
+    check_reported(m,request,checkpoint,model.view_of(),"tokenizer contents: tokenizer.ggml.model")?
+    for name in ["tokenizer.ggml.bos_token_id","tokenizer.ggml.eos_token_id"] {
+        for to in [(4u32,255u64),(5u32,256u64),(6u32,256u64)] {
+            check_changed_number(m,request,checkpoint,file,name,(4u32,256u64),to,"end_token exported")?
+        }
+    }
+    // The other value, and the right byte as UINT8 instead of BOOL.
+    for to in [(7u32,0u64),(0u32,1u64)] {
+        check_changed_number(m,request,checkpoint,file,"tokenizer.ggml.add_bos_token",(7u32,1u64),to,"tokenizer contents: tokenizer.ggml.add_bos_token")?
+    }
+    for to in [(7u32,1u64),(0u32,0u64)] {
+        check_changed_number(m,request,checkpoint,file,"tokenizer.ggml.add_eos_token",(7u32,0u64),to,"tokenizer contents: tokenizer.ggml.add_eos_token")?
+    }
+    // The same token types as UINT32 and FLOAT32 instead of INT32.
+    let types = type_entry(5u32,m.vocab,256,3u32)
+    for element in [4u32,6u32] {
+        let other = type_entry(element,m.vocab,256,3u32)
+        let bad = with_bytes(file,types.view_of(),other.view_of())
+        check_reported(m,request,checkpoint,bad.view_of(),"tokenizer contents: tokenizer.ggml.token_type")?
+    }
+    // Bytes as control tokens, the end token as a normal one, and every merge token as a control token.
+    for at in [0u64,97,255] {
+        let other = type_entry(5u32,m.vocab,at,3u32)
+        let bad = with_bytes(file,types.view_of(),other.view_of())
+        check_reported(m,request,checkpoint,bad.view_of(),"byte_tokens exported")?
+    }
+    let normal = type_entry(5u32,m.vocab,256,1u32)
+    let ended = with_bytes(file,types.view_of(),normal.view_of())
+    check_reported(m,request,checkpoint,ended.view_of(),"end_token exported")?
+    for at in 257..m.vocab {
+        let other = type_entry(5u32,m.vocab,at,3u32)
+        let bad = with_bytes(file,types.view_of(),other.view_of())
+        check_reported(m,request,checkpoint,bad.view_of(),"tokenizer contents: type of token $at")?
+    }
+    // Another element type makes strings unreadable, so these are changed in the walk and not in the bytes.
+    for name in ["tokenizer.ggml.tokens","tokenizer.ggml.token_type","tokenizer.ggml.merges"] {
+        let w = walk(file)
+        assert w.tokenizer_fault(m.merges) == ""
+        let k = w.index(name)
+        w.keys[k].element = 10u32
+        assert w.tokenizer_fault(m.merges) == name
+    }
+    // A second copy of a key has a right value, so only the number of keys shows it.
+    let twice = with_key(file,"tokenizer.ggml.model","gpt2")
+    let count = walk(file).keys.len()
+    check_reported(m,request,checkpoint,twice.view_of(),"metadata: ${count+1} keys instead of $count")?
+    if m.merges == 0 {
+        // An empty array has no strings, so its element type changes in the bytes as well.
+        let before = array_entry("tokenizer.ggml.merges",8u32,0)
+        let after = array_entry("tokenizer.ggml.merges",4u32,0)
+        let empty = with_bytes(file,before.view_of(),after.view_of())
+        check_reported(m,request,checkpoint,empty.view_of(),"tokenizer contents: tokenizer.ggml.merges")?
+        let rule = with_entries(file,["gpt-2"],["gpt-4"])
+        check_reported(m,request,checkpoint,rule.view_of(),"typed_text_input exported")?
+        // The two keys that belong to a model with merges.
+        for name in ["glyphraft.tokenizer.pre_split","glyphraft.tokenizer.typed_text"] {
+            let added = with_key(file,name,"bloodtorch")
+            check_reported(m,request,checkpoint,added.view_of(),"tokenizer contents: $name")?
+        }
+    } else {
+        let split = with_entries(file,["bloodtorch"],["bloodtouch"])
+        check_reported(m,request,checkpoint,split.view_of(),"tokenizer contents: glyphraft.tokenizer.pre_split")?
+        for to in [(7u32,1u64),(0u32,0u64)] {
+            check_changed_number(m,request,checkpoint,file,"glyphraft.tokenizer.typed_text",(7u32,0u64),to,"tokenizer contents: glyphraft.tokenizer.typed_text")?
+        }
+        // A rule name would promise exact typed text.
+        let named = with_key(file,"tokenizer.ggml.pre","gpt-2")
+        check_reported(m,request,checkpoint,named.view_of(),"tokenizer contents: tokenizer.ggml.pre")?
+    }
+}
+
+// Runs both groups of changes for every request that permits an export of `checkpoint`, each with
+// the unchanged export as the valid control. Returns the number of permitted requests.
+priv fn check_metadata_changes(checkpoint: [u8]) -> u64 needs { std.test.Asserts } fails { GgufError, std.Malformed } {
+    let permitted: u64 = 0
+    for accept in [false,true] {
+        for index in [false,true] {
+            for adapter in [false,true] {
+                let request = CompatibilityRequest { accept_base_only: accept, external_index: index, separate_adapter: adapter }
+                let m = compatibility(checkpoint,request)
+                if m.verdict == Verdict.Unsupported { continue }
+                let file = gguf_checkpoint(checkpoint,request)?
+                check_reported(m,request,checkpoint,file.view_of(),"")?
+                check_shape_changes(m,request,checkpoint,file.view_of())?
+                check_tokenizer_changes(m,request,checkpoint,file.view_of())?
+                permitted = permitted+1
+            }
+        }
+    }
+    permitted
+}
+
+test "the reader that inspects an export finds shape or tokenizer metadata of another type or value" {
+    let g = byte_model()
+    let h = bloodtorch.GPT { layers: 2, width: 64, vocab: 260 }
+    // A stored context of 256, the legacy default of 128, and a model with three merges.
+    assert check_metadata_changes(versioned(g,g.init(5),256).view_of())? == 5
+    assert check_metadata_changes(bloodtorch.encode(g,g.init(5)).view_of())? == 5
+    assert check_metadata_changes(merged(h,pairs([(97,98),(257,99),(32,97)]).view_of(),h.init(7),256).view_of())? == 4
+}
+
+// For each of the eight requests the export returns bytes exactly when the verdict permits it, and
+// otherwise refuses for the cause that the manifest's reason names. Every file is compared with the
+// manifest of its own request, including which of the two permitting verdicts it has. Every refusal
+// has the complete inventory of the checkpoint and the request, with nothing exported. Returns the
+// number of files.
+priv fn assert_export_follows_verdict(bytes: [u8]) -> u64 needs { std.test.Asserts } fails { GgufError, std.Malformed } {
+    let files: u64 = 0
+    for accept in [false,true] {
+        for index in [false,true] {
+            for adapter in [false,true] {
+                let request = CompatibilityRequest { accept_base_only: accept, external_index: index, separate_adapter: adapter }
+                let m = compatibility(bytes,request)
+                let r = refusal_with(bytes,request)
+                let wrote = r == "ok"
+                assert wrote == (m.verdict != Verdict.Unsupported)
+                if m.reason != reason_of(r) { std.test.fail_msg("the export gives $r and the manifest \"${m.reason}\"") }
+                if wrote {
+                    let file = gguf_checkpoint(bytes,request)?
+                    assert_reader_matches(m,request,bytes,file.view_of())?
+                    files = files+1
+                } else {
+                    assert_components_complete(m)
+                    let wrong = m.refusal_fault(request,bytes)?
+                    if wrong != "" { std.test.fail_msg("the manifest of the refusal $r is wrong: $wrong") }
+                }
+            }
+        }
+    }
+    files
+}
+
+// The manifest of a file that gives no checkpoint, for each of the eight requests: every component is
+// listed, present are only `own`, the one the file is by itself ("" for none), and the companions the
+// request declares, and nothing is exported or described as a model.
+priv fn assert_unread_inventory(bytes: [u8], own: str) needs { std.test.Asserts } {
+    for accept in [false,true] {
+        for index in [false,true] {
+            for adapter in [false,true] {
+                let request = CompatibilityRequest { accept_base_only: accept, external_index: index, separate_adapter: adapter }
+                let m = compatibility(bytes,request)
+                assert_components_complete(m)
+                assert m.verdict == Verdict.Unsupported && m.architecture == "" && m.weight_source == ""
+                assert m.target_graph == "" && m.precision == "" && m.typed_text_conditions.is_empty()
+                assert !m.memory && !m.absolute_positions && !m.imported_tokenizer
+                for c in m.components {
+                    let declared = (c.name == "external_index" && index) || (c.name == "separate_adapter" && adapter)
+                    let present = c.name == own || declared
+                    if c.present != present { std.test.fail_msg("${m.source_kind}: ${c.name} present") }
+                    if c.exported { std.test.fail_msg("${m.source_kind}: ${c.name} exported") }
+                    assert !c.present || !c.detail.is_empty()
+                }
+            }
+        }
+    }
+}
+
+test "the export refuses a base-only model without consent, in agreement with the manifest, and writes nothing" {
+    let g = bloodtorch.GPT { layers: 2, width: 64, vocab: 260 }
+    let merges = merged(g,pairs([(97,98),(257,99),(32,97)]).view_of(),g.init(7),256)
+    let b = byte_model()
+    let plain = versioned(b,b.init(7),256)
+    // The bytes of a checkpoint: merges or a declared companion need consent, a plain byte-level model does not.
+    assert refusal_with(merges.view_of(),no_request()) == "NeedsConsent" && refusal_with(merges.view_of(),consent()) == "ok"
+    assert refusal_with(plain.view_of(),no_request()) == "ok"
+    assert refusal_with(plain.view_of(),CompatibilityRequest { external_index: true }) == "NeedsConsent"
+    assert refusal_with(plain.view_of(),CompatibilityRequest { separate_adapter: true }) == "NeedsConsent"
+    // A state built in Blood goes through the same check.
+    assert state_refusal_with(bloodtorch.restore_training(merges.view_of(),1,false)?,256,no_request()) == "NeedsConsent"
+    assert state_refusal_with(bloodtorch.restore_training(merges.view_of(),1,false)?,256,consent()) == "ok"
+    // Another cause is named first, also without consent.
+    let memory = bloodtorch.GPT { layers: 2, width: 64, memory: true }
+    let with_memory = versioned(memory,memory.init(3),128)
+    let h = bloodtorch.GPT { layers: 2, width: 64, vocab: 261 }
+    let same = merged(h,pairs([(97,98),(257,99),(98,99),(97,259)]).view_of(),h.init(3),128)
+    assert refusal_with(with_memory.view_of(),no_request()) == "Memory"
+    assert refusal_with(same.view_of(),no_request()) == "Duplicate 258 260"
+    // Merges need consent in all four requests without it. A model without merges also converts
+    // without consent when no companion is declared.
+    assert assert_export_follows_verdict(merges.view_of())? == 4
+    assert assert_export_follows_verdict(plain.view_of())? == 5
+    assert assert_export_follows_verdict(bloodtorch.encode(b,b.init(7)).view_of())? == 5
+    assert assert_export_follows_verdict(with_memory.view_of())? == 0
+    assert assert_export_follows_verdict(same.view_of())? == 0
+    // The two functions that read a file refuse as well, and only the checkpoint stays in the folder.
+    provide { std.sys.Host } {
+    let dir = std.r#test.TempDir.with_prefix("glyphraft")?.keep()
+    let checkpoint = std.path.join(dir,"merges.bt03")
+    let out = std.path.join(dir,"merges.gguf")
+    std.sys.Fs.write(checkpoint,merges)?
+    let saved = try { let _ = save_gguf(checkpoint,out,no_request())?; "saved" } catch { GgufError.NeedsConsent => "needs_consent", _ => "other" }
+    assert saved == "needs_consent" && !std.sys.Fs.exists(out)? && std.sys.Fs.list(dir)?.len() == 1
+    let exported = try { let _ = export_gguf(checkpoint,no_request())?; "exported" } catch { GgufError.NeedsConsent => "needs_consent", _ => "other" }
+    assert exported == "needs_consent"
+    // The same file with consent is the control.
+    assert save_gguf(checkpoint,out,consent())? == 3 && std.sys.Fs.list(dir)?.len() == 2
+    std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+test "a declared companion inspects as base only and is never silently dropped" {
+    let g = byte_model()
+    let bytes = versioned(g,g.init(9),256)
+    // Baseline without companions: FullFidelity, both companions absent.
+    let base = compatibility(bytes.view_of(),no_request())
+    assert base.verdict == Verdict.FullFidelity
+    assert !base.component("external_index").present && !base.component("separate_adapter").present
+    // External index declared, no consent: Unsupported with reason needs_consent.
+    let indexed_silent = compatibility(bytes.view_of(),CompatibilityRequest { external_index: true })
+    assert_components_complete(indexed_silent)
+    assert indexed_silent.verdict == Verdict.Unsupported && indexed_silent.reason == "needs_consent"
+    let ix_s = indexed_silent.component("external_index")
+    assert ix_s.present && !ix_s.exported && !ix_s.detail.is_empty()
+    assert indexed_silent.target_graph == "" && indexed_silent.precision == ""
+    // External index declared with consent: RequestedBaseOnly, the companion stays present and is not exported.
+    let indexed = compatibility(bytes.view_of(),CompatibilityRequest { accept_base_only: true, external_index: true })
+    assert_components_complete(indexed)
+    assert indexed.verdict == Verdict.RequestedBaseOnly && indexed.reason == ""
+    let ix = indexed.component("external_index")
+    assert ix.present && !ix.exported && !ix.detail.is_empty()
+    assert indexed.target_graph == "gptneox" && indexed.precision == "fp32"
+    assert !indexed.component("separate_adapter").present
+    // Separate adapter declared with consent: RequestedBaseOnly, the adapter stays present and is not exported.
+    let adapted = compatibility(bytes.view_of(),CompatibilityRequest { accept_base_only: true, separate_adapter: true })
+    assert_components_complete(adapted)
+    assert adapted.verdict == Verdict.RequestedBaseOnly && adapted.reason == ""
+    let ad = adapted.component("separate_adapter")
+    assert ad.present && !ad.exported && !ad.detail.is_empty()
+    assert !adapted.component("external_index").present
+    // Both companions declared without consent: still Unsupported with needs_consent and both present.
+    let both_silent = compatibility(bytes.view_of(),CompatibilityRequest { external_index: true, separate_adapter: true })
+    assert both_silent.verdict == Verdict.Unsupported && both_silent.reason == "needs_consent"
+    assert both_silent.component("external_index").present && both_silent.component("separate_adapter").present
+    // The export without companions is the control for the three declarations below.
+    let plain = gguf_checkpoint(bytes.view_of(),no_request())?
+    assert_reader_matches(base,no_request(),bytes.view_of(),plain.view_of())?
+    // Index, adapter and both: the reader finds neither companion in the exported file, as the
+    // manifest says, and the file is the base model bit for bit.
+    for pair in [(true,false),(false,true),(true,true)] {
+        let request = CompatibilityRequest { accept_base_only: true, external_index: pair.0, separate_adapter: pair.1 }
+        let m = compatibility(bytes.view_of(),request)
+        assert_components_complete(m)
+        assert m.verdict == Verdict.RequestedBaseOnly
+        assert m.component("external_index").present == pair.0
+        assert m.component("separate_adapter").present == pair.1
+        let file = gguf_checkpoint(bytes.view_of(),request)?
+        assert_reader_matches(m,request,bytes.view_of(),file.view_of())?
+        assert file == plain
+    }
+}
+
+// The file with one more string key in front of the others. The key moves the end of the tensor
+// entries, so the header is padded again and the values follow unchanged. The layout stays valid.
+priv fn with_key(bytes: [u8], name: str, value: str) -> Vec<u8> needs { std.test.Asserts } {
+    let w = walk(bytes)
+    let key = std.bytes.of_str(name)
+    let text = std.bytes.of_str(value)
+    let b = std.bytes.Bytes.new()
+    // The number of keys is the 64-bit word at byte 16, and the first key starts at byte 24.
+    b.push_bytes(bytes[0..16])
+    b.push_u32_le(std.bytes.load_u32_le(bytes,16)+1)
+    b.push_bytes(bytes[20..24])
+    b.push_u64_le(key.len())
+    b.push_bytes(key.view_of())
+    b.push_u32_le(8)
+    b.push_u64_le(text.len())
+    b.push_bytes(text.view_of())
+    b.push_bytes(bytes[24..w.infos_end])
+    while b.len()%32 != 0 { b.push_byte(0) }
+    b.push_bytes(bytes[w.data..bytes.len()])
+    std.bytes.Bytes.into_vec(move b)
+}
+
+// The file with one more FP32 tensor of the values 1 to 8 behind the others: its entry after the
+// last one, the header padded again, and its 32 bytes at the end. The result is a valid layout.
+priv fn with_tensor(bytes: [u8], name: str) -> Vec<u8> needs { std.test.Asserts } {
+    let w = walk(bytes)
+    let text = std.bytes.of_str(name)
+    let b = std.bytes.Bytes.new()
+    // The number of tensors is the 64-bit word at byte 8.
+    b.push_bytes(bytes[0..8])
+    b.push_u32_le(std.bytes.load_u32_le(bytes,8)+1)
+    b.push_bytes(bytes[12..w.infos_end])
+    b.push_u64_le(text.len())
+    b.push_bytes(text.view_of())
+    b.push_u32_le(1)
+    b.push_u64_le(8)
+    b.push_u32_le(0)
+    b.push_u64_le(bytes.len()-w.data)
+    while b.len()%32 != 0 { b.push_byte(0) }
+    b.push_bytes(bytes[w.data..bytes.len()])
+    for i in 1..9u64 { b.push_u32_le(i.to_f32().to_bits()) }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+test "the reader that inspects an export finds a companion's key, tensor or bytes" {
+    let g = byte_model()
+    let checkpoint = versioned(g,g.init(9),256)
+    let file = gguf_checkpoint(checkpoint.view_of(),no_request())?
+    let m = compatibility(checkpoint.view_of(),no_request())
+    // The undamaged export is the valid control.
+    let clean = walk(file.view_of())
+    assert clean.beyond_base(file.view_of(),g.layers) == ""
+    assert m.disagreement(no_request(),checkpoint.view_of(),file.view_of())? == ""
+    // The last name is a key that a base model may have and this file lacks. Written in the same way
+    // it must pass, so the two companion keys are refused for their names and not for the layout.
+    for name in ["adapter.type","glyphraft.external_index","glyphraft.tokenizer.pre_split"] {
+        let keyed = with_key(file.view_of(),name,"lora")
+        let w = walk(keyed.view_of())
+        assert w.keys.len() == 24 && w.text(name) == std.bytes.of_str("lora")
+        // Only the header grew: every tensor has its values, and the file ends with the last one.
+        assert w.infos.len() == clean.infos.len() && keyed.len() == w.data+(file.len()-clean.data)
+        for x in clean.infos {
+            let tensor = name_text(x.name.view_of())
+            assert same_bits(w.tensor(keyed.view_of(),tensor),clean.tensor(file.view_of(),tensor))
+        }
+        let want = if name == "glyphraft.tokenizer.pre_split" { "" } else { "key $name" }
+        assert w.beyond_base(keyed.view_of(),g.layers) == want
+        if want != "" {
+            assert m.disagreement(no_request(),checkpoint.view_of(),keyed.view_of())? == "not part of the base model: $want"
+        }
+    }
+    // An adapter, an index, a position table and a layer the model does not have, each written into
+    // the bytes of the file and read from there.
+    for name in ["blk.0.attn_qkv.weight.lora_a","external_index.rows","position_embd.weight","blk.2.attn_qkv.weight"] {
+        let bad = with_tensor(file.view_of(),name)
+        let w = walk(bad.view_of())
+        assert w.infos.len() == clean.infos.len()+1 && w.keys.len() == clean.keys.len()
+        // The added values and a tensor of the model are where the header says.
+        assert same_bits(w.tensor(bad.view_of(),name),[1.0f32,2.0,3.0,4.0,5.0,6.0,7.0,8.0])
+        assert same_bits(w.tensor(bad.view_of(),"output.weight"),clean.tensor(file.view_of(),"output.weight"))
+        assert w.beyond_base(bad.view_of(),g.layers) == "tensor $name"
+        assert m.disagreement(no_request(),checkpoint.view_of(),bad.view_of())? == "not part of the base model: tensor $name"
+    }
+    // Bytes behind the last tensor have no name, so the length of the file shows them.
+    let longer = file.view_of().to_vec()
+    longer.push(0u8)
+    assert walk(longer.view_of()).beyond_base(longer.view_of(),g.layers) == "file of ${longer.len()} bytes, tensors end at ${file.len()}"
+}
+
+test "auxiliary memory and duplicate tokens inspect as Unsupported by cause" {
+    let g = byte_model()
+    let good = versioned(g,g.init(3),128)
+    // Aux memory is marked present and not exported; the reason names it.
+    let memory = bloodtorch.GPT { layers: 2, width: 64, memory: true }
+    let mm = compatibility(versioned(memory,memory.init(3),128).view_of(),no_request())
+    assert_components_complete(mm)
+    assert mm.verdict == Verdict.Unsupported && mm.reason == "aux_memory" && mm.memory
+    assert mm.component("auxiliary_memory").present && !mm.component("auxiliary_memory").exported
+    assert !mm.component("weights").exported && mm.target_graph == "" && mm.precision == ""
+    // Aux memory does not become supportable with consent: the refusal wins over needs_consent.
+    let mmc = compatibility(versioned(memory,memory.init(3),128).view_of(),consent())
+    assert mmc.verdict == Verdict.Unsupported && mmc.reason == "aux_memory"
+    // Duplicate tokens: the manifest refuses before any byte is written, and lists the
+    // byte tokens and merges the file holds without saying they would survive.
+    let dg = bloodtorch.GPT { layers: 2, width: 64, vocab: 261 }
+    let dup = merged(dg,pairs([(97,98),(257,99),(98,99),(97,259)]).view_of(),dg.init(3),128)
+    let md = compatibility(dup.view_of(),consent())
+    assert_components_complete(md)
+    assert md.verdict == Verdict.Unsupported && md.reason == "duplicate_token"
+    assert md.merges == 4 && !md.component("weights").exported && !md.component("bpe_merges").exported
+    assert md.component("bpe_merges").present && md.target_graph == ""
+    // A good file is the control.
+    assert compatibility(good.view_of(),no_request()).verdict == Verdict.FullFidelity
+}
+
+test "a truncated auxiliary memory checkpoint inspects as damaged and the conversion refuses it as damaged" {
+    let memory = bloodtorch.GPT { layers: 2, width: 64, memory: true }
+    let p = memory.init(3)
+    // A versioned file (BT03) and a legacy one (BT02), each a header and then the weights.
+    // The third part is the header alone, written without weights.
+    for pair in [("BT03",versioned(memory,p,128),versioned(memory,p[0..0],128)),("BT02",legacy(memory,p),legacy(memory,p[0..0]))] {
+        let file = pair.1.view_of()
+        assert file[0..4] == std.bytes.of_str(pair.0).view_of()
+        // The header of the complete file names the memory.
+        assert bloodtorch.snapshot_header(mut std.bytes.Reader.new(file))?.g.memory
+        // The complete file is the control: both paths name the memory.
+        let whole = compatibility(file,no_request())
+        assert whole.reason == "aux_memory" && whole.memory && whole.component("auxiliary_memory").present
+        // Only the versioned file stores its context.
+        assert whole.context == 128 && whole.component("stored_context").present == (pair.0 == "BT03")
+        assert refusal(file) == "Memory"
+        // Cut right after the header, after one weight and one byte before the end.
+        let header = file.len()-4*p.len()
+        for end in [header,header+4,file.len()-1] {
+            let cut = file[0..end]
+            // Every header byte is still there, so only the weights are damaged. BloodTorch's header
+            // reader may refuse such a file itself, so the bytes are compared instead of read again.
+            assert cut[0..header] == pair.2.view_of()
+            assert refusal(cut) == "Checkpoint"
+            for request in [no_request(),consent()] {
+                let m = compatibility(cut,request)
+                assert_components_complete(m)
+                assert m.source_kind == "damaged" && m.reason == "damaged" && m.verdict == Verdict.Unsupported
+                // The manifest does not say that the file lacks the memory, only that it was not read.
+                assert !m.memory && m.target_graph == "" && m.precision == ""
+                for c in m.components { assert !c.present && !c.exported && !c.detail.is_empty() }
+            }
+            // A companion that the host declares stays listed next to the damaged file.
+            assert_unread_inventory(cut,"")
+        }
+    }
+}
+
+// The component a recognized file is by itself, or "" when it is none.
+priv fn own_component(kind: str) -> str {
+    if kind == "document_index" { "external_index" } else if kind == "adapter" { "separate_adapter" } else { "" }
+}
+
+test "files that are not a model inspect by kind and a standalone index or adapter is present without a declaration" {
+    // The kind in the manifest, the refusal of the conversion and the file.
+    for pair in [("imported_base","ImportedBase",tagged("BTP1",64)),("adapter","Adapter",tagged("BTA1",64)),("paired_weights","PairedWeights",tagged("BTV1",64)),("document_index","DocumentIndex",empty_index())] {
+        let bytes = pair.2.view_of()
+        let reason = reason_of(pair.1)
+        let m = compatibility(bytes,no_request())
+        assert_components_complete(m)
+        assert m.source_kind == pair.0 && m.verdict == Verdict.Unsupported
+        // Inspection and conversion name the same cause.
+        if m.reason != reason { std.test.fail_msg("${pair.0} inspects with the reason \"${m.reason}\"") }
+        assert refusal_with(bytes,no_request()) == pair.1
+        assert m.architecture == "" && m.weight_source == "" && m.target_graph == "" && m.precision == ""
+        assert m.layers == 0 && m.width == 0 && m.vocab == 0 && m.merges == 0 && m.context == 0
+        // Only the detected component is present, and the unread kinds say why the rest is absent.
+        let own = own_component(pair.0)
+        for c in m.components {
+            assert c.present == (c.name == own) && !c.exported
+            assert c.detail.is_empty() == (own != "" && c.name != own)
+        }
+        // Consent cannot turn a file without a model into a base-only export.
+        let agreed = compatibility(bytes,consent())
+        assert agreed.verdict == Verdict.Unsupported && agreed.reason == reason
+        assert refusal_with(bytes,consent()) == pair.1
+        // Declaring only the other companion does not hide the detected one.
+        let other = compatibility(bytes,CompatibilityRequest { external_index: own == "separate_adapter", separate_adapter: own == "external_index" })
+        assert other.component("external_index").present == (own != "") && other.component("separate_adapter").present == (own != "")
+        assert other.reason == reason
+        // A declared companion on a non-model file stays present and not exported, never silently dropped.
+        let both = CompatibilityRequest { external_index: true, separate_adapter: true }
+        let with_companion = compatibility(bytes,both)
+        assert with_companion.source_kind == pair.0 && with_companion.verdict == Verdict.Unsupported
+        assert with_companion.component("external_index").present && !with_companion.component("external_index").exported
+        assert with_companion.component("separate_adapter").present && !with_companion.component("separate_adapter").exported
+        // Without consent the file's own cause still comes before needs_consent, on both paths.
+        assert with_companion.reason == reason && refusal_with(bytes,both) == pair.1
+        // The whole inventory for every request, also with one companion or with consent.
+        assert_unread_inventory(bytes,own)
+    }
+    // Counterexamples: an index with a wrong checksum and an adapter tag without contents are damaged
+    // on both paths, so the reasons above belong to valid files only.
+    let broken = empty_index()
+    broken[20] = 7
+    let stub = tagged("BTA1",0)
+    assert compatibility(broken.view_of(),no_request()).reason == "damaged" && refusal(broken.view_of()) == "Checkpoint"
+    assert compatibility(stub.view_of(),no_request()).reason == "damaged" && refusal(stub.view_of()) == "Checkpoint"
+    // A JSON object that holds only a rank of 4 is recognized without a model_type.
+    let json = compatibility(std.bytes.of_str("{\"rank\":4}").view_of(),no_request())
+    assert json.source_kind == "adapter" && json.verdict == Verdict.Unsupported && json.reason == "adapter"
+    assert json.component("separate_adapter").present && !json.component("separate_adapter").exported
+    assert !json.component("external_index").present && !json.component("weights").present
+    assert_components_complete(json)
+}
+
+test "JSON text inspects as an adapter only with valid rank-four metadata" {
+    // Valid controls: the rank alone, with the supported model_type, and with that model_type among other keys.
+    for text in ["{\"rank\":4}","{\"model_type\":\"bloodtorch-adapter\",\"rank\":4}","{\"name\":\"a\",\"rank\":4,\"values\":[0.5,-1],\"model_type\":\"bloodtorch-adapter\"}"] {
+        let bytes = std.bytes.of_str(text)
+        let m = compatibility(bytes.view_of(),no_request())
+        assert_components_complete(m)
+        assert m.source_kind == "adapter" && m.reason == "adapter" && m.verdict == Verdict.Unsupported
+        assert m.component("separate_adapter").present && !m.component("separate_adapter").exported
+        assert refusal(bytes.view_of()) == "Adapter"
+    }
+    // Unrelated objects, the "unknown" sentinel or an empty model_type next to a valid rank, an
+    // unrecognized identity (the counterexample from the prior review), a wrong-typed model_type,
+    // another or repeated rank, a rank of the wrong type or place, and malformed text.
+    for text in ["{\"model_type\":\"unknown\"}","{\"model_type\":\"unknown\",\"rank\":4}","{\"model_type\":\"\",\"rank\":4}","{\"model_type\":\"unrecognized-arch\",\"rank\":4}","{\"model_type\":\"gpt2\",\"rank\":4}","{\"model_type\":\"BLOODTORCH-ADAPTER\",\"rank\":4}","{\"model_type\":4,\"rank\":4}","{\"model_type\":\"bloodtorch-adapter\",\"model_type\":\"bloodtorch-adapter\",\"rank\":4}","{\"a\":1}","{\"rank\":8}","{\"rank\":\"4\"}","{\"rank\":null}","{\"rank\":4,\"rank\":4}","{\"adapter\":{\"rank\":4}}","{\"rank\":4","{\"rank\":4}{","{rank:4}","{{{{"] {
+        let bytes = std.bytes.of_str(text)
+        let m = compatibility(bytes.view_of(),no_request())
+        assert_components_complete(m)
+        if m.source_kind != "damaged" { std.test.fail_msg("$text inspects as ${m.source_kind}") }
+        assert m.reason == "damaged" && m.verdict == Verdict.Unsupported
+        // Nothing is asserted to be present, and every component says why.
+        for c in m.components { assert !c.present && !c.exported && !c.detail.is_empty() }
+        // The export refuses the same bytes for the same reason.
+        assert refusal(bytes.view_of()) == "Checkpoint"
+        // A companion the host declares is still listed, and only that one.
+        let declared = compatibility(bytes.view_of(),CompatibilityRequest { accept_base_only: true, separate_adapter: true })
+        assert declared.source_kind == "damaged" && declared.verdict == Verdict.Unsupported
+        assert declared.component("separate_adapter").present && !declared.component("external_index").present
+    }
+}
+
+test "JSON text that names an architecture or unidentified contents next to rank four does not inspect as an adapter" {
+    // Each text has one valid rank of 4, so only the evidence of identity decides: an unknown or
+    // known architecture, an empty or wrong-typed one, the singular key, an architecture that
+    // contradicts the supported model_type, and keys that identify nothing.
+    for text in ["{\"architectures\":[\"UnknownForCausalLM\"],\"rank\":4}","{\"rank\":4,\"architectures\":[\"UnknownForCausalLM\"]}",
+        "{\"architectures\":[\"GPT2LMHeadModel\"],\"rank\":4}","{\"architectures\":[],\"rank\":4}","{\"architectures\":null,\"rank\":4}",
+        "{\"architecture\":\"unknown\",\"rank\":4}","{\"model_type\":\"bloodtorch-adapter\",\"architectures\":[\"UnknownForCausalLM\"],\"rank\":4}",
+        "{\"model_type\":\"bloodtorch-adapter\",\"rank\":4,\"architecture\":\"unknown\"}",
+        "{\"name\":\"a\",\"rank\":4,\"values\":[0.5,-1]}","{\"config\":{\"architectures\":[\"UnknownForCausalLM\"]},\"rank\":4}"] {
+        let bytes = std.bytes.of_str(text)
+        let m = compatibility(bytes.view_of(),no_request())
+        assert_components_complete(m)
+        if m.source_kind != "damaged" { std.test.fail_msg("$text inspects as ${m.source_kind}") }
+        assert m.reason == "damaged" && m.verdict == Verdict.Unsupported && m.architecture == ""
+        for c in m.components { assert !c.present && !c.exported && !c.detail.is_empty() }
+        // The export refuses the same bytes for the same reason.
+        assert refusal(bytes.view_of()) == "Checkpoint"
+        // An adapter the host declares stays listed, and consent does not make the file convertible.
+        let declared = compatibility(bytes.view_of(),CompatibilityRequest { accept_base_only: true, separate_adapter: true })
+        assert declared.source_kind == "damaged" && declared.verdict == Verdict.Unsupported
+        assert declared.component("separate_adapter").present && !declared.component("separate_adapter").exported
+    }
+    // The control: the same supported identity without a contradicting architecture is an adapter.
+    let named = compatibility(std.bytes.of_str("{\"model_type\":\"bloodtorch-adapter\",\"rank\":4}").view_of(),no_request())
+    assert named.source_kind == "adapter" && named.component("separate_adapter").present
+}
+
+test "short or cut JSON text inspects as damaged with the missing adapter identity as the explanation" {
+    let missing = "starts like JSON text, without a confirmed rank-four adapter identity"
+    // One to three bytes are shorter than a file tag. The longer texts are the same case past it.
+    for text in ["{","{}","{ }","{\"r","{\"a\":1}","{\"rank\":4"] {
+        let bytes = std.bytes.of_str(text)
+        let m = compatibility(bytes.view_of(),no_request())
+        assert_components_complete(m)
+        assert m.source_kind == "damaged" && m.reason == "damaged" && m.verdict == Verdict.Unsupported
+        for c in m.components {
+            assert !c.present && !c.exported
+            if c.detail != missing { std.test.fail_msg("$text: ${c.name} says \"${c.detail}\"") }
+        }
+        assert refusal(bytes.view_of()) == "Checkpoint"
+        // A declared companion keeps its own detail, and the others still give the explanation.
+        let declared = compatibility(bytes.view_of(),CompatibilityRequest { separate_adapter: true })
+        assert declared.component("separate_adapter").present && declared.component("separate_adapter").detail == "host-declared companion; no GGUF target"
+        assert !declared.component("external_index").present && declared.component("external_index").detail == missing
+    }
+    // Counterexamples: an empty file and short texts with another first byte are not called JSON objects.
+    for text in ["","}","[]"," {}","ZZZZ"] {
+        let bytes = std.bytes.of_str(text)
+        let m = compatibility(bytes.view_of(),no_request())
+        assert_components_complete(m)
+        assert m.source_kind == "damaged" && m.reason == "damaged"
+        for c in m.components { assert !c.present && c.detail == "file contents not read" }
+        assert refusal(bytes.view_of()) == "Checkpoint"
+    }
+    // The control: the cut text above, complete, is an adapter and has no such detail.
+    let whole = compatibility(std.bytes.of_str("{\"rank\":4}").view_of(),no_request())
+    assert whole.source_kind == "adapter"
+    for c in whole.components { assert c.detail != missing }
+}
+
+test "corrupted metadata and an unknown architecture inspect as damaged and list every component" {
+    let g = byte_model()
+    let good = versioned(g,g.init(3),128)
+    // A truncated header: damaged, no shape, every predictor component absent.
+    let cut = compatibility(good[0..(good.len()-1)],no_request())
+    assert_components_complete(cut)
+    assert cut.source_kind == "damaged" && cut.verdict == Verdict.Unsupported && cut.reason == "damaged"
+    // A BT03-like tag with no header is damaged too, and a declared companion is still listed.
+    let short = compatibility(tagged("BT03",3).view_of(),CompatibilityRequest { external_index: true })
+    assert short.source_kind == "damaged" && short.reason == "damaged"
+    assert short.component("external_index").present && !short.component("external_index").exported
+    assert_components_complete(short)
+    // A four-byte unknown tag falls through to snapshot_header and is damaged.
+    let unknown = compatibility(std.bytes.of_str("ZZZZ").view_of(),no_request())
+    assert unknown.source_kind == "damaged" && unknown.verdict == Verdict.Unsupported
+    assert_components_complete(unknown)
+    // One changed checksum word makes the index damaged, not a different source_kind.
+    let broken = empty_index()
+    broken[20] = 7
+    let bi = compatibility(broken.view_of(),no_request())
+    assert bi.source_kind == "damaged" && bi.reason == "damaged"
+    // An index that fails its checks is not detected as a component, and the manifest says it was not read.
+    assert !bi.component("external_index").present && !bi.component("external_index").detail.is_empty()
+    assert_components_complete(bi)
+    // The inventory of the cut checkpoint, the unknown tag and the damaged index for every request.
+    assert_unread_inventory(good[0..(good.len()-1)],"")
+    assert_unread_inventory(std.bytes.of_str("ZZZZ").view_of(),"")
+    assert_unread_inventory(broken.view_of(),"")
+    // A BTA1 file with no payload is damaged, not a separate adapter: identity was not confirmed.
+    let stub = compatibility(tagged("BTA1",0).view_of(),no_request())
+    assert stub.source_kind == "damaged" && stub.reason == "damaged" && stub.verdict == Verdict.Unsupported
+    assert !stub.component("separate_adapter").present && !stub.component("separate_adapter").exported
+    assert_components_complete(stub)
+    // The same stub with a companion declaration still lists it as a host-declared companion, not silently dropped.
+    let stub_companion = compatibility(tagged("BTA1",0).view_of(),CompatibilityRequest { separate_adapter: true })
+    assert stub_companion.source_kind == "damaged" && stub_companion.component("separate_adapter").present
+    assert !stub_companion.component("separate_adapter").exported
+    // JSON with the "unknown" sentinel inspects as damaged, with the same detail as any unrecognized JSON.
+    let unknown_json = compatibility(std.bytes.of_str("{\"model_type\":\"unknown\",\"rank\":4}").view_of(),no_request())
+    assert unknown_json.source_kind == "damaged" && unknown_json.reason == "damaged"
+    assert !unknown_json.component("separate_adapter").present
+    assert_components_complete(unknown_json)
+    // An unrecognized adapter identity next to a valid rank also inspects as damaged, never as a
+    // silent separate_adapter. A host-declared companion stays listed, not silently dropped.
+    let bogus = std.bytes.of_str("{\"model_type\":\"unrecognized-arch\",\"rank\":4}")
+    let bogus_m = compatibility(bogus.view_of(),no_request())
+    assert bogus_m.source_kind == "damaged" && bogus_m.reason == "damaged" && bogus_m.verdict == Verdict.Unsupported
+    assert !bogus_m.component("separate_adapter").present && !bogus_m.component("separate_adapter").exported
+    assert_components_complete(bogus_m)
+    let bogus_declared = compatibility(bogus.view_of(),CompatibilityRequest { accept_base_only: true, separate_adapter: true })
+    assert bogus_declared.source_kind == "damaged" && bogus_declared.verdict == Verdict.Unsupported
+    assert bogus_declared.component("separate_adapter").present && !bogus_declared.component("separate_adapter").exported
 }

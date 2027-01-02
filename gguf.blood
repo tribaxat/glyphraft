@@ -24,7 +24,9 @@ enum GgufError {
     Adapter,
     DocumentIndex,
     ImportedBase,
-    PairedWeights
+    PairedWeights,
+    // The export would lose a named component and the request does not accept that.
+    NeedsConsent
 }
 
 // One tensor of the file: `n` values of `p` from `at`. When `reorder` is the model
@@ -172,7 +174,8 @@ priv fn check_texts(texts: [str]) fails { GgufError } {
 }
 
 // Metadata for llama.cpp's "gptneox" graph. A model without merges gets the "gpt-2"
-// rule, under which every byte of a text is one token. With merges no rule of
+// rule, under which every byte of a UTF-8 text is one token while special tokens are not
+// parsed. With merges no rule of
 // llama.cpp splits like BloodTorch (docs/gguf.md), so the file names none and says
 // that typed text gets other IDs.
 priv fn gguf_metadata(g: bloodtorch.GPT, tok: bloodtorch.Tokenizer, texts: [str], context: u64, mut b: std.bytes.Bytes) -> u64 {
@@ -219,8 +222,11 @@ priv fn gguf_metadata(g: bloodtorch.GPT, tok: bloodtorch.Tokenizer, texts: [str]
 priv const END_TEXT: str = "<|endoftext|>"
 
 // GGUF version 3 bytes of a BloodTorch model with rotary positions, FP32
-// throughout. Token IDs are BloodTorch's; typed text is exact only without merges. `context` is the length it was trained for.
-fn gguf(s: bloodtorch.TrainingState, context: u64) -> Vec<u8> fails { GgufError } {
+// throughout. Token IDs are BloodTorch's. Typed text is exact only without merges, for UTF-8 text
+// and with special-token parsing off. `context` is the length it was trained for.
+// A base-only export without consent in `request` fails with `NeedsConsent`, after every other
+// refusal, so the error is the `reason` that compatibility() reports for the same request.
+fn gguf(s: bloodtorch.TrainingState, context: u64, request: CompatibilityRequest) -> Vec<u8> fails { GgufError } {
     let g = s.g
     if g.memory { fail GgufError.Memory }
     if g.absolute_head != 0 { fail GgufError.AbsolutePositions }
@@ -233,7 +239,8 @@ fn gguf(s: bloodtorch.TrainingState, context: u64) -> Vec<u8> fails { GgufError 
     check_texts(texts.view_of())?
     let all = gguf_pieces(g)
     check_mapping(g,all)?
-    let head = std.bytes.Bytes.new()
+    if needs_base_only(s.tok.merges.len(),request) && !request.accept_base_only { fail GgufError.NeedsConsent }
+    let head =std.bytes.Bytes.new()
     head.push_str("GGUF")
     head.push_u32_le(3)
     head.push_u64_le(all.len())
@@ -276,30 +283,92 @@ priv fn is_index(bytes: [u8]) -> bool {
     try { let _ = bloodtorch.unpack_index(bytes,std.bytes.load_u32_le(bytes,4).to_u64())?; true } catch { _ => false }
 }
 
-// Names the BloodTorch files that are valid but are not a model to export. A rank-four
-// adapter is JSON text, so a first byte of '{' is taken as one.
+// True for the four-byte tag of a translation readout with at least one byte of payload.
+// A file that is only the tag carries no adapter contents, so it is not an adapter.
+priv fn is_bta1(bytes: [u8]) -> bool {
+    bytes.len() > 4 && std.bytes.load_u32_le(bytes,0) == TAG_BTA1
+}
+
+// The longest JSON text that is parsed to recognize an adapter.
+priv const MAX_ADAPTER_JSON: u64 = 67108864
+
+// Adapter identities the converter recognizes in the `model_type` key of a rank-four JSON
+// adapter. A text outside this list is data, not a confirmed adapter: the file inspects
+// and refuses as `damaged`, so a new identity never silently becomes "separate_adapter".
+// Grow this list alongside BloodTorch's adapter writer; never drop an entry.
+priv const SUPPORTED_ADAPTER_IDENTITIES: [str; 1] = ["bloodtorch-adapter"]
+
+priv fn is_supported_adapter_identity(text: str) -> bool {
+    for name in SUPPORTED_ADAPTER_IDENTITIES { if text == name { return true } }
+    false
+}
+
+// True for the JSON text of a rank-four adapter: one valid object with exactly one top-level
+// `rank` that is the number 4 and evidence of its identity. The evidence is exactly one
+// `model_type` from `SUPPORTED_ADAPTER_IDENTITIES`; other keys are then data. Without a
+// `model_type` only the object that holds nothing but the rank counts, the form
+// verify/gguf_cli.ps1 fixes: any further key is content nobody identified. A top-level
+// `architectures` or `architecture` names a model, so it is never an adapter, also next to a
+// supported `model_type`. Everything else is damaged, with every component listed.
+priv fn is_json_adapter(bytes: [u8]) -> bool {
+    if bytes.len() == 0 || bytes.len() > MAX_ADAPTER_JSON || bytes[0] != 0x7b { return false }
+    let doc = try { std.json.Doc.parse_bytes_with(bytes,std.json.ParseOptions { max_depth: 16, surrogates: .Reject })? } catch { _ => return false }
+    let root = doc.root()
+    if !root.is_object() { return false }
+    let ranks: u64 = 0
+    let four = false
+    let model_types: u64 = 0
+    let identified = false
+    let architectures: u64 = 0
+    let others: u64 = 0
+    let fields = root.fields()
+    while fields.next(root) is .Some(f) {
+        let key = f.key_str()
+        if key == "rank" {
+            ranks = ranks+1
+            four = (f.value.as_u64() ?? 0) == 4
+        } else if key == "model_type" {
+            model_types = model_types+1
+            let text = f.value.as_str() ?? ""
+            identified = is_supported_adapter_identity(text)
+        } else if key == "architectures" || key == "architecture" {
+            architectures = architectures+1
+        } else {
+            others = others+1
+        }
+    }
+    if ranks != 1 || !four || architectures > 0 { return false }
+    if model_types == 0 { return others == 0 }
+    model_types == 1 && identified
+}
+
+// Names the BloodTorch files that are not a model to export: by their tag, by the metadata
+// of a JSON adapter or by the checks of an index.
 priv fn foreign(bytes: [u8]) fails { GgufError } {
     if bytes.len() >= 4 {
         let tag = std.bytes.load_u32_le(bytes,0)
         if tag == TAG_BTP1 { fail GgufError.ImportedBase }
-        if tag == TAG_BTA1 || bytes[0] == 0x7b { fail GgufError.Adapter }
+        if is_bta1(bytes) || is_json_adapter(bytes) { fail GgufError.Adapter }
         if tag == TAG_BTV1 { fail GgufError.PairedWeights }
     }
     if is_index(bytes) { fail GgufError.DocumentIndex }
 }
 
-// The GGUF bytes and the number of BPE merges of a checkpoint.
-priv fn convert(bytes: [u8]) -> (Vec<u8>, u64) fails { GgufError } {
+// The GGUF bytes and the number of BPE merges of a checkpoint. The whole file is restored
+// before gguf() judges the model, in the same order as describe_bytes: a truncated file is
+// damaged in both, also when its header names auxiliary memory.
+priv fn convert(bytes: [u8], request: CompatibilityRequest) -> (Vec<u8>, u64) fails { GgufError } {
     foreign(bytes)?
     let info = try { bloodtorch.snapshot_header(mut std.bytes.Reader.new(bytes))? } catch { std.Malformed { at } => fail GgufError.Checkpoint { at } }
-    if info.g.memory { fail GgufError.Memory }
     let s = try { bloodtorch.restore_training(bytes,1,false)? } catch { std.Malformed { at } => fail GgufError.Checkpoint { at } }
-    (gguf(s,info.context)?, s.tok.merges.len())
+    (gguf(s,info.context,request)?, s.tok.merges.len())
 }
 
 // GGUF bytes of a BloodTorch inference file (BT01, BT02, BT03) or training file
 // (BTR1, BTR2, BTR3). A training file with a moving average exports the average.
-fn gguf_checkpoint(bytes: [u8]) -> Vec<u8> fails { GgufError } { convert(bytes)?.0 }
+// Pass the `request` given to compatibility(): bytes come back only when its verdict for
+// that request is not `Unsupported`.
+fn gguf_checkpoint(bytes: [u8], request: CompatibilityRequest) -> Vec<u8> fails { GgufError } { convert(bytes,request)?.0 }
 
 // Peak memory of an export in bytes, estimated from the size of the checkpoint. Measured on a
 // 325 MB BT03 file, the largest working set was 5.6 times its size. A training file already holds the
@@ -318,21 +387,269 @@ fn io_reason(kind: std.sys.IoKind, input_gone: bool) -> str {
 }
 
 // Reads one checkpoint and returns its GGUF bytes and the number of BPE merges: above 0,
-// typed text gets other IDs in llama.cpp. Nothing is written.
-fn export_gguf(checkpoint: str) -> (Vec<u8>, u64) needs { std.sys.Fs } fails { GgufError, std.sys.IoError } {
+// typed text gets other IDs in llama.cpp, and `request` must accept that. Nothing is written.
+fn export_gguf(checkpoint: str, request: CompatibilityRequest) -> (Vec<u8>, u64) needs { std.sys.Fs } fails { GgufError, std.sys.IoError } {
     let bytes = std.sys.Fs.read_regular_bounded(checkpoint,MAX_CHECKPOINT)?
-    convert(bytes.view_of())?
+    convert(bytes.view_of(),request)?
 }
+
+// Version of the compatibility manifest. Fields never change meaning; new fields may appear.
+// A host reading an older version uses the fields it knows; an unknown component name is
+// kept as text instead of dropped. Version 2 adds explicit opt-in through
+// `CompatibilityRequest` and the companion components `external_index` and
+// `separate_adapter`: an otherwise exportable checkpoint with BPE merges or a declared companion
+// now gives `Unsupported` with reason `needs_consent` until the host sets `accept_base_only`.
+const MANIFEST_VERSION: u64 = 2
+
+// The verdict of an inspection. `FullFidelity`: every present component of the source is
+// represented in the target. Token IDs always mean the same there. Typed text does under the
+// manifest's `typed_text_conditions`, and the verdict claims no more.
+// `RequestedBaseOnly`: the target holds a base without a named
+// component the host explicitly accepted to lose (with BPE merges, typed text gets other
+// IDs in llama.cpp and the host must pass IDs; with a declared companion, the host keeps
+// the external index or separate adapter alongside the target on its own). `Unsupported`:
+// no conversion runs, either because of a refusal or because consent is missing. Other
+// verdicts get new names, not a reinterpretation.
+@derive(Copy, Eq, Show)
+enum Verdict { FullFidelity, RequestedBaseOnly, Unsupported }
+
+// One predictor component. `name` is a stable identifier from the canonical list: "weights",
+// "byte_tokens", "end_token", "bpe_merges", "rotary_positions", "absolute_positions",
+// "auxiliary_memory", "stored_context", "typed_text_input", "external_index",
+// "separate_adapter". An unknown name is data, not a silent omission. `present`: the source
+// has it or is it, or the host's declared inventory has it. `exported`: it appears in the target.
+// `detail` describes the component in the source. It speaks of the target only when one is
+// written, and it names the cause for a present component that is not exported.
+@derive(Eq, Show)
+struct Component { name: str, present: bool, exported: bool, detail: str = "" }
+
+// A host's request for an inspection and for the export itself. `accept_base_only` is explicit consent to an export that
+// loses a named predictor component. `external_index` and `separate_adapter` are
+// companions the host knows are associated with this checkpoint: GGUF carries neither, so
+// declaring one forces a base-only outcome. Without consent, an otherwise exportable checkpoint
+// with BPE merges or a declared companion gives `Unsupported` with reason `needs_consent`, and the
+// export fails with `GgufError.NeedsConsent` instead of returning bytes. Any other refusal is
+// named first. Defaults
+// are no consent and no companions, so a byte-level checkpoint with no companions is
+// `FullFidelity` and every other case asks the host to opt in.
+@derive(Copy, Eq, Show)
+struct CompatibilityRequest { accept_base_only: bool = false, external_index: bool = false, separate_adapter: bool = false }
+
+// True when an export can only be a base: BPE merges (typed text gets other IDs in
+// llama.cpp) or a host-declared companion (GGUF carries no external index or adapter).
+// The inspection and the export both ask this, so they cannot disagree about consent.
+priv fn needs_base_only(merges: u64, request: CompatibilityRequest) -> bool {
+    merges > 0 || request.external_index || request.separate_adapter
+}
+
+// What a conversion of `bytes` would preserve. `compatibility` never fails. For a file that
+// is not a BloodTorch model `source_kind` names it ("adapter", "document_index",
+// "imported_base", "paired_weights", "damaged"), the shape fields are zero and nothing is
+// exported. A standalone index is its own `external_index` and an adapter its own
+// `separate_adapter`, both `present: true` without a declaration, and so is a companion the
+// host declared. Every other component is `present: false`, with a `detail` when the
+// contents were not read.
+// For a parsed checkpoint every canonical component appears, with `present` and `exported`
+// reflecting the source, the declared companions and the conversion outcome. `reason` is
+// empty unless `verdict` is `Unsupported` (`needs_consent` when consent is all that is
+// missing; otherwise the refusal from the status-line table).
+// `weight_source` names the weights that the component "weights" stands for, the ones an export
+// writes: "moving_average" for a training file with a moving average, whose final weights then
+// stay behind, and "stored" for every other checkpoint, which has one set. It is "" when no
+// checkpoint was read.
+// `typed_text_conditions` names what must hold in llama.cpp for typed text to get BloodTorch's
+// IDs: "utf8_text" (llama.cpp replaces invalid UTF-8 with U+FFFD before it tokenizes) and
+// "special_token_parsing_off" (otherwise the text <|endoftext|> can become token 256 instead of
+// its 13 bytes). It is empty exactly when "typed_text_input" is not exported. With a target that
+// means a written file whose typed text no condition makes exact. Without one ("" in `target_graph`)
+// it only means that nothing is written: the same checkpoint may keep typed text once the host consents.
+@derive(Eq, Show)
+struct Compatibility {
+    version: u64,
+    source_kind: str,
+    architecture: str,
+    layers: u64,
+    width: u64,
+    vocab: u64,
+    merges: u64,
+    context: u64,
+    memory: bool,
+    absolute_positions: bool,
+    imported_tokenizer: bool,
+    weight_source: str,
+    target_graph: str,
+    precision: str,
+    typed_text_conditions: Vec<str>,
+    components: Vec<Component>,
+    verdict: Verdict,
+    reason: str
+}
+
+// A Compatibility of a non-model file or a file that could not be parsed. Every canonical
+// component is emitted and none is exported. Present are the component the file itself is
+// (a standalone index or adapter) and every companion the host declared. `absent` is the
+// detail of all others: why they are not confirmed, or "" when the file is known to lack them.
+priv fn refused_kind(kind: str, reason: str, absent: str, request: CompatibilityRequest) -> Compatibility {
+    let c = Vec.new<Component>()
+    for n in COMPONENT_NAMES {
+        let detected = (n == "external_index" && kind == "document_index") || (n == "separate_adapter" && kind == "adapter")
+        let declared = (n == "external_index" && request.external_index) || (n == "separate_adapter" && request.separate_adapter)
+        let detail = if detected { "the source file itself; no GGUF target" } else if declared { "host-declared companion; no GGUF target" } else { absent.clone() }
+        c.push(Component { name: n.clone(), present: detected || declared, exported: false, detail })
+    }
+    Compatibility {
+        version: MANIFEST_VERSION, source_kind: kind.clone(), architecture: "",
+        layers: 0, width: 0, vocab: 0, merges: 0, context: 0,
+        memory: false, absolute_positions: false, imported_tokenizer: false,
+        weight_source: "", target_graph: "", precision: "", typed_text_conditions: Vec.new<str>(),
+        components: c, verdict: Verdict.Unsupported, reason: reason.clone()
+    }
+}
+
+// The canonical list of predictor components a host can expect in every manifest of a
+// parsed checkpoint. Order is stable. The last two are companions a host declares in the
+// request: GGUF has no target for them, so declaring one forces a base-only outcome.
+priv const COMPONENT_NAMES: [str; 11] = ["weights","byte_tokens","end_token","bpe_merges","rotary_positions","absolute_positions","auxiliary_memory","stored_context","typed_text_input","external_index","separate_adapter"]
+
+// Legacy inference (BT01, BT02) and training (BTR1, BTR2) checkpoints do not record the
+// context, and `snapshot_header` returns the default 128 for them. A host seeing the
+// default as if it came from the file would be silently misled, so the manifest marks
+// `stored_context` absent with a `detail` that names the default.
+priv fn is_legacy_checkpoint(bytes: [u8]) -> bool {
+    if bytes.len() < 4 { return false }
+    let b0 = bytes[0]
+    let b1 = bytes[1]
+    let b2 = bytes[2]
+    let b3 = bytes[3]
+    b0 == 0x42 && b1 == 0x54 && (b2 == 0x30 || b2 == 0x52) && (b3 == 0x31 || b3 == 0x32)
+}
+
+// The detail of a component that the source has: what it is there, then `target`, what the
+// export makes of it, or for a refused conversion the cause instead. So no detail describes a
+// target that does not exist.
+priv fn component_detail(source: str, target: str, refused: str) -> str {
+    if refused.is_empty() { "${source}${target}" } else { "${source}; not exported, the conversion is refused: ${refused}" }
+}
+
+// `averaged`: the file holds a moving average, which the restore for an export selects
+// instead of the final weights.
+priv fn describe(g: bloodtorch.GPT, s: bloodtorch.TrainingState, averaged: bool, context: u64, context_stored: bool, refusal: str, request: CompatibilityRequest) -> Compatibility {
+    let merges = s.tok.merges.len()
+    let rotary = g.absolute_head == 0
+    let converts = refusal.is_empty()
+    let base_only_needed = needs_base_only(merges,request)
+    let consented = converts && base_only_needed && request.accept_base_only
+    let full_fidelity = converts && !base_only_needed
+    let writes = full_fidelity || consented
+    // Empty exactly when `writes` is true, so the details below name it as the cause of a refusal.
+    let reported_reason = if converts && base_only_needed && !request.accept_base_only { "needs_consent" } else { refusal.clone() }
+    let c = Vec.new<Component>()
+    let weights_source = if averaged { "the moving average; the final training weights stay in the checkpoint" } else { "the stored weights, the only set in the checkpoint" }
+    c.push(Component { name: "weights", present: true, exported: writes, detail: component_detail(weights_source,"",reported_reason) })
+    c.push(Component { name: "byte_tokens", present: true, exported: writes, detail: component_detail("tokens 0 to 255, one for each byte",", in GPT-2's printable form",reported_reason) })
+    c.push(Component { name: "end_token", present: true, exported: writes, detail: component_detail("<|endoftext|> as token 256","",reported_reason) })
+    c.push(Component { name: "bpe_merges", present: merges > 0, exported: merges > 0 && writes, detail: if merges > 0 { component_detail("$merges merges as tokens 257..256+$merges","",reported_reason) } else { "" } })
+    c.push(Component { name: "rotary_positions", present: rotary, exported: rotary && writes, detail: if rotary { component_detail("32-channel heads, base 10000","",reported_reason) } else { "" } })
+    c.push(Component { name: "absolute_positions", present: !rotary, exported: false, detail: if rotary { "" } else { "no llama.cpp target" } })
+    c.push(Component { name: "auxiliary_memory", present: g.memory, exported: false, detail: if g.memory { "no llama.cpp target" } else { "" } })
+    let stored_detail = if context_stored && writes { "" } else if context_stored { component_detail("the context stored in the checkpoint","",reported_reason) } else if writes { "legacy checkpoint with no stored context; the target uses the 128 default" } else { "legacy checkpoint with no stored context; 128 is only the default" }
+    c.push(Component { name: "stored_context", present: context_stored, exported: context_stored && writes, detail: stored_detail })
+    // Typed-text input is present in the source iff the tokenizer is not imported, and exports
+    // as plain bytes only when merges are absent. With merges the host passes BloodTorch's IDs.
+    let typed_present = !s.tok.external
+    let typed_exported = typed_present && writes && merges == 0
+    let typed_detail = if !typed_present { "imported tokenizer with $merges merges; splitting differs from a checkpoint's" } else if merges > 0 { component_detail("no llama.cpp rule splits text like BloodTorch does before its merges","; pass token IDs",reported_reason) } else { component_detail("one token for each byte of any text","; the same IDs under the gpt-2 rule for UTF-8 text with special-token parsing off",reported_reason) }
+    c.push(Component { name: "typed_text_input", present: typed_present, exported: typed_exported, detail: typed_detail })
+    let typed_conditions = Vec.new<str>()
+    if typed_exported {
+        typed_conditions.push("utf8_text")
+        typed_conditions.push("special_token_parsing_off")
+    }
+    c.push(Component { name: "external_index", present: request.external_index, exported: false, detail: if request.external_index { "host-declared companion; no GGUF target" } else { "" } })
+    c.push(Component { name: "separate_adapter", present: request.separate_adapter, exported: false, detail: if request.separate_adapter { "host-declared companion; no GGUF target" } else { "" } })
+    let kind = if s.tok.external { "checkpoint_imported_tokenizer" } else if merges > 0 { "bpe_merge_checkpoint" } else { "byte_level_checkpoint" }
+    let verdict = if !converts { Verdict.Unsupported } else if base_only_needed && !request.accept_base_only { Verdict.Unsupported } else if base_only_needed { Verdict.RequestedBaseOnly } else { Verdict.FullFidelity }
+    Compatibility {
+        version: MANIFEST_VERSION,
+        source_kind: kind,
+        architecture: "bloodtorch-gpt",
+        layers: g.layers, width: g.width, vocab: g.vocab,
+        merges, context,
+        memory: g.memory, absolute_positions: !rotary, imported_tokenizer: s.tok.external,
+        weight_source: if averaged { "moving_average" } else { "stored" },
+        target_graph: if writes { "gptneox" } else { "" },
+        precision: if writes { "fp32" } else { "" },
+        typed_text_conditions: typed_conditions,
+        components: c, verdict, reason: reported_reason
+    }
+}
+
+// Inspects `bytes` and returns a versioned manifest of what a conversion would preserve,
+// without writing anything. Never fails: a file with no model, or a needed part with no
+// target, gives `verdict: Unsupported` and a `reason` from the status-line table. The
+// tests compare the manifest with a fresh reader of the exported bytes. `request` carries
+// explicit consent for a base-only export and the inventory of companions the host knows
+// are associated with this checkpoint (an external index, a separate adapter). Without
+// consent an otherwise exportable checkpoint with BPE merges or a declared companion is
+// `Unsupported` with reason `needs_consent`, and the export refuses the same request. Consent does not change
+// the file's contents.
+fn compatibility(bytes: [u8], request: CompatibilityRequest) -> Compatibility {
+    // Foreign tags stand out over any resemblance to a BloodTorch checkpoint.
+    if bytes.len() >= 4 {
+        let tag = std.bytes.load_u32_le(bytes,0)
+        if tag == TAG_BTP1 { return refused_kind("imported_base","imported_base",UNREAD,request) }
+        if is_bta1(bytes) || is_json_adapter(bytes) { return refused_kind("adapter","adapter","",request) }
+        if tag == TAG_BTV1 { return refused_kind("paired_weights","visual_parts_missing",UNREAD,request) }
+    }
+    // No checkpoint and no index starts with '{'. The manifest says that the text was looked at and
+    // not recognized, also when it is shorter than a tag.
+    if bytes.len() > 0 && bytes[0] == 0x7b { return refused_kind("damaged","damaged","starts like JSON text, without a confirmed rank-four adapter identity",request) }
+    if is_index(bytes) { return refused_kind("document_index","document_index","",request) }
+    // Read the header and the state. A damaged file stops here; the reason is "damaged".
+    try { describe_bytes(bytes,request)? } catch { _ => refused_kind("damaged","damaged",UNREAD,request) }
+}
+
+priv const UNREAD: str = "file contents not read"
+
+priv fn describe_bytes(bytes: [u8], request: CompatibilityRequest) -> Compatibility fails { std.Malformed } {
+    let header = bloodtorch.snapshot_header(mut std.bytes.Reader.new(bytes))?
+    let s = bloodtorch.restore_training(bytes,1,false)?
+    let g = header.g
+    let context = header.context
+    let context_stored = !is_legacy_checkpoint(bytes)
+    // Determine the refusal in the order gguf() applies it, without losing `s`.
+    let refusal: str = ""
+    if g.memory { refusal = "aux_memory" }
+    else if g.absolute_head != 0 { refusal = "absolute_positions" }
+    else if s.tok.external { refusal = "imported_tokenizer" }
+    else if context == 0 || context > 4096 { refusal = "context" }
+    else if s.p.len() != g.count() || g.vocab != s.tok.vocab() || !g.shape_error().is_empty() { refusal = "unmapped" }
+    else {
+        let texts = token_texts(s.tok)
+        let dup = try { check_texts(texts.view_of())?; false } catch { _ => true }
+        if dup { refusal = "duplicate_token" }
+        else {
+            let all = gguf_pieces(g)
+            let mapped = try { check_mapping(g,all)?; true } catch { _ => false }
+            if !mapped { refusal = "unmapped" }
+        }
+    }
+    describe(g,s,header.averaged,context,context_stored,refusal,request)
+}
+
+// Also exposed so a host can cross-check the manifest version it was built against.
+fn manifest_version() -> u64 { MANIFEST_VERSION }
 
 // Reads one checkpoint and writes one GGUF file. `out` appears only complete: the
 // bytes go to a new temporary file beside it, which is synced and then linked as
 // `out`. The link fails if `out` exists, even one another process created meanwhile.
 // Returns the number of BPE merges: above 0, typed text gets other IDs in llama.cpp.
+// Without the consent a base-only export needs in `request`, nothing is written.
 // A killed process leaves the temporary file. glyphraft-gguf writes with its own
 // delete-on-close file instead, see cli/temp_file.blood.
-fn save_gguf(checkpoint: str, out: str) -> u64 needs { std.sys.Fs } fails { GgufError, std.sys.IoError } {
+fn save_gguf(checkpoint: str, out: str, request: CompatibilityRequest) -> u64 needs { std.sys.Fs } fails { GgufError, std.sys.IoError } {
     if std.sys.Fs.exists(out)? { fail std.sys.io(std.sys.IoKind.Exists,out) }
-    let made = export_gguf(checkpoint)?
+    let made = export_gguf(checkpoint,request)?
     let file = made.0
     let seed = std.sys.Fs.temp_seed(out)
     let temp = "$out.${seed.0}.${seed.1}.tmp"
