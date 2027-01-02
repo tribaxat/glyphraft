@@ -337,11 +337,12 @@ priv fn foreign(bytes: [u8]) fails { GgufError } {
     if is_index(bytes) { fail GgufError.DocumentIndex }
 }
 
-// The GGUF bytes and the number of BPE merges of a checkpoint.
+// The GGUF bytes and the number of BPE merges of a checkpoint. The whole file is restored
+// before gguf() judges the model, in the same order as describe_bytes: a truncated file is
+// damaged in both, also when its header names auxiliary memory.
 priv fn convert(bytes: [u8]) -> (Vec<u8>, u64) fails { GgufError } {
     foreign(bytes)?
     let info = try { bloodtorch.snapshot_header(mut std.bytes.Reader.new(bytes))? } catch { std.Malformed { at } => fail GgufError.Checkpoint { at } }
-    if info.g.memory { fail GgufError.Memory }
     let s = try { bloodtorch.restore_training(bytes,1,false)? } catch { std.Malformed { at } => fail GgufError.Checkpoint { at } }
     (gguf(s,info.context)?, s.tok.merges.len())
 }

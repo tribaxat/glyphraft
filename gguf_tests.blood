@@ -828,6 +828,34 @@ test "auxiliary memory and duplicate tokens inspect as Unsupported by cause" {
     assert compatibility(good.view_of(),no_request()).verdict == Verdict.FullFidelity
 }
 
+test "a truncated auxiliary memory checkpoint inspects as damaged and the conversion refuses it as damaged" {
+    let memory = bloodtorch.GPT { layers: 2, width: 64, memory: true }
+    let p = memory.init(3)
+    // A versioned file (BT03) and a legacy one, each a header and then the weights.
+    for file in [versioned(memory,p,128),bloodtorch.encode(memory,p)] {
+        // The complete file is the control: both paths name the memory.
+        let whole = compatibility(file.view_of(),no_request())
+        assert whole.reason == "aux_memory" && whole.memory && whole.component("auxiliary_memory").present
+        assert refusal(file.view_of()) == "Memory"
+        // Cut right after the header, after one weight and one byte before the end.
+        let header = file.len()-4*p.len()
+        for end in [header,header+4,file.len()-1] {
+            let cut = file[0..end]
+            // The header is still valid and names the memory, so only the payload is damaged.
+            assert bloodtorch.snapshot_header(mut std.bytes.Reader.new(cut))?.g.memory
+            assert refusal(cut) == "Checkpoint"
+            for request in [no_request(),consent()] {
+                let m = compatibility(cut,request)
+                assert_components_complete(m)
+                assert m.source_kind == "damaged" && m.reason == "damaged" && m.verdict == Verdict.Unsupported
+                // The manifest does not say that the file lacks the memory, only that it was not read.
+                assert !m.memory && m.target_graph == "" && m.precision == ""
+                for c in m.components { assert !c.present && !c.exported && !c.detail.is_empty() }
+            }
+        }
+    }
+}
+
 // The component a recognized file is by itself, or "" when it is none.
 priv fn own_component(kind: str) -> str {
     if kind == "document_index" { "external_index" } else if kind == "adapter" { "separate_adapter" } else { "" }
