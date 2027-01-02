@@ -197,7 +197,7 @@ The tests in [qwen3_tokenizer_tests.blood](../qwen3_tokenizer_tests.blood) and [
 - **Split.** Pieces for words, marks, contractions, digits, white space, line breaks, Chinese, Japanese, Devanagari, non-ASCII numbers and emoji, worked out by hand from the pattern.
 - **Conversations.** Full expected texts for prompts with and without tools, system messages, tool calls, grouped results, reasoning and multilingual text. The expected IDs come from a separate count of one ID for each byte and each control token. Tags that a message, a tool or a call spells are marked in the expected text and count as bytes, so every ID of a forged prompt is compared too.
 - **Refusals.** Changed settings, added tokens, one changed character of the template, damaged vocabularies, a folder with another `tokenizer.json` or template file, text outside NFC, doubtful JSON and written tool results, each beside a valid control.
-- **Size.** Prompts at 1 MiB and one byte above it, conversations, tools and calls that pass the limit before their end, and about 1 MiB of repeated `<think>` tags as control text and as a message.
+- **Size.** Prompts at 1 MiB and one byte above it, conversations, answers, reasoning, tools and calls that pass the limit before their end, and about 1 MiB of repeated `<think>` tags as control text and as a message.
 
 The [recorded runs](#recorded-runs) belong to the commits named there.
 

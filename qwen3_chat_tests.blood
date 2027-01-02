@@ -150,6 +150,14 @@ test "qwen3 chat trims line feeds only at the ends" {
     assert skip_lines("\n\n a",0) == 2 && skip_lines("a\n",0) == 0 && skip_lines("a\n",1) == 2
 }
 
+test "qwen3 chat copies a part of a message only within the limit" {
+    assert literal_copy("ab<think>c",2,9,0)? == "<think>" && literal_copy("abc",0,3,0)? == "abc" && literal_copy("abc",3,3,0)? == ""
+    // The place in the prompt counts: two bytes fit after 1,048,574 and not after one more.
+    assert literal_copy("abc",1,3,1048574)? == "bc"
+    let r = try { let _ = literal_copy("abc",1,3,1048575)?; "ok" } catch { e => qwen3_text_kind(e) }
+    assert r == "TooLong 1048577"
+}
+
 test "qwen3 chat takes reasoning only from a closed block" {
     let t = qwen3_small([])?
     let none = Vec.new<str>()
@@ -231,6 +239,17 @@ test "qwen3 chat stops at 1 MiB before it copies the rest" {
     // The second of three messages is already too much, so the third is never counted.
     let big = qwen3_say(.User,std.text.repeat("ab ",200000))
     assert qwen3_chat_length(t,[big.clone(),big.clone(),big.clone()],none) == 1200045
+    // An answer has 22 bytes before it and 11 after it.
+    let answer = "${std.text.repeat("ab ! ",209708)}..."
+    assert answer.len() == 1048543
+    assert qwen3_chat_length(t,[qwen3_say(.Assistant,answer)],none) == 0
+    assert qwen3_chat_length(t,[qwen3_say(.Assistant,"$answer.")],none) == 1048577
+    assert qwen3_chat_length(t,[qwen3_say(.Assistant,std.text.repeat("ab ",400000))],none) == 1200022
+    // Reasoning starts after 59 bytes, and it stops there in both forms.
+    let apart = ChatMessage { role: .Assistant, content: "a", reasoning: .Some(std.text.repeat("ab ",400000)) }
+    assert qwen3_chat_length(t,[qwen3_say(.User,"q"),apart.clone()],none) == 1200059
+    let inside = qwen3_say(.Assistant,"<think>${std.text.repeat("ab ",400000)}</think>a")
+    assert qwen3_chat_length(t,[qwen3_say(.User,"q"),inside.clone()],none) == 1200059
     // 400,000 bytes of JSON grow to 600,000, which fit once. The second tool stops early.
     let list = "{\"a\":[${std.text.repeat("1,",199999)}1]}"
     let one = qwen3_chat_length(t,[qwen3_say(.User,"q")],[list.clone()])

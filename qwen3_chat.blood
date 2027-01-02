@@ -251,7 +251,8 @@ priv fn python_json(text: str, before: u64) -> str fails { Qwen3TextError } {
 
 // ---- Text ----
 
-// These give places in the caller's text, so nothing is copied before `put` has checked it.
+// These give places in the caller's text, so nothing is copied before `literal_copy` has
+// checked its length.
 
 // The first place from `from` on that is no line feed.
 priv fn skip_lines(text: str, from: u64) -> u64 {
@@ -278,6 +279,15 @@ priv fn after_last(text: str, mark: str) -> u64 {
         at = text.find_from(mark,from) ?? UNSET
     }
     from
+}
+
+// text[from..to] as text of its own, which comes after `before` bytes of the prompt. The limit
+// is checked before the copy. The compiler refuses a slice, and a clone of one, as an argument
+// beside `mut out`, because both are views of the message.
+priv fn literal_copy(text: str, from: u64, to: u64, before: u64) -> str fails { Qwen3TextError } {
+    check_length(before+(to-from))?
+    let piece: view str = text[from..to]
+    "$piece"
 }
 
 // ---- Rendering ----
@@ -308,18 +318,25 @@ priv fn put_assistant(m: ChatMessage, current: bool, last: bool, mut out: Vec<Pa
         }
     }
     put_control("<|im_start|>assistant\n",mut out)?
+    // Where the written answer starts. Line feeds before it are dropped only after reasoning.
+    let shown = answer
     if current && (last || reasoned) {
         put_control("<think>\n",mut out)?
+        let opened = rendered(out)
         if m.reasoning is .Some(r) {
             let inner = trim_lines(r,0,r.len())
-            let from = inner.0
-            let to = inner.1
-            put_literal(r[from..to],mut out)?
-        } else { put_literal(m.content[start..stop],mut out)? }
+            let given = literal_copy(r,inner.0,inner.1,opened)?
+            put_literal(given,mut out)?
+        } else {
+            let found = literal_copy(m.content,start,stop,opened)?
+            put_literal(found,mut out)?
+        }
         put_control("\n</think>\n\n",mut out)?
-        let from = skip_lines(m.content,answer)
-        put_literal(m.content[from..size],mut out)?
-    } else { put_literal(m.content[answer..size],mut out)? }
+        shown = skip_lines(m.content,answer)
+    }
+    let headed = rendered(out)
+    let reply = literal_copy(m.content,shown,size,headed)?
+    put_literal(reply,mut out)?
     for k in 0..m.calls.len() {
         let call: view ToolCall = m.calls[k]
         if k > 0 || answer < size { put_control("\n",mut out)? }
