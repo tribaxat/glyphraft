@@ -647,18 +647,13 @@ priv fn check_length(length: u64) fails { Qwen3TextError } {
     if length > MAX_QWEN3_TEXT { fail Qwen3TextError.TooLong { length } }
 }
 
-// A copy of text that comes after `before` bytes. The limit is checked before the copy.
-priv fn bounded(text: str, before: u64) -> str fails { Qwen3TextError } {
-    check_length(before+text.len())?
-    text.clone()
-}
-
 priv fn rendered(parts: [Part]) -> u64 { if parts.len() == 0 { 0 } else { parts[parts.len()-1].end } }
 
+// Adds a copy of the text. The limit is checked before the copy.
 priv fn put(text: str, literal: bool, mut out: Vec<Part>) fails { Qwen3TextError } {
-    let before = rendered(out)
-    let copy = bounded(text,before)?
-    out.push(Part { text: copy, literal, end: before+text.len() })
+    let end = rendered(out)+text.len()
+    check_length(end)?
+    out.push(Part { text: text.clone(), literal, end })
 }
 
 priv fn encode_plain(t: Qwen3Tokenizer, text: str, base: u64, mut out: Vec<u64>) fails { Qwen3TextError } {

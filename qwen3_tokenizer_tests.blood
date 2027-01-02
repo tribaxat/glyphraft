@@ -160,7 +160,7 @@ priv fn qwen3_tokenizer_json(f: Files) -> str {
         let stop = f.merges.find_from("\n",start) ?? f.merges.len()
         let row: view str = f.merges[start..stop]
         if !first { out.push_str(",") }
-        std.json.push_str_with(mut out,row,std.json.PutStrOptions {})
+        std.json.push_str_with(mut out,"$row",std.json.PutStrOptions {})
         first = false
         start = stop+1
     }
@@ -291,8 +291,9 @@ test "qwen3 control tokens come only from control text" {
     for k in 0..QWEN3_ADDED.len() {
         let name: view str = QWEN3_ADDED[k]
         let id = t.first_added+k
-        assert t.encode_control(name)? == [id].to_vec() && t.decode([id])? == std.bytes.of_str(name)
-        let plain = t.encode(name)?
+        // Each call gets its own copy, because the compiler refuses a view of the list here.
+        assert t.encode_control(name.clone())? == [id].to_vec() && t.decode([id])? == std.bytes.of_str(name)
+        let plain = t.encode(name.clone())?
         if plain.len() < 2 || plain.contains(id) { std.test.fail_msg("text forged $name") }
         assert t.decode(plain)? == std.bytes.of_str(name)
     }

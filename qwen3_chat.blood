@@ -329,7 +329,10 @@ priv fn put_assistant(m: ChatMessage, current: bool, last: bool, mut out: Vec<Pa
         let before = rendered(out)
         // Each arm gives its own copy, because the compiler refuses a view of `m` here.
         let arguments = match call.arguments {
-            .Raw { text } => bounded(text,before)?,
+            .Raw { text } => {
+                check_length(before+text.len())?
+                text.clone()
+            },
             .Json { text } => python_json(text,before)?,
         }
         put_literal(arguments,mut out)?
