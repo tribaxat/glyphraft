@@ -3,6 +3,102 @@ namespace glyphraft
 // The added tokens in ID order, written out apart from `qwen3_added`.
 const QWEN3_ADDED: [str; 26] = ["<|endoftext|>","<|im_start|>","<|im_end|>","<|object_ref_start|>","<|object_ref_end|>","<|box_start|>","<|box_end|>","<|quad_start|>","<|quad_end|>","<|vision_start|>","<|vision_end|>","<|vision_pad|>","<|image_pad|>","<|video_pad|>","<tool_call>","</tool_call>","<|fim_prefix|>","<|fim_middle|>","<|fim_suffix|>","<|fim_pad|>","<|repo_name|>","<|file_sep|>","<tool_response>","</tool_response>","<think>","</think>"]
 
+// The accepted template as a fixture of its own. Never build it from `qwen3_template`: the
+// two must be changed separately, so that a slip in one of them fails the tests.
+priv fn qwen3_fixture_template() -> str {
+    std.text.join([
+        "{%- if tools %}",
+        "    {{- '<|im_start|>system\\n' }}",
+        "    {%- if messages[0].role == 'system' %}",
+        "        {{- messages[0].content + '\\n\\n' }}",
+        "    {%- endif %}",
+        "    {{- \"# Tools\\n\\nYou may call one or more functions to assist with the user query.\\n\\nYou are provided with function signatures within <tools></tools> XML tags:\\n<tools>\" }}",
+        "    {%- for tool in tools %}",
+        "        {{- \"\\n\" }}",
+        "        {{- tool | tojson }}",
+        "    {%- endfor %}",
+        "    {{- \"\\n</tools>\\n\\nFor each function call, return a json object with function name and arguments within <tool_call></tool_call> XML tags:\\n<tool_call>\\n{\\\"name\\\": <function-name>, \\\"arguments\\\": <args-json-object>}\\n</tool_call><|im_end|>\\n\" }}",
+        "{%- else %}",
+        "    {%- if messages[0].role == 'system' %}",
+        "        {{- '<|im_start|>system\\n' + messages[0].content + '<|im_end|>\\n' }}",
+        "    {%- endif %}",
+        "{%- endif %}",
+        "{%- set ns = namespace(multi_step_tool=true, last_query_index=messages|length - 1) %}",
+        "{%- for message in messages[::-1] %}",
+        "    {%- set index = (messages|length - 1) - loop.index0 %}",
+        "    {%- if ns.multi_step_tool and message.role == \"user\" and message.content is string and not(message.content.startswith('<tool_response>') and message.content.endswith('</tool_response>')) %}",
+        "        {%- set ns.multi_step_tool = false %}",
+        "        {%- set ns.last_query_index = index %}",
+        "    {%- endif %}",
+        "{%- endfor %}",
+        "{%- for message in messages %}",
+        "    {%- if message.content is string %}",
+        "        {%- set content = message.content %}",
+        "    {%- else %}",
+        "        {%- set content = '' %}",
+        "    {%- endif %}",
+        "    {%- if (message.role == \"user\") or (message.role == \"system\" and not loop.first) %}",
+        "        {{- '<|im_start|>' + message.role + '\\n' + content + '<|im_end|>' + '\\n' }}",
+        "    {%- elif message.role == \"assistant\" %}",
+        "        {%- set reasoning_content = '' %}",
+        "        {%- if message.reasoning_content is string %}",
+        "            {%- set reasoning_content = message.reasoning_content %}",
+        "        {%- else %}",
+        "            {%- if '</think>' in content %}",
+        "                {%- set reasoning_content = content.split('</think>')[0].rstrip('\\n').split('<think>')[-1].lstrip('\\n') %}",
+        "                {%- set content = content.split('</think>')[-1].lstrip('\\n') %}",
+        "            {%- endif %}",
+        "        {%- endif %}",
+        "        {%- if loop.index0 > ns.last_query_index %}",
+        "            {%- if loop.last or (not loop.last and reasoning_content) %}",
+        "                {{- '<|im_start|>' + message.role + '\\n<think>\\n' + reasoning_content.strip('\\n') + '\\n</think>\\n\\n' + content.lstrip('\\n') }}",
+        "            {%- else %}",
+        "                {{- '<|im_start|>' + message.role + '\\n' + content }}",
+        "            {%- endif %}",
+        "        {%- else %}",
+        "            {{- '<|im_start|>' + message.role + '\\n' + content }}",
+        "        {%- endif %}",
+        "        {%- if message.tool_calls %}",
+        "            {%- for tool_call in message.tool_calls %}",
+        "                {%- if (loop.first and content) or (not loop.first) %}",
+        "                    {{- '\\n' }}",
+        "                {%- endif %}",
+        "                {%- if tool_call.function %}",
+        "                    {%- set tool_call = tool_call.function %}",
+        "                {%- endif %}",
+        "                {{- '<tool_call>\\n{\"name\": \"' }}",
+        "                {{- tool_call.name }}",
+        "                {{- '\", \"arguments\": ' }}",
+        "                {%- if tool_call.arguments is string %}",
+        "                    {{- tool_call.arguments }}",
+        "                {%- else %}",
+        "                    {{- tool_call.arguments | tojson }}",
+        "                {%- endif %}",
+        "                {{- '}\\n</tool_call>' }}",
+        "            {%- endfor %}",
+        "        {%- endif %}",
+        "        {{- '<|im_end|>\\n' }}",
+        "    {%- elif message.role == \"tool\" %}",
+        "        {%- if loop.first or (messages[loop.index0 - 1].role != \"tool\") %}",
+        "            {{- '<|im_start|>user' }}",
+        "        {%- endif %}",
+        "        {{- '\\n<tool_response>\\n' }}",
+        "        {{- content }}",
+        "        {{- '\\n</tool_response>' }}",
+        "        {%- if loop.last or (messages[loop.index0 + 1].role != \"tool\") %}",
+        "            {{- '<|im_end|>\\n' }}",
+        "        {%- endif %}",
+        "    {%- endif %}",
+        "{%- endfor %}",
+        "{%- if add_generation_prompt %}",
+        "    {{- '<|im_start|>assistant\\n' }}",
+        "    {%- if enable_thinking is defined and enable_thinking is false %}",
+        "        {{- '<think>\\n\\n</think>\\n\\n' }}",
+        "    {%- endif %}",
+        "{%- endif %}"
+    ].to_vec(),"\n")
+}
+
 // tokenizer_config.json for a vocabulary of `first` tokens, one setting per line.
 priv fn qwen3_tokenizer_config(first: u64) -> str {
     let out = "{\n\"add_bos_token\":false,\n\"add_prefix_space\":false,\n\"added_tokens_decoder\":{".clone()
@@ -14,7 +110,7 @@ priv fn qwen3_tokenizer_config(first: u64) -> str {
         out.push("\n\"$id\":{\"content\":\"$name\",\"lstrip\":false,\"normalized\":false,\"rstrip\":false,\"single_word\":false,\"special\":$special}")
     }
     out.push("},\n\"additional_special_tokens\":[\"<|im_start|>\",\"<|im_end|>\"],\n\"bos_token\":null,\n\"chat_template\":")
-    out.push(std.json.encode(qwen3_template()))
+    out.push(std.json.encode(qwen3_fixture_template()))
     out.push(",\n\"clean_up_tokenization_spaces\":false,\n\"eos_token\":\"<|im_end|>\",\n\"errors\":\"replace\",\n\"model_max_length\":131072,\n\"pad_token\":\"<|endoftext|>\",\n\"split_special_tokens\":false,\n\"tokenizer_class\":\"Qwen2Tokenizer\",\n\"unk_token\":null\n}")
     out
 }
@@ -38,6 +134,40 @@ priv fn qwen3_files(merges: [str]) -> Files {
     Files { vocab: vocab.to_str() ?? "", merges: text, size: names.len() }
 }
 
+// tokenizer.json for the same files, with the same added tokens.
+priv fn qwen3_tokenizer_json(f: Files) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\n\"version\":\"1.0\",\n\"truncation\":null,\n\"padding\":null,\n\"added_tokens\":[")
+    for k in 0..QWEN3_ADDED.len() {
+        let id = f.size+k
+        let name: view str = QWEN3_ADDED[k]
+        let special = if k < 14 { "true" } else { "false" }
+        if k > 0 { out.push_str(",") }
+        out.push_str("\n{\"id\":$id,\"content\":\"$name\",\"single_word\":false,\"lstrip\":false,\"rstrip\":false,\"normalized\":false,\"special\":$special}")
+    }
+    out.push_str("],\n\"normalizer\":{\"type\":\"NFC\"},\n\"pre_tokenizer\":{\"type\":\"Sequence\",\"pretokenizers\":[\n{\"type\":\"Split\",\"pattern\":{\"Regex\":\"")
+    out.push_str("(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\\\r\\\\n\\\\p{L}\\\\p{N}]?\\\\p{L}+|\\\\p{N}| ?[^\\\\s\\\\p{L}\\\\p{N}]+[\\\\r\\\\n]*|\\\\s*[\\\\r\\\\n]+|\\\\s+(?!\\\\S)|\\\\s+")
+    out.push_str("\"},\"behavior\":\"Isolated\",\"invert\":false},\n{\"type\":\"ByteLevel\",\"add_prefix_space\":false,\"trim_offsets\":false,\"use_regex\":false}]},")
+    out.push_str("\n\"post_processor\":{\"type\":\"ByteLevel\",\"add_prefix_space\":false,\"trim_offsets\":false,\"use_regex\":false},")
+    out.push_str("\n\"decoder\":{\"type\":\"ByteLevel\",\"add_prefix_space\":true,\"trim_offsets\":true,\"use_regex\":true},")
+    out.push_str("\n\"model\":{\"type\":\"BPE\",\"dropout\":null,\"unk_token\":null,\"continuing_subword_prefix\":\"\",\"end_of_word_suffix\":\"\",")
+    out.push_str("\n\"fuse_unk\":false,\"byte_fallback\":false,\"ignore_merges\":false,\n\"vocab\":")
+    out.push_str(f.vocab)
+    out.push_str(",\n\"merges\":[")
+    let start: u64 = if f.merges.starts_with("#version: 0.2\n") { 14 } else { 0 }
+    let first = true
+    while start < f.merges.len() {
+        let stop = f.merges.find_from("\n",start) ?? f.merges.len()
+        let row: view str = f.merges[start..stop]
+        if !first { out.push_str(",") }
+        std.json.push_str_with(mut out,row,std.json.PutStrOptions {})
+        first = false
+        start = stop+1
+    }
+    out.push_str("]\n}\n}")
+    out.to_str() ?? ""
+}
+
 priv fn read_qwen3_files(config: str, f: Files) -> Qwen3Tokenizer fails { ConfigError, TokenizerError, Qwen3TextError } {
     parse_qwen3_tokenizer(std.bytes.of_str(config).view_of(),std.bytes.of_str(f.vocab).view_of(),std.bytes.of_str(f.merges).view_of(),f.size)?
 }
@@ -51,6 +181,7 @@ priv fn qwen3_text_kind(e: Qwen3TextError) -> str {
     match e {
         .AddedToken { id } => "AddedToken $id", .Template { .. } => "Template", .TooLong { length } => "TooLong $length",
         .Normalization { at } => "Normalization $at", .CaseFold { at } => "CaseFold $at", .TokenId { id } => "TokenId $id",
+        .Definition { file, part } => "Definition $file $part", .ToolResult { message } => "ToolResult $message",
         .NoMessages => "NoMessages", .Dropped { message } => "Dropped $message", .Json { at } => "Json $at",
         .JsonNumber { at } => "JsonNumber $at", .JsonKey { key } => "JsonKey $key", .JsonDepth => "JsonDepth",
     }
@@ -210,6 +341,22 @@ test "qwen3 refuses text over 1 MiB" {
     assert qwen3_encode_outcome(t,"$full..") == "TooLong 1048577"
 }
 
+test "qwen3 finds control tokens in one pass over the text" {
+    let t = qwen3_small(SAMPLE)?
+    // Searching the rest of the text again for each of the 26 names would never end here.
+    let ids = t.encode_control(std.text.repeat("<think>",149796))?
+    assert ids.len() == 149796
+    for id in ids { assert id == 285 }
+    // A bracket that starts no name does not hide the next one.
+    let names = qwen3_added()
+    let far = next_added(names,"<a <<|im_end|></think>",0)
+    assert far.0 == 4 && far.1 == 2
+    let next = next_added(names,"<a <<|im_end|></think>",14)
+    assert next.0 == 14 && next.1 == 25
+    let none = next_added(names,"<a <",0)
+    assert none.0 == 4 && none.1 == UNSET
+}
+
 // ---- Refused files ----
 
 test "qwen3 refuses tokenizer settings with another meaning" {
@@ -227,6 +374,12 @@ test "qwen3 refuses tokenizer settings with another meaning" {
     qwen3_tokenizer_case("\"unk_token\":null","\"unk_token\":\"?\"","Unsupported unk_token")
     qwen3_tokenizer_case("\"errors\":\"replace\"","\"errors\":\"ignore\"","Unsupported errors")
     qwen3_tokenizer_case("[\"<|im_start|>\",\"<|im_end|>\"]","[\"<|im_start|>\",\"<|extra|>\"]","Unsupported additional_special_tokens")
+    // An empty list names no further token. Nothing else that is empty is a list.
+    qwen3_tokenizer_case("[\"<|im_start|>\",\"<|im_end|>\"]","[]","ok")
+    qwen3_tokenizer_case("[\"<|im_start|>\",\"<|im_end|>\"]"," [ ] ","ok")
+    for other in ["null","{}","\"\"","0","false","\"<|im_end|>\"","[[]]","[null]"] {
+        qwen3_tokenizer_case("[\"<|im_start|>\",\"<|im_end|>\"]",other,"Unsupported additional_special_tokens")
+    }
     qwen3_tokenizer_case("\"errors\":\"replace\"","\"normalizer\":\"NFKC\"","Unknown normalizer")
     qwen3_tokenizer_case("\"errors\":\"replace\"","\"eos_token\":\"<|im_end|>\"","Duplicate eos_token")
     for key in ["tokenizer_class","added_tokens_decoder","chat_template","eos_token"] {
@@ -257,9 +410,67 @@ test "qwen3 refuses a template that differs in one character" {
     qwen3_tokenizer_case("enable_thinking is false","enable_thinking is true","Template")
     qwen3_tokenizer_case("\"chat_template\":\"","\"chat_template\":\" ","Template")
     let f = qwen3_files(SAMPLE)
-    let text = qwen3_tokenizer_config(f.size).replace(std.json.encode(qwen3_template()),"[]")
+    let text = qwen3_tokenizer_config(f.size).replace(std.json.encode(qwen3_fixture_template()),"[]")
     assert qwen3_read_outcome(text,f) == "Unsupported chat_template"
-    assert qwen3_small(SAMPLE)?.template == qwen3_template()
+    // The fixture does not come from the package, so a change of the accepted text fails here.
+    assert qwen3_small(SAMPLE)?.template == qwen3_fixture_template()
+}
+
+// tokenizer.json of the small fixture with one fragment replaced.
+priv fn qwen3_json_case(t: Qwen3Tokenizer, from: str, to: str, want: str) needs { std.test.Asserts } {
+    let base = qwen3_tokenizer_json(qwen3_files(SAMPLE))
+    if !base.contains(from) { std.test.fail_msg("tokenizer.json has no $from") }
+    let text = base.replace(from,to)
+    let got = try { check_tokenizer_json(std.bytes.of_str(text).view_of(),t)?; "ok" } catch { e => qwen3_text_kind(e) }
+    let expected = if want == "ok" { "ok".clone() } else { "Definition tokenizer.json $want" }
+    if got != expected { std.test.fail_msg("$from to $to: got $got, want $expected") }
+}
+
+test "qwen3 accepts tokenizer.json if it says the same" {
+    let t = qwen3_small(SAMPLE)?
+    qwen3_json_case(t,"{\n","{\n","ok")
+    // Newer files write a merge as two strings. Offsets and a missing last step change no ID.
+    qwen3_json_case(t,"\"h e\",\"l l\"","[\"h\",\"e\"], [ \"l\" , \"l\" ]","ok")
+    qwen3_json_case(t,"\"trim_offsets\":false","\"trim_offsets\":true","ok")
+    qwen3_json_case(t,"\"post_processor\":{\"type\":\"ByteLevel\",\"add_prefix_space\":false,\"trim_offsets\":false,\"use_regex\":false}","\"post_processor\":null","ok")
+    qwen3_json_case(t,"\"continuing_subword_prefix\":\"\"","\"continuing_subword_prefix\":null","ok")
+    qwen3_json_case(t,",\"ignore_merges\":false","","ok")
+}
+
+test "qwen3 refuses tokenizer.json with other rules and names the part" {
+    let t = qwen3_small(SAMPLE)?
+    // Digits in groups of three, as other models split them.
+    qwen3_json_case(t,"|\\\\p{N}|","|\\\\p{N}{1,3}|","pre_tokenizer")
+    qwen3_json_case(t,"\"Isolated\"","\"Removed\"","pre_tokenizer")
+    qwen3_json_case(t,"\"invert\":false","\"invert\":true","pre_tokenizer")
+    qwen3_json_case(t,"\"use_regex\":false}]}","\"use_regex\":true}]}","pre_tokenizer")
+    qwen3_json_case(t,"\"add_prefix_space\":false,\"trim_offsets\":false,\"use_regex\":false}]}","\"add_prefix_space\":true,\"trim_offsets\":false,\"use_regex\":false}]}","pre_tokenizer")
+    qwen3_json_case(t,"{\"type\":\"NFC\"}","{\"type\":\"NFKC\"}","normalizer")
+    qwen3_json_case(t,"{\"type\":\"NFC\"}","null","normalizer")
+    qwen3_json_case(t,"\n\"normalizer\":{\"type\":\"NFC\"},","","normalizer")
+    qwen3_json_case(t,"\"truncation\":null","\"truncation\":{\"max_length\":8}","truncation")
+    qwen3_json_case(t,"\"post_processor\":{\"type\":\"ByteLevel\"","\"post_processor\":{\"type\":\"TemplateProcessing\"","post_processor")
+    qwen3_json_case(t,"\"decoder\":{\"type\":\"ByteLevel\"","\"decoder\":{\"type\":\"Metaspace\"","decoder")
+    qwen3_json_case(t,"\"version\":\"1.0\"","\"version\":\"1.0\",\"extra\":1","extra")
+    qwen3_json_case(t,"\"padding\":null","\"padding\":null,\"padding\":null","padding")
+    // The vocabulary has 261 tokens, so <think> is 285.
+    qwen3_json_case(t,"\"id\":285","\"id\":286","added_tokens")
+    qwen3_json_case(t,"\"content\":\"<think>\",\"single_word\":false","\"content\":\"<think>\",\"single_word\":true","added_tokens")
+    qwen3_json_case(t,"\"content\":\"<think>\"","\"content\":\"<thinking>\"","added_tokens")
+    qwen3_json_case(t,"\"byte_fallback\":false","\"byte_fallback\":true","model.byte_fallback")
+    qwen3_json_case(t,"\"ignore_merges\":false","\"ignore_merges\":true","model.ignore_merges")
+    qwen3_json_case(t,"\"dropout\":null","\"dropout\":0.1","model.dropout")
+    qwen3_json_case(t,"\"type\":\"BPE\"","\"type\":\"WordPiece\"","model.type")
+    qwen3_json_case(t,"\"hell\":258","\"hell\":257","model.vocab")
+    qwen3_json_case(t,"\"hell\":258","\"help\":258","model.vocab")
+    qwen3_json_case(t,"\"hell\":258,","","model.vocab")
+    qwen3_json_case(t,"\"h e\",\"l l\"","\"l l\",\"h e\"","model.merges")
+    qwen3_json_case(t,"\"h e\",\"l l\"","[\"h\",\"e\",\"x\"],\"l l\"","model.merges")
+    qwen3_json_case(t,"\"h e\",\"l l\"","1,\"l l\"","model.merges")
+    qwen3_json_case(t,"\"hell o\",","","model.merges")
+    qwen3_json_case(t,"]\n}\n}",",\"a b\"]\n}\n}","model.merges")
+    qwen3_json_case(t,"\"merges\":[","\"merges\":{},\"more\":[","model.more")
+    qwen3_json_case(t,"]\n}\n}","]\n}","syntax")
 }
 
 test "qwen3 refuses a vocabulary that does not match its merges" {
@@ -312,6 +523,13 @@ test "qwen3 tokenizer has the model's IDs at the real size" {
     assert t.encode("hi")? == [26985u64].to_vec() && t.encode("abc")? == [25186u64,66].to_vec()
     // The last merge joins the pair (1, 79) to byte 90.
     assert t.decode([151642u64])? == [1u8,79,90].to_vec()
+    // tokenizer.json of this size agrees, and its last merge alone can differ.
+    let whole = qwen3_tokenizer_json(f)
+    check_tokenizer_json(std.bytes.of_str(whole).view_of(),t)?
+    let cut = whole.replace("\u{101}O Z\"]","\u{101}O Y\"]")
+    assert cut != whole
+    let differs_at = try { check_tokenizer_json(std.bytes.of_str(cut).view_of(),t)?; "ok" } catch { e => qwen3_text_kind(e) }
+    assert differs_at == "Definition tokenizer.json model.merges"
     // The public function takes the pinned size only.
     let small = qwen3_files(SAMPLE)
     let r = try {
@@ -319,6 +537,41 @@ test "qwen3 tokenizer has the model's IDs at the real size" {
         "ok"
     } catch { TokenizerError.VocabSize { .. } => "VocabSize", _ => "other" }
     assert r == "VocabSize"
+}
+
+priv fn qwen3_folder_outcome(dir: str, size: u64) -> str needs { std.sys.Fs } {
+    try { let _ = load_qwen3_tokenizer(dir,size)?; "ok" } catch {
+        Qwen3TextError.Template { .. } => "Template", Qwen3TextError.Definition { file, part } => "Definition $file $part", _ => "other",
+    }
+}
+
+test "qwen3 refuses a folder whose other files define another tokenizer or template" {
+    provide { std.sys.Host } {
+    let dir = std.r#test.TempDir.with_prefix("glyphraft")?.keep()
+    let f = qwen3_files(SAMPLE)
+    std.sys.Fs.write(std.path.join(dir,"tokenizer_config.json"),std.bytes.of_str(qwen3_tokenizer_config(f.size)))?
+    std.sys.Fs.write(std.path.join(dir,"vocab.json"),std.bytes.of_str(f.vocab))?
+    std.sys.Fs.write(std.path.join(dir,"merges.txt"),std.bytes.of_str(f.merges))?
+    let json = std.path.join(dir,"tokenizer.json")
+    let template = std.path.join(dir,"chat_template.jinja")
+    let whole = qwen3_tokenizer_json(f)
+    std.sys.Fs.write(json,std.bytes.of_str(whole))?
+    std.sys.Fs.write(template,std.bytes.of_str(qwen3_fixture_template()))?
+    assert qwen3_folder_outcome(dir,f.size) == "ok"
+    // One changed file at a time, each put back before the next.
+    std.sys.Fs.write(json,std.bytes.of_str(whole.replace("|\\\\p{N}|","|\\\\p{N}{1,3}|")))?
+    assert qwen3_folder_outcome(dir,f.size) == "Definition tokenizer.json pre_tokenizer"
+    std.sys.Fs.write(json,std.bytes.of_str(whole))?
+    std.sys.Fs.write(template,std.bytes.of_str(qwen3_fixture_template().replace("enable_thinking is false","enable_thinking is true")))?
+    assert qwen3_folder_outcome(dir,f.size) == "Template"
+    std.sys.Fs.write(template,[255u8].to_vec())?
+    assert qwen3_folder_outcome(dir,f.size) == "Template"
+    std.sys.Fs.write(template,std.bytes.of_str(qwen3_fixture_template()))?
+    assert qwen3_folder_outcome(dir,f.size) == "ok"
+    std.sys.Fs.make_dir_all(std.path.join(dir,"additional_chat_templates"))?
+    assert qwen3_folder_outcome(dir,f.size) == "Definition additional_chat_templates chat_template"
+    std.sys.Fs.remove_tree(dir)?
+    }
 }
 
 test "qwen3 reads the three tokenizer files of a folder" {

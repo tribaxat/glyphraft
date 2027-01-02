@@ -1,14 +1,17 @@
 namespace glyphraft
 
 // The tokenizer of Qwen3-4B from tokenizer_config.json, vocab.json and merges.txt.
+// A tokenizer.json or chat template file beside them must say the same.
 // Rules, limits and errors: docs/qwen3.md#tokenizer.
 // Qwen3 splits text by another pattern than BloodTorch's encoder, so the split and the
 // merge loop are here. The letter and number classes are still BloodTorch's.
 
 // Tokens of vocab.json. The added tokens follow from this ID.
 const QWEN3_TEXT_TOKENS: u64 = 151643
-// Text of one call, or of one rendered prompt.
+// Text of one call, of one rendered prompt, or of one JSON value in it.
 const MAX_QWEN3_TEXT: u64 = 1048576
+// The split pattern, which `qwen3_split` follows by hand.
+const QWEN3_SPLIT: str = "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"
 priv const MAX_PIECES: u64 = 4194304
 // Above every native ID, so a pair and its product fit in one sorted number.
 priv const PAIR: u64 = 262144
@@ -26,6 +29,9 @@ enum Qwen3TextError {
     AddedToken { id: str },
     // The chat template is not the supported one. `crc32` is the checksum of its text.
     Template { crc32: u32 },
+    // `file` defines the tokenizer or the template a second time and differs in `part`.
+    Definition { file: str, part: str },
+    // `length` is where the check stopped. A longer prompt is not rendered to its end.
     TooLong { length: u64 },
     // The text at this byte may change under NFC, which the tokenizer would apply.
     Normalization { at: u64 },
@@ -36,6 +42,9 @@ enum Qwen3TextError {
     NoMessages,
     // Reasoning or tool calls in a message whose role has none. The template would drop them.
     Dropped { message: u64 },
+    // A user message written as a tool result. The template would take it for one and keep
+    // old reasoning, so text would decide about the prompt. The role Tool says it openly.
+    ToolResult { message: u64 },
     // JSON of a tool or of call arguments. `at` counts bytes of that JSON text.
     Json { at: u64 },
     // A number that Python would write in another way.
@@ -68,9 +77,10 @@ priv fn qwen3_added() -> Vec<str> {
 
 priv const SPECIAL_ADDED: u64 = 14
 
-// Exactly the six known fields. Stripping, word limits or normalization would change IDs.
-priv fn is_added(v: std.json.DocNode, name: str, special: bool) -> bool {
-    if !v.is_object() || v.len() != 6 { return false }
+// The six known fields among exactly `fields`. Stripping, word limits or normalization
+// would change IDs.
+priv fn is_added(v: std.json.DocNode, name: str, special: bool, fields: u64) -> bool {
+    if !v.is_object() || v.len() != fields { return false }
     for key in ["lstrip","normalized","rstrip","single_word"] {
         let .Some(flag) = v.get(key) else { return false }
         if (flag.as_bool() ?? true) { return false }
@@ -93,7 +103,7 @@ priv fn check_added(v: std.json.DocNode, first: u64) fails { ConfigError, Qwen3T
             let n = first+i
             if id == "$n" { k = i }
         }
-        if k == names.len() || seen[k] || !is_added(f.value,names[k],k < SPECIAL_ADDED) { fail Qwen3TextError.AddedToken { id } }
+        if k == names.len() || seen[k] || !is_added(f.value,names[k],k < SPECIAL_ADDED,6) { fail Qwen3TextError.AddedToken { id } }
         seen[k] = true
     }
     for i in 0..seen.len() {
@@ -102,15 +112,50 @@ priv fn check_added(v: std.json.DocNode, first: u64) fails { ConfigError, Qwen3T
     }
 }
 
-// A list of added tokens. They have their IDs already, so the list changes nothing.
+// The items of a list are added tokens. They have their IDs already, so the list changes
+// nothing, and it may be empty.
 priv fn lists_added(v: std.json.DocNode) -> bool {
-    if v.is_object() { return false }
     let names = qwen3_added()
     for k in 0..v.len() {
         let .Some(item) = v.at(k) else { return false }
         if !names.contains(item.as_str() ?? "") { return false }
     }
-    v.len() > 0
+    true
+}
+
+// Where the value of `key` starts in the object at `from`, or UNSET. `h` has passed a JSON
+// parser. Big lists are read from here in one pass.
+priv fn value_at(h: [u8], from: u64, key: str) -> u64 fails { SafetensorsError } {
+    let at = from
+    expect(h,mut at,123)?
+    while at < h.len() {
+        let found = string(h,mut at,h.len(),.Header)?
+        expect(h,mut at,58)?
+        if found == key { return at }
+        // Past this value, up to the comma or the bracket that ends it.
+        let depth: u64 = 0
+        while depth > 0 || (peek(h,at) != 44 && peek(h,at) != 125) {
+            let c = peek(h,at)
+            if c == 0 { return UNSET }
+            if c == 34 {
+                let _ = string(h,mut at,h.len(),.Header)?
+                continue
+            }
+            if c == 123 || c == 91 { depth = depth+1 }
+            if c == 125 || c == 93 { depth = depth-1 }
+            at = at+1
+        }
+        if peek(h,at) == 125 { return UNSET }
+        at = at+1
+    }
+    UNSET
+}
+
+// True if `key` of the checked object `h` is a list, also an empty one.
+priv fn is_list(h: [u8], key: str) -> bool {
+    let at = try { value_at(h,0,key)? } catch { _ => return false }
+    ws(h,mut at)
+    peek(h,at) == 91
 }
 
 // ---- Configuration ----
@@ -131,7 +176,7 @@ priv fn check_qwen3_tokenizer_config(bytes: [u8], first: u64) fails { ConfigErro
         let v = f.value
         if key == "tokenizer_class" { require((v.as_str() ?? "") == "Qwen2Tokenizer",key)? }
         else if key == "added_tokens_decoder" { check_added(v,first)? }
-        else if key == "additional_special_tokens" { require(lists_added(v),key)? }
+        else if key == "additional_special_tokens" { require(is_list(bytes,key) && lists_added(v),key)? }
         else if key == "chat_template" {
             let text = v.as_str() ?? { fail ConfigError.Unsupported { key } }
             if text != qwen3_template() { fail Qwen3TextError.Template { crc32: std.hash.crc32(std.bytes.of_str(text).view_of()) } }
@@ -200,14 +245,205 @@ priv fn load_qwen3_tokenizer(dir: str, size: u64) -> Qwen3Tokenizer needs { std.
     let config = std.sys.Fs.read_regular_bounded(own_file(dir,"tokenizer_config.json")?,MAX_CONFIG)?
     let vocab = std.sys.Fs.read_regular_bounded(own_file(dir,"vocab.json")?,MAX_TOKENIZER_FILE)?
     let merges = std.sys.Fs.read_regular_bounded(own_file(dir,"merges.txt")?,MAX_TOKENIZER_FILE)?
-    parse_qwen3_tokenizer(config.view_of(),vocab.view_of(),merges.view_of(),size)?
+    let t = parse_qwen3_tokenizer(config.view_of(),vocab.view_of(),merges.view_of(),size)?
+    check_overrides(dir,t)?
+    t
 }
 
-// Reads tokenizer_config.json, vocab.json and merges.txt from `dir`. No other file is
-// opened, and a link is refused as in `Qwen3.open`.
+// Other programs prefer these files to the three above, so they must agree.
+priv fn check_overrides(dir: str, t: Qwen3Tokenizer) needs { std.sys.Fs } fails { Qwen3TextError, Qwen3Error, std.sys.IoError } {
+    // A set of templates can hold one for prompts with tools, which replaces the checked one.
+    if std.sys.Fs.exists(std.path.join(dir,"additional_chat_templates"))? {
+        fail Qwen3TextError.Definition { file: "additional_chat_templates", part: "chat_template" }
+    }
+    if std.sys.Fs.exists(std.path.join(dir,"chat_template.jinja"))? {
+        let text = std.sys.Fs.read_regular_bounded(own_file(dir,"chat_template.jinja")?,MAX_CONFIG)?
+        let found = std.text.from_utf8_slice(text.view_of()) ?? ""
+        if found != t.template { fail Qwen3TextError.Template { crc32: std.hash.crc32(text.view_of()) } }
+    }
+    if std.sys.Fs.exists(std.path.join(dir,"tokenizer.json"))? {
+        let text = std.sys.Fs.read_regular_bounded(own_file(dir,"tokenizer.json")?,MAX_TOKENIZER_FILE)?
+        check_tokenizer_json(text.view_of(),t)?
+    }
+}
+
+// Reads tokenizer_config.json, vocab.json and merges.txt from `dir`, and compares
+// chat_template.jinja and tokenizer.json with them if they exist. No other file is opened,
+// and a link is refused as in `Qwen3.open`.
 fn Qwen3Tokenizer.load(dir: str) -> Qwen3Tokenizer needs { std.sys.Fs }
     fails { ConfigError, TokenizerError, Qwen3TextError, Qwen3Error, std.sys.IoError } {
     load_qwen3_tokenizer(dir,QWEN3_TEXT_TOKENS)?
+}
+
+// ---- tokenizer.json ----
+
+priv fn differs(part: str) -> Qwen3TextError { Qwen3TextError.Definition { file: "tokenizer.json", part: part.clone() } }
+
+// An object whose keys are all in `keys` and occur once.
+priv fn has_only(v: std.json.DocNode, keys: [str]) -> bool {
+    if !v.is_object() { return false }
+    let seen = Vec.new<str>()
+    let fields = v.fields()
+    while fields.next(v) is .Some(f) {
+        let key = f.key_str()
+        let known = false
+        for k in keys { known = known || k == key }
+        if !known || seen.contains(key) { return false }
+        seen.push(key)
+    }
+    true
+}
+
+priv fn has_text(v: std.json.DocNode, key: str, want: str) -> bool {
+    let .Some(item) = v.get(key) else { return false }
+    (item.as_str() ?? "") == want
+}
+
+priv fn is_off(v: std.json.DocNode, key: str) -> bool {
+    let .Some(item) = v.get(key) else { return false }
+    !(item.as_bool() ?? true)
+}
+
+// The step that only spells bytes as characters. `trim_offsets` changes no ID.
+priv fn is_byte_level(v: std.json.DocNode) -> bool {
+    has_only(v,["type","add_prefix_space","trim_offsets","use_regex"]) && has_text(v,"type","ByteLevel")
+}
+
+// The split by Qwen3's pattern, then the byte alphabet without a split of its own.
+priv fn is_qwen3_split(v: std.json.DocNode) -> bool {
+    if !has_only(v,["type","pretokenizers"]) || !has_text(v,"type","Sequence") { return false }
+    let .Some(steps) = v.get("pretokenizers") else { return false }
+    if steps.is_object() || steps.len() != 2 { return false }
+    let .Some(first) = steps.at(0) else { return false }
+    let .Some(second) = steps.at(1) else { return false }
+    if !has_only(first,["type","pattern","behavior","invert"]) || !has_text(first,"type","Split") { return false }
+    if !has_text(first,"behavior","Isolated") || !is_off(first,"invert") { return false }
+    let .Some(pattern) = first.get("pattern") else { return false }
+    if !has_only(pattern,["Regex"]) || !has_text(pattern,"Regex",QWEN3_SPLIT) { return false }
+    is_byte_level(second) && is_off(second,"add_prefix_space") && is_off(second,"use_regex")
+}
+
+// The 26 added tokens in ID order, each with its ID.
+priv fn is_added_list(v: std.json.DocNode, first: u64) -> bool {
+    let names = qwen3_added()
+    if v.is_object() || v.len() != names.len() { return false }
+    for k in 0..names.len() {
+        let .Some(item) = v.at(k) else { return false }
+        if !is_added(item,names[k],k < SPECIAL_ADDED,7) { return false }
+        let .Some(id) = item.get("id") else { return false }
+        if (id.as_u64() ?? UNSET) != first+k { return false }
+    }
+    true
+}
+
+// The native ID of each file ID.
+priv fn native_order(file_ids: [u64]) -> Vec<u64> {
+    let order = Vec.filled<u64>(file_ids.len(),0)
+    for i in 0..file_ids.len() { order[file_ids[i]] = i }
+    order
+}
+
+priv fn is_same_vocab(v: std.json.DocNode, t: Qwen3Tokenizer) -> bool {
+    if !v.is_object() || v.len() != t.file_ids.len() { return false }
+    let order = native_order(t.file_ids)
+    let seen = Vec.filled<bool>(order.len(),false)
+    let fields = v.fields()
+    while fields.next(v) is .Some(f) {
+        let id = f.value.as_u64() ?? UNSET
+        if id >= order.len() || seen[id] { return false }
+        if symbol(t.pieces[order[id]]) != f.key_str() { return false }
+        seen[id] = true
+    }
+    true
+}
+
+// The merges in the same order, each as "a b" or as ["a","b"]. A list that ends early or
+// holds something else fails or gives false.
+priv fn is_same_merges(h: [u8], t: Qwen3Tokenizer) -> bool fails { SafetensorsError } {
+    let parts = Vec.filled<u64>(t.pairs.len(),0)
+    for p in t.pairs { parts[p%PAIR-256] = p/PAIR }
+    let model = value_at(h,0,"model")?
+    let at = value_at(h,model,"merges")?
+    expect(h,mut at,91)?
+    for k in 0..parts.len() {
+        if k > 0 { expect(h,mut at,44)? }
+        let left = symbol(t.pieces[parts[k]/PAIR])
+        let right = symbol(t.pieces[parts[k]%PAIR])
+        let same = false
+        ws(h,mut at)
+        if peek(h,at) == 91 {
+            at = at+1
+            let a = string(h,mut at,h.len(),.Header)?
+            expect(h,mut at,44)?
+            let b = string(h,mut at,h.len(),.Header)?
+            expect(h,mut at,93)?
+            same = a == left && b == right
+        } else {
+            let pair = string(h,mut at,h.len(),.Header)?
+            same = pair == "$left $right"
+        }
+        if !same { return false }
+    }
+    ws(h,mut at)
+    peek(h,at) == 93
+}
+
+priv fn check_json_model(h: [u8], v: std.json.DocNode, t: Qwen3Tokenizer) fails { Qwen3TextError } {
+    if !v.is_object() { fail differs("model") }
+    let keys = Vec.new<str>()
+    let fields = v.fields()
+    while fields.next(v) is .Some(f) {
+        let key = f.key_str()
+        let x = f.value
+        let same = false
+        if key == "type" { same = (x.as_str() ?? "") == "BPE" }
+        else if key == "dropout" || key == "unk_token" { same = x.is_null() }
+        else if key == "continuing_subword_prefix" || key == "end_of_word_suffix" { same = x.is_null() || (x.as_str() ?? "?") == "" }
+        else if key == "fuse_unk" || key == "byte_fallback" || key == "ignore_merges" { same = !(x.as_bool() ?? true) }
+        else if key == "vocab" { same = is_same_vocab(x,t) }
+        else if key == "merges" { same = true }
+        if !same || keys.contains(key) { fail differs("model.$key") }
+        keys.push(key)
+    }
+    for k in ["type","vocab","merges"] {
+        if !keys.contains(k) { fail differs("model.$k") }
+    }
+    // Each key is known to occur once by now, so the list found in the text is the right one.
+    let same = try { is_same_merges(h,t)? } catch { _ => false }
+    if !same { fail differs("model.merges") }
+}
+
+// tokenizer.json describes the whole tokenizer again. Every part that can change an ID must
+// say what the other files say, and an unknown part is refused by its name. After the split,
+// a step of type ByteLevel changes no ID, whatever its flags are.
+priv fn check_tokenizer_json(h: [u8], t: Qwen3Tokenizer) fails { Qwen3TextError } {
+    let doc = try { std.json.Doc.parse_bytes_with(h,std.json.ParseOptions { max_depth: 8, surrogates: .Reject })? } catch {
+        std.json.Bad { .. } => fail differs("syntax")
+    }
+    let root = doc.root()
+    if !root.is_object() { fail differs("syntax") }
+    let keys = Vec.new<str>()
+    let fields = root.fields()
+    while fields.next(root) is .Some(f) {
+        let key = f.key_str()
+        let v = f.value
+        let same = false
+        if key == "version" { same = (v.as_str() ?? "") == "1.0" }
+        else if key == "truncation" || key == "padding" { same = v.is_null() }
+        else if key == "added_tokens" { same = is_added_list(v,t.first_added) }
+        else if key == "normalizer" { same = has_only(v,["type"]) && has_text(v,"type","NFC") }
+        else if key == "pre_tokenizer" { same = is_qwen3_split(v) }
+        else if key == "post_processor" { same = v.is_null() || is_byte_level(v) }
+        else if key == "decoder" { same = is_byte_level(v) }
+        else if key == "model" { same = true }
+        if !same || keys.contains(key) { fail differs(key) }
+        keys.push(key)
+    }
+    for k in ["added_tokens","normalizer","pre_tokenizer","decoder","model"] {
+        if !keys.contains(k) { fail differs(k) }
+    }
+    let .Some(model) = root.get("model") else { fail differs("model") }
+    check_json_model(h,model,t)?
 }
 
 // ---- Characters ----
@@ -331,8 +567,7 @@ priv fn kind_run(kinds: [u64], from: u64, kind: u64) -> u64 {
     i
 }
 
-// The end of each piece, counted in characters. The pattern, tried from left to right:
-//   (?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+
+// The end of each piece, counted in characters: QWEN3_SPLIT, tried from left to right.
 priv fn qwen3_split(xs: [Scalar], kinds: [u64]) -> Vec<u64> {
     let ends = Vec.new<u64>()
     let i: u64 = 0
@@ -404,7 +639,27 @@ priv fn merge_piece(pairs: [u64], bytes: [u64]) -> Vec<u64> {
 
 // Text between two control tokens. `literal` text never becomes a control token.
 // Other text comes from the template, where a spelled added token is that token.
-priv struct Part { text: str, literal: bool }
+// `end` is the length of all text up to here. Only `put` makes parts, so it is at most
+// MAX_QWEN3_TEXT.
+priv struct Part { text: str, literal: bool, end: u64 }
+
+priv fn check_length(length: u64) fails { Qwen3TextError } {
+    if length > MAX_QWEN3_TEXT { fail Qwen3TextError.TooLong { length } }
+}
+
+// A copy of text that comes after `before` bytes. The limit is checked before the copy.
+priv fn bounded(text: str, before: u64) -> str fails { Qwen3TextError } {
+    check_length(before+text.len())?
+    text.clone()
+}
+
+priv fn rendered(parts: [Part]) -> u64 { if parts.len() == 0 { 0 } else { parts[parts.len()-1].end } }
+
+priv fn put(text: str, literal: bool, mut out: Vec<Part>) fails { Qwen3TextError } {
+    let before = rendered(out)
+    let copy = bounded(text,before)?
+    out.push(Part { text: copy, literal, end: before+text.len() })
+}
 
 priv fn encode_plain(t: Qwen3Tokenizer, text: str, base: u64, mut out: Vec<u64>) fails { Qwen3TextError } {
     let xs = scalars(text)
@@ -420,26 +675,23 @@ priv fn encode_plain(t: Qwen3Tokenizer, text: str, base: u64, mut out: Vec<u64>)
 }
 
 // The first added token at or after `start`: its place and its number, or the end of
-// the text and UNSET. No name is the start of another, so the place decides alone.
+// the text and UNSET. No name is the start of another, so the place decides alone. Every
+// name starts with "<", so the search stops at the first hit and never reads the rest.
 priv fn next_added(names: [str], text: str, start: u64) -> (u64, u64) {
-    let at = text.len()
-    let found = UNSET
-    for k in 0..names.len() {
-        let p = text.find_from(names[k],start) ?? text.len()
-        if p < at {
-            at = p
-            found = k
+    let at = text.find_from("<",start) ?? text.len()
+    while at < text.len() {
+        let rest: view str = text[at..text.len()]
+        for k in 0..names.len() {
+            if rest.starts_with(names[k]) { return (at,k) }
         }
+        at = text.find_from("<",at+1) ?? text.len()
     }
-    (at,found)
+    (text.len(),UNSET)
 }
 
 // Only a control token ends a stretch of text. Template text and literal text beside it
 // are split together, as they are by a tokenizer that sees the rendered prompt.
 priv fn encode_parts(t: Qwen3Tokenizer, parts: [Part]) -> Vec<u64> fails { Qwen3TextError } {
-    let length: u64 = 0
-    for p in parts { length = length+p.text.len() }
-    if length > MAX_QWEN3_TEXT { fail Qwen3TextError.TooLong { length } }
     let names = qwen3_added()
     let out = Vec.new<u64>()
     let pending = "".clone()
@@ -468,21 +720,24 @@ priv fn encode_parts(t: Qwen3Tokenizer, parts: [Part]) -> Vec<u64> fails { Qwen3
 // The model's IDs of plain text. No space or token is added, and a spelled control token
 // such as <|im_end|> is ordinary text, so a document cannot forge one.
 fn Qwen3Tokenizer.encode(t: Qwen3Tokenizer, text: str) -> Vec<u64> fails { Qwen3TextError } {
-    encode_parts(t,[Part { text: text.clone(), literal: true }])?
+    let parts = Vec.new<Part>()
+    put(text,true,mut parts)?
+    encode_parts(t,parts)?
 }
 
 // The IDs a tokenizer gives when it reads added tokens in the text, which is the default
 // of other programs. Never use it for text that someone else wrote.
 fn Qwen3Tokenizer.encode_control(t: Qwen3Tokenizer, text: str) -> Vec<u64> fails { Qwen3TextError } {
-    encode_parts(t,[Part { text: text.clone(), literal: false }])?
+    let parts = Vec.new<Part>()
+    put(text,false,mut parts)?
+    encode_parts(t,parts)?
 }
 
 // The bytes of the tokens, with added tokens spelled out. A cut through a character is
 // possible, so the result need not be UTF-8. The model's rows after the last added token
 // are padding and have no text.
 fn Qwen3Tokenizer.decode(t: Qwen3Tokenizer, ids: [u64]) -> Vec<u8> fails { Qwen3TextError } {
-    let order = Vec.filled<u64>(t.file_ids.len(),0)
-    for i in 0..t.file_ids.len() { order[t.file_ids[i]] = i }
+    let order = native_order(t.file_ids)
     let names = qwen3_added()
     let out = std.bytes.Bytes.new()
     for id in ids {
