@@ -129,7 +129,7 @@ let file = glyphraft.gguf_checkpoint(bytes,request)?
 
 Every manifest test has `inspect` in its name, and the test of the refused export has `consent`. After the session setup in the [root guide](../AGENTS.md), `.tools\bin\blood.exe test -k inspect` and `.tools\bin\blood.exe test -k consent` run them.
 
-**Recorded run, 2 January 2027.** GlyphRaft `7c0344fa3deb1d9e2873b0f22cda6323805a3ffc`, BloodTorch v0.6.2. Both llama.cpp checks printed this date and the same system and build:
+**Recorded run, 2 January 2027.** GlyphRaft `9cb4233c1186a2778a5bfbe607323fc9d7979f53`, BloodTorch v0.6.2. Both llama.cpp checks printed this date and the same system and build:
 
 - **System.** Windows 10.0.26300.0, AMD Ryzen 7 5700X 8-Core Processor.
 - **llama.cpp build.** Revision `08b5e678`, CPU build, Visual Studio 17 2022, MSVC 19.44.35229.0, CMake 3.31.6, `GGML_NATIVE=ON`, `GGML_OPENMP=OFF`.
@@ -158,16 +158,44 @@ What the run covers:
 
 - **Companions.** The run includes the comparison of the reader's keys, tensors and file length with the base model's list, the exports with a declared adapter and with both companions, and the test of added keys, tensors and bytes, each written into the file and found there by a new walk. That test pads the header again after an added key and checks the file length and the values of every tensor.
 - **Unknown architecture.** The run includes the rule that JSON text with `rank` 4 is no adapter when it names an architecture or holds unidentified contents. Its tests passed: `JSON text that names an architecture or unidentified contents next to rank four does not inspect as an adapter` and the refusal by kind in `gguf_tests.blood`, and the program's `damaged` status line in `cli/write_tests.blood`. The earlier recorded revision `efce4a56` did not have this rule and took any object with `rank` 4 and no `model_type` for an adapter.
-- **Fixtures.** Generated in `gguf_tests.blood`, no files: models of 2 layers and width 64 with the fixed seeds 3, 5, 7 and 9, vocabulary 257, 260 (3 merges) and 261 (4 merges, two with the same text), a model of the same size with auxiliary memory (seed 3), an external index without rows, JSON texts, and stubs with the tags `BTP1`, `BTA1` and `BTV1`.
+- **Fixtures.** The 28 focused tests generate every input, and the repository holds no fixture file for them. The models are listed under [generated models](#generated-models). The other inputs are an external index without rows, JSON texts, and stubs with the tags `BTP1`, `BTA1` and `BTV1`.
 - **Tolerances.** Every manifest check is an exact comparison. Only the logits against llama.cpp have a tolerance, 1e-3 absolute.
 - **Failures.** None in this run, apart from the tests that the [fault runs](#fault-runs) made fail on purpose. An earlier review had read from the source that at revision `e455a014` the export returned the bytes of a model with merges without consent, although the inspection reported `needs_consent`. The export functions now take the request and refuse, see [consent](#consent), and this recorded run covers that refusal in the focused consent test.
 - **Earlier finding.** At `36de833` the conversion judged auxiliary memory from the header before it restored the file, while the inspection restored it first, so the two could disagree on a truncated memory checkpoint. The conversion now restores the file first, so both report `damaged`, and a ninth manifest test cuts a BT03 and a BT02 file at three places with the complete files as controls.
 - **Earlier failure of the ninth test.** At `70bf994`, `build.ps1` exited 1 with `picked=112 executed=112 passed=111 failed=1`. The test made its legacy file with `bloodtorch.encode`, which stops the program for a model with auxiliary memory, so none of its checks ran. It now writes the BT02 header through `bloodtorch.Snapshot`.
 - **Headers of cut files.** The ninth test does not call `bloodtorch.snapshot_header` on a cut file, because BloodTorch's header reader may refuse such a file itself. It reads the header of the complete file and compares the header bytes of each cut file with a header written alone.
 
+#### Generated models
+
+The models of the 28 focused tests in the recorded run above. Where a seed is the only source of the weights, they are BloodTorch's initial weights for that seed.
+
+| Layers × width | Vocabulary | Checkpoint | Seed or weights | Used for |
+| --- | --- | --- | --- | --- |
+| 2×64 | 257 | BT03, and a legacy file without a stored context | Seeds 3, 5, 7 and 9 | Byte-level exports, manifests, companions and file errors |
+| 2×64 | 257 | BTR1 without and BTR2 with a moving average | Set by the test, see below | `weight_source` |
+| 1×96 | 257 | BTR3 without and BTR3 with a moving average | Set by the test, see below | `weight_source` |
+| 2×64 | 259 (2 merges) | BT03 | Seed 5 | The merge count that saving reports |
+| 2×64 | 260 (3 merges) | BT03 | Seed 7 | BPE exports, consent and manifests |
+| 2×64 | 261 (4 merges, two with the same text) | BT03 | Seeds 3 and 5 | `duplicate_token` |
+| 2×64 with auxiliary memory | 257 | BT03 and BT02 | Seed 3 | `aux_memory` and truncated files |
+| 1×512 and 1×2048 | 257 | BT03, context 1,024 and 4,096 | Parameter `i` has the bits `0x3f000000 + i` | The row order of 16 and 64 heads |
+| 2×64 | 260 (3 merges) | BT03 | Fixed bits, see [interchange identity](interchange.md) | Token and tensor tables |
+| 2×64 | 257 and 260 (3 merges) | BT03 | All zero, in `cli/write_tests.blood` | Status lines of the program's export |
+
+**Training checkpoints.** The test `a training checkpoint exports its moving average, and inspects with the weights it exports` in `gguf_tests.blood` builds both shapes with `TrainingState.configured` and seed 3, then replaces every weight: parameter `i` is the number `i`, and its moving average is `-i`. Each shape is written once before the average is set and once after, which gives four checkpoints:
+
+| Shape | Moving average | Tag | Expected `weight_source` | Exported weights |
+| --- | --- | --- | --- | --- |
+| 2×64 | no | `BTR1` | `stored` | `i` |
+| 2×64 | yes | `BTR2` | `moving_average` | `-i` |
+| 1×96 | no | `BTR3` | `stored` | `i` |
+| 1×96 | yes | `BTR3` | `moving_average` | `-i` |
+
+The tag of the 1×96 files is the same with and without an average, so only the contents tell them apart. Every tensor of each export is compared bit for bit with the named weights. As the counterexample, the first 8 bytes of each file with an average must inspect as `damaged` with an empty `weight_source`.
+
 #### Fault runs
 
-These belong to the recorded run above, at GlyphRaft `7c0344fa3deb1d9e2873b0f22cda6323805a3ffc`. The script broke `gguf.blood` in one way at a time and ran all 119 tests. A fault counts as found when a test fails. All 11 were found:
+These belong to the recorded run above, at GlyphRaft `9cb4233c1186a2778a5bfbe607323fc9d7979f53`. The script broke `gguf.blood` in one way at a time and ran all 119 tests. A fault counts as found when a test fails. All 11 were found:
 
 | Fault in `gguf.blood` | Failed tests of 119 | First failed test |
 | --- | ---: | --- |

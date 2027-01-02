@@ -74,8 +74,21 @@ pwsh -NoProfile -File build.ps1
 .tools\bin\blood.exe test -k "interchange identity"
 ```
 
-The first coordinator run of `pwsh -NoProfile -File build.ps1` exited 1
-during type checking. Three tests called private methods on `Source` or
-`Walk` from a different file. The tests now use shared functions in the
-files that define those types. The run supplied no revision or test counts.
-The fingerprints and IDs above are expectations pending a fresh CPU run.
+**Recorded run, 2 January 2027.** GlyphRaft
+`9cb4233c1186a2778a5bfbe607323fc9d7979f53`, BloodTorch v0.6.2, CPU only. The
+coordinator ran both commands, and neither had a failed test:
+
+- `pwsh -NoProfile -File build.ps1`, exit 0:
+  `ok listed=0 picked=119 executed=119 passed=119 failed=0 skipped=0 refused=0`.
+  It runs every test of the package, so the four tests above and their
+  fingerprints, IDs and controls are part of this count.
+- The coordinator's own script `focused-tests.ps1`, not in this repository,
+  for the tests that the work on
+  [#24](https://github.com/tribaxat/glyphraft/issues/24) added or changed, exit 0:
+  `ok listed=0 picked=28 executed=28 passed=28 failed=0 skipped=0 refused=0`.
+  It names `interchange identity covers the rotary checkpoint and GGUF token and
+  tensor tables`. The other three identity tests ran only in `build.ps1`.
+
+Every identity check is exact, so no tolerance applies. The
+[GGUF guide](gguf.md#consent) has the full record of this revision with the
+system, the other fixtures and the comparison with llama.cpp.
